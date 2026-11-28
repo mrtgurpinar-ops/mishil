@@ -219,6 +219,7 @@ _RATE_LIMIT_BYPASS_PREFIXES = (
     "/admin/analytics",
     "/admin/clicks",
     "/admin/feedbacks",
+    "/admin/notifications",
     "/api/v1/analytics/app-open-signal",
     "/api/v1/analytics/dashboard",
     "/api/v1/analytics/summary",
@@ -862,6 +863,13 @@ def admin_feedbacks_shortcut(request: Request, pin: Optional[str] = None):
     """Direct shortcut for In-App Mother Feedbacks inside the Unified Analytics Cockpit."""
     pin_param = f"?pin={pin}" if pin else ""
     return RedirectResponse(url=f"/api/v1/analytics/dashboard{pin_param}#inAppFeedbacksCard")
+
+
+@app.get("/admin/notifications", response_class=HTMLResponse, tags=["Admin"])
+def admin_notifications_shortcut(request: Request, pin: Optional[str] = None):
+    """Direct shortcut for the standalone Notification & Pop-up Broadcast Studio page."""
+    pin_param = f"?pin={pin}" if pin else ""
+    return RedirectResponse(url=f"/api/v1/analytics/dashboard{pin_param}#satisfactionPulseCard")
 
 
 @app.get("/admin/analytics", response_class=HTMLResponse, tags=["Admin"])

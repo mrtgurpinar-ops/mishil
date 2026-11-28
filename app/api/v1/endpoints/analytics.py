@@ -12168,8 +12168,8 @@ def analytics_dashboard_page(
           /* Mobilde sabit başparmak dostu alt navigasyon dock'u (app.html tasarım standardı) */
           .cockpit-mobile-bottom-dock {{
             display: grid !important;
-            grid-template-columns: repeat(5, minmax(0, 1fr));
-            gap: 4px;
+            grid-template-columns: repeat(6, minmax(0, 1fr));
+            gap: 3px;
             position: fixed;
             left: 10px;
             right: 10px;
@@ -12740,7 +12740,8 @@ def analytics_dashboard_page(
                 <button class="tab-btn" id="tabBtn_tab2" onclick="switchTab('tab2')">💰 2. Gelir & Abone</button>
                 <button class="tab-btn" id="tabBtn_tab3" onclick="switchTab('tab3')">🧭 3. Onboarding & Ürün<span class="sr-only">🍼 3. Ürün & Sadakat</span></button>
                 <button class="tab-btn" id="tabBtn_tab4" onclick="switchTab('tab4')">⭐ 4. Yorum, Mesaj & Trafik<span class="sr-only">⭐ 4. Yorum & Trafik</span></button>
-                <button class="tab-btn" id="tabBtn_tab5" onclick="switchTab('tab5')">🏛️ 5. Veri Mimarisi<span class="sr-only">🏛️ 5. Referanslar & Veri Mimarisi</span></button>
+                <button class="tab-btn" id="tabBtn_tab6" onclick="switchTab('tab6')">🔔 5. Bildirim Merkezi</button>
+                <button class="tab-btn" id="tabBtn_tab5" onclick="switchTab('tab5')">🏛️ 6. Veri Mimarisi<span class="sr-only">🏛️ 5. Referanslar & Veri Mimarisi</span></button>
               </div>
             </div>
 
@@ -13581,87 +13582,7 @@ def analytics_dashboard_page(
             <div class="bento-card">
               <div class="section-head">
                 <span>💬 Yazılı Mağaza Yorumları ({reviews_total_cnt})</span>
-              </div>
-
-              <!-- KOKPİT ÖNİZLEMELİ UYGULAMA İÇİ POP-UP & YEREL PUSH BİLDİRİM MERKEZİ -->
-              <div class="step-box" id="satisfactionPulseCard" style="margin-bottom:12px; border-left:4px solid #F4A261;">
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <span style="font-size:11.5px; font-weight:800; color:#F4A261;">🔔 Önizlemeli Pop-up &amp; Push Bildirim Merkezi</span>
-                    <span class="badge" id="pulseStatusBadge" style="background:{pulse_status_bg}; color:{pulse_status_col}; font-size:10.5px; padding:2px 8px;">{pulse_status_badge}</span>
-                  </div>
-                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <span class="kpi-micro-chip" title="Bildirimi Gören Cihaz">👁️ <strong id="pulseShownCnt">{int(pulse_info.get('shown_count', 0) or 0)}</strong></span>
-                    <span class="kpi-micro-chip" style="color:#059669;" title="Olumlu Aksiyon / Davet / Memnun">😍 <strong id="pulseSatisfiedCnt">{int(pulse_info.get('satisfied_count', 0) or 0)}</strong></span>
-                    <span class="kpi-micro-chip" onclick="jumpToInAppFeedbacks()" style="color:#DC2626; cursor:pointer;" title="Sorun Devam Ediyor (Kokpite Geri Bildirim Düştü — Mesajlara Git)">💬 <strong id="pulseIssueCnt">{int(pulse_info.get('issue_persists_count', 0) or 0)}</strong></span>
-                    <button type="button" class="collapse-btn" onclick="toggleDetailWrap('pulseConfigDrawer', 'btnTogglePulseDrawer'); renderLivePulsePhonePreview();" id="btnTogglePulseDrawer" style="font-size:11px; padding:3px 9px;">⚙️ Tasarla &amp; Gönder</button>
-                  </div>
-                </div>
-                <div id="pulseConfigDrawer" style="display:none; margin-top:10px; padding-top:10px; border-top:1px dashed var(--border-subtle);">
-                  <!-- 3 HAZIR ŞABLON ÇİPİ -->
-                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:10px;">
-                    <span style="font-size:10.5px; font-weight:700; color:var(--text-secondary);">⚡ Hazır Şablon:</span>
-                    <button type="button" class="btn" id="btnTplFounderVip" onclick="applyPulseTemplate('founder_vip_family')" style="font-size:10.5px; padding:4px 9px; border-color:rgba(244,162,97,0.5); color:#D97706; font-weight:700;">👑 Kurucu VIP Aile Hediyesi (+2 Ücretsiz Koltuk)</button>
-                    <button type="button" class="btn" id="btnTplSleepFix" onclick="applyPulseTemplate('sleep_save_fix')" style="font-size:10.5px; padding:4px 9px;">🔔 Çözüm &amp; Memnuniyet Yoklaması</button>
-                    <button type="button" class="btn" id="btnTplFeature" onclick="applyPulseTemplate('feature_announce')" style="font-size:10.5px; padding:4px 9px;">✨ Yeni Özellik Duyurusu</button>
-                  </div>
-
-                  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:6px; margin-bottom:8px;">
-                    <div>
-                      <div style="font-size:10px; font-weight:700; color:var(--text-muted); margin-bottom:2px;">Hedef Kitle</div>
-                      <select id="pulseTargetAudience" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 8px; font-size:11.5px;">
-                        <option value="vip_primary" {'selected' if pulse_info.get('target_audience') == 'vip_primary' else ''}>👑 Sadece Aktif Ana VIP Aboneler</option>
-                        <option value="all" {'selected' if pulse_info.get('target_audience', 'all') == 'all' else ''}>🌍 Tüm Kullanıcılar</option>
-                        <option value="free_only" {'selected' if pulse_info.get('target_audience') == 'free_only' else ''}>🆓 Sadece Abone Olmayanlar</option>
-                      </select>
-                    </div>
-                    <div>
-                      <div style="font-size:10px; font-weight:700; color:var(--text-muted); margin-bottom:2px;">Platform</div>
-                      <select id="pulseTargetPlat" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 8px; font-size:11.5px;">
-                        <option value="all" {'selected' if pulse_info.get('target_platform') == 'all' else ''}>📱 iOS + Android (Tümü)</option>
-                        <option value="ios" {'selected' if pulse_info.get('target_platform', 'ios') == 'ios' else ''}>🍏 Sadece iOS</option>
-                        <option value="android" {'selected' if pulse_info.get('target_platform') == 'android' else ''}>🤖 Sadece Android</option>
-                      </select>
-                    </div>
-                    <div>
-                      <div style="font-size:10px; font-weight:700; color:var(--text-muted); margin-bottom:2px;">Kart Tipi &amp; Aksiyon</div>
-                      <select id="pulseCtaAction" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 8px; font-size:11.5px;">
-                        <option value="family_invite" {'selected' if pulse_info.get('cta_action') == 'family_invite' else ''}>👨‍👩‍👧 6 Haneli Aile Kodu &amp; WhatsApp Davet</option>
-                        <option value="satisfaction_vote" {'selected' if pulse_info.get('cta_action', 'satisfaction_vote') == 'satisfaction_vote' else ''}>🔔 Çözüm Yoklaması (Evet Düzeldi / Sorun Var)</option>
-                        <option value="dismiss_only" {'selected' if pulse_info.get('cta_action') == 'dismiss_only' else ''}>✨ Tek Butonlu Bilgilendirme</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:6px;">
-                    <input type="text" id="pulseBadgeInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('badge_tr') or '🔔 MIŞIL DUYURU'))}" placeholder="Üst Rozet (Örn: 👑 KURUCU VIP AİLE HEDİYESİ)" style="border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px;" />
-                    <input type="text" id="pulseCtaPrimaryInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('cta_primary_tr') or ''))}" placeholder="Buton Metni (Boşsa şablona göre otomatik)" style="border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px;" />
-                  </div>
-                  <input type="text" id="pulseTitleInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('title_tr') or 'Uyku ve uyanma saatleri kaydı iyileştirildi'))}" placeholder="Başlık (Örn: Mışıl'ın İlk VIP Ailelerinden Olduğunuz İçin Teşekkürler!)" style="width:100%; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px; margin-bottom:6px;" />
-                  <textarea id="pulseQuestionInput" rows="2" oninput="renderLivePulsePhonePreview()" placeholder="Mesaj / Alt açıklama..." style="width:100%; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px; margin-bottom:8px; font-family:inherit; resize:vertical;">{html.escape(str(pulse_info.get('question_tr') or 'Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?'))}</textarea>
-
-                  <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-bottom:10px; font-size:11px; color:var(--text-secondary);">
-                    <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
-                      <input type="checkbox" id="pulseQuietGuardCheck" {'checked' if pulse_info.get('quiet_hours_guard', True) else ''} onchange="renderLivePulsePhonePreview()" />
-                      <span>🌙 Gece &amp; Ses Kalkanı (Sadece 08:00–21:00 ve ninni/uyku kapalıyken göster)</span>
-                    </label>
-                    <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
-                      <input type="checkbox" id="pulseLocalPushCheck" {'checked' if pulse_info.get('send_local_push', False) else ''} onchange="renderLivePulsePhonePreview()" />
-                      <span>📲 Yerel Push Bildirimi de Gönder (Native Bildirim Çubuğu)</span>
-                    </label>
-                  </div>
-
-                  <!-- CANLI İPHONE TELEFON ÖNİZLEME MAKETİ -->
-                  <div id="livePulsePhonePreview" style="background:#141218; border:1.5px solid rgba(232,185,117,0.42); border-radius:20px; padding:14px; margin-bottom:10px; color:#FAF5EE;">
-                  </div>
-
-                  <input type="hidden" id="pulseRefAuthor" value="{html.escape(str(pulse_info.get('reference_author') or 'Rabia Özcan Kahya'))}" />
-                  <input type="hidden" id="pulseRefReviewId" value="{html.escape(str(pulse_info.get('reference_review_id') or ''))}" />
-                  <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <button type="button" class="btn" onclick="submitSatisfactionPulseConfig(false)" id="btnStopPulse" style="padding:5px 10px; font-size:11px;">⏹️ Durdur (Kimseye Çıkmasın)</button>
-                    <button type="button" class="subcat-pill active" onclick="submitSatisfactionPulseConfig(true)" id="btnStartPulse" style="padding:6px 14px; font-size:11.5px;">🚀 Önizlemedeki Pop-up &amp; Bildirimi Yayına Al (Tek Seferlik)</button>
-                  </div>
-                </div>
+                <button type="button" class="collapse-btn" onclick="jumpToNotificationCenter()" style="font-size:11px; padding:4px 10px; border-color:rgba(244,162,97,0.45); color:#F4A261;">🔔 Bildirim Merkezine Git ➔</button>
               </div>
 
               <div class="reviews-grid">
@@ -13692,6 +13613,112 @@ def analytics_dashboard_page(
                     {rows_html}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SEKME 6 (MODÜL 5): BAĞIMSIZ BİLDİRİM & POP-UP GÖNDERİM MERKEZİ SAYFASI -->
+        <div id="tabPane_tab6" class="tab-pane">
+          <div class="bento-card" id="satisfactionPulseCard" style="border-left:4px solid #F4A261;">
+            <div class="section-head" style="margin-bottom:14px;">
+              <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <span style="font-size:15px; font-weight:800; color:#F4A261;">🔔 Önizlemeli Pop-up &amp; Push Bildirim Merkezi</span>
+                <span class="badge" id="pulseStatusBadge" style="background:{pulse_status_bg}; color:{pulse_status_col}; font-size:11.5px; padding:4px 10px;">{pulse_status_badge}</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <span class="badge" style="background:rgba(244,162,97,0.14); color:#D97706; font-size:11.5px; padding:4px 10px;" title="Bildirimi Gören Tekil Cihaz">👁️ Gören Cihaz: <strong id="pulseShownCnt" style="margin-left:3px;">{int(pulse_info.get('shown_count', 0) or 0)}</strong></span>
+                <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669; font-size:11.5px; padding:4px 10px;" title="Olumlu Aksiyon / Davet / Memnun">😍 Olumlu / Davet: <strong id="pulseSatisfiedCnt" style="margin-left:3px;">{int(pulse_info.get('satisfied_count', 0) or 0)}</strong></span>
+                <span class="badge" onclick="jumpToInAppFeedbacks()" style="background:rgba(var(--stage-5-rgb),0.14); color:var(--stage-5); font-size:11.5px; padding:4px 10px; cursor:pointer;" title="Sorun Devam Ediyor (Kokpite Geri Bildirim Düştü — Mesajlara Git)">💬 Sorun Bildiren: <strong id="pulseIssueCnt" style="margin-left:3px;">{int(pulse_info.get('issue_persists_count', 0) or 0)}</strong></span>
+              </div>
+            </div>
+
+            <div id="pulseConfigDrawer" style="display:block;">
+              <!-- 3 HAZIR ŞABLON ÇİPİ -->
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:14px; padding:10px 12px; border-radius:12px; background:rgba(244,162,97,0.08); border:1px solid rgba(244,162,97,0.24);">
+                <span style="font-size:11.5px; font-weight:800; color:#D97706;">⚡ Hazır Kampanya Şablonu Seç:</span>
+                <button type="button" class="btn" id="btnTplFounderVip" onclick="applyPulseTemplate('founder_vip_family')" style="font-size:11.5px; padding:6px 12px; border-color:rgba(244,162,97,0.55); color:#D97706; font-weight:800;">👑 Kurucu VIP Aile Hediyesi (+2 Ücretsiz Koltuk)</button>
+                <button type="button" class="btn" id="btnTplSleepFix" onclick="applyPulseTemplate('sleep_save_fix')" style="font-size:11.5px; padding:6px 12px; font-weight:700;">🔔 Çözüm &amp; Memnuniyet Yoklaması</button>
+                <button type="button" class="btn" id="btnTplFeature" onclick="applyPulseTemplate('feature_announce')" style="font-size:11.5px; padding:6px 12px; font-weight:700;">✨ Yeni Özellik Duyurusu</button>
+              </div>
+
+              <div class="bento-split-2col-equal" style="align-items:start;">
+                <!-- SOL SÜTUN: HEDEFLEME, METİN & GÖNDERİM FORMU -->
+                <div class="step-box" style="border-left:4px solid #D97706; padding:16px;">
+                  <div style="font-size:12.5px; font-weight:800; color:var(--text-primary); margin-bottom:10px;">🎯 1. Hedef Kitle, Platform &amp; Mesaj Tasarımı</div>
+                  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; margin-bottom:10px;">
+                    <div>
+                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Hedef Kitle</div>
+                      <select id="pulseTargetAudience" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;">
+                        <option value="vip_primary" {'selected' if pulse_info.get('target_audience') == 'vip_primary' else ''}>👑 Sadece Aktif Ana VIP Aboneler</option>
+                        <option value="all" {'selected' if pulse_info.get('target_audience', 'all') == 'all' else ''}>🌍 Tüm Kullanıcılar</option>
+                        <option value="free_only" {'selected' if pulse_info.get('target_audience') == 'free_only' else ''}>🆓 Sadece Abone Olmayanlar</option>
+                      </select>
+                    </div>
+                    <div>
+                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Platform</div>
+                      <select id="pulseTargetPlat" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;">
+                        <option value="all" {'selected' if pulse_info.get('target_platform') == 'all' else ''}>📱 iOS + Android (Tümü)</option>
+                        <option value="ios" {'selected' if pulse_info.get('target_platform', 'ios') == 'ios' else ''}>🍏 Sadece iOS</option>
+                        <option value="android" {'selected' if pulse_info.get('target_platform') == 'android' else ''}>🤖 Sadece Android</option>
+                      </select>
+                    </div>
+                    <div>
+                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Kart Tipi &amp; Aksiyon</div>
+                      <select id="pulseCtaAction" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;">
+                        <option value="family_invite" {'selected' if pulse_info.get('cta_action') == 'family_invite' else ''}>👨‍👩‍👧 6 Haneli Aile Kodu &amp; WhatsApp Davet</option>
+                        <option value="satisfaction_vote" {'selected' if pulse_info.get('cta_action', 'satisfaction_vote') == 'satisfaction_vote' else ''}>🔔 Çözüm Yoklaması (Evet Düzeldi / Sorun Var)</option>
+                        <option value="dismiss_only" {'selected' if pulse_info.get('cta_action') == 'dismiss_only' else ''}>✨ Tek Butonlu Bilgilendirme</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px;">
+                    <div>
+                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Üst Rozet</div>
+                      <input type="text" id="pulseBadgeInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('badge_tr') or '🔔 MIŞIL DUYURU'))}" placeholder="Üst Rozet (Örn: 👑 KURUCU VIP AİLE HEDİYESİ)" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;" />
+                    </div>
+                    <div>
+                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Ana Buton Metni</div>
+                      <input type="text" id="pulseCtaPrimaryInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('cta_primary_tr') or ''))}" placeholder="Buton Metni (Boşsa şablona göre otomatik)" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;" />
+                    </div>
+                  </div>
+
+                  <div style="margin-bottom:8px;">
+                    <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Bildirim &amp; Pop-up Başlığı</div>
+                    <input type="text" id="pulseTitleInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('title_tr') or 'Uyku ve uyanma saatleri kaydı iyileştirildi'))}" placeholder="Başlık (Örn: Mışıl'ın İlk VIP Ailelerinden Olduğunuz İçin Teşekkürler!)" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;" />
+                  </div>
+
+                  <div style="margin-bottom:10px;">
+                    <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Mesaj / Alt Açıklama</div>
+                    <textarea id="pulseQuestionInput" rows="3" oninput="renderLivePulsePhonePreview()" placeholder="Mesaj / Alt açıklama..." style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px; font-family:inherit; resize:vertical;">{html.escape(str(pulse_info.get('question_tr') or 'Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?'))}</textarea>
+                  </div>
+
+                  <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px; font-size:11.5px; color:var(--text-secondary);">
+                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                      <input type="checkbox" id="pulseQuietGuardCheck" {'checked' if pulse_info.get('quiet_hours_guard', True) else ''} onchange="renderLivePulsePhonePreview()" />
+                      <span>🌙 Gece &amp; Ses Kalkanı (Sadece 08:00–21:00 ve ninni/uyku kapalıyken göster)</span>
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                      <input type="checkbox" id="pulseLocalPushCheck" {'checked' if pulse_info.get('send_local_push', False) else ''} onchange="renderLivePulsePhonePreview()" />
+                      <span>📲 Yerel Push Bildirimi de Gönder (Native Bildirim Çubuğu)</span>
+                    </label>
+                  </div>
+
+                  <input type="hidden" id="pulseRefAuthor" value="{html.escape(str(pulse_info.get('reference_author') or 'Rabia Özcan Kahya'))}" />
+                  <input type="hidden" id="pulseRefReviewId" value="{html.escape(str(pulse_info.get('reference_review_id') or ''))}" />
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px dashed var(--border-subtle);">
+                    <button type="button" class="btn" onclick="submitSatisfactionPulseConfig(false)" id="btnStopPulse" style="padding:8px 14px; font-size:12px;">⏹️ Durdur (Kimseye Çıkmasın)</button>
+                    <button type="button" class="subcat-pill active" onclick="submitSatisfactionPulseConfig(true)" id="btnStartPulse" style="padding:8px 16px; font-size:12px; font-weight:800;">🚀 Önizlemedeki Pop-up &amp; Bildirimi Yayına Al (Tek Seferlik)</button>
+                  </div>
+                </div>
+
+                <!-- SAĞ SÜTUN: CANLI İPHONE TELEFON ÖNİZLEME MAKETİ -->
+                <div class="step-box" style="border-left:4px solid #7C3AED; padding:16px;">
+                  <div style="font-size:12.5px; font-weight:800; color:var(--text-primary); margin-bottom:10px;">📱 2. Canlı iPhone &amp; Android Ekran Önizlemesi</div>
+                  <div id="livePulsePhonePreview" style="background:#141218; border:1.5px solid rgba(232,185,117,0.42); border-radius:20px; padding:16px; color:#FAF5EE;">
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -13779,6 +13806,10 @@ def analytics_dashboard_page(
           <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab4" onclick="switchTab('tab4')">
             <span class="dock-ico">⭐</span>
             <span>Trafik</span>
+          </button>
+          <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab6" onclick="switchTab('tab6')">
+            <span class="dock-ico">🔔</span>
+            <span>Bildirim</span>
           </button>
           <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab5" onclick="switchTab('tab5')">
             <span class="dock-ico">🏛️</span>
@@ -13869,6 +13900,17 @@ def analytics_dashboard_page(
         function jumpToInAppFeedbacks() {{
           switchTab('tab4');
           var el = document.getElementById('inAppFeedbacksCard');
+          if (el && el.scrollIntoView) {{
+            setTimeout(function() {{
+              try {{ el.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ el.scrollIntoView(); }}
+            }}, 40);
+          }}
+        }}
+
+        function jumpToNotificationCenter() {{
+          switchTab('tab6');
+          renderLivePulsePhonePreview();
+          var el = document.getElementById('satisfactionPulseCard');
           if (el && el.scrollIntoView) {{
             setTimeout(function() {{
               try {{ el.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ el.scrollIntoView(); }}
@@ -14138,6 +14180,7 @@ def analytics_dashboard_page(
         }}
 
         function prefillAndTriggerPulse(plat, authorName, revId, revTitle) {{
+          switchTab('tab6');
           var drawer = document.getElementById('pulseConfigDrawer');
           var platSel = document.getElementById('pulseTargetPlat');
           var audSel = document.getElementById('pulseTargetAudience');
@@ -14157,7 +14200,7 @@ def analytics_dashboard_page(
           renderLivePulsePhonePreview();
           var card = document.getElementById('satisfactionPulseCard');
           if (card && card.scrollIntoView) {{
-            try {{ card.scrollIntoView({{ behavior: 'smooth', block: 'center' }}); }} catch (_se) {{ card.scrollIntoView(); }}
+            try {{ card.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ card.scrollIntoView(); }}
           }}
         }}
 
@@ -14340,6 +14383,9 @@ def analytics_dashboard_page(
             targetBtn.classList.add('active');
             if (targetMobBtn) targetMobBtn.classList.add('active');
             localStorage.setItem('mishil_dash_active_tab', tabId);
+            if (tabId === 'tab6') {{
+              renderLivePulsePhonePreview();
+            }}
           }}
           var heroCard = document.getElementById('conversionBridgeCard');
           var heroBtn = document.getElementById('btnToggleHeroFunnel');
@@ -14812,8 +14858,11 @@ def analytics_dashboard_page(
           }} catch (_he) {{}}
 
           var savedTab = localStorage.getItem('mishil_dash_active_tab');
+          renderLivePulsePhonePreview();
           if (window.location.hash === '#inAppFeedbacksCard') {{
             jumpToInAppFeedbacks();
+          }} else if (window.location.hash === '#satisfactionPulseCard' || window.location.hash === '#notifications') {{
+            jumpToNotificationCenter();
           }} else if (savedTab && document.getElementById('tabPane_' + savedTab)) {{
             switchTab(savedTab);
           }}

@@ -1412,6 +1412,11 @@ def test_dynamic_star_distribution_and_satisfaction_pulse_flow(client, db_sessio
     assert 'id="sideKpiStars"' in dash_html
     assert 'id="convStarsPill"' in dash_html
     assert 'id="satisfactionPulseCard"' in dash_html
+    assert 'id="tabPane_tab6"' in dash_html
+    assert 'id="tabBtn_tab6"' in dash_html
+    assert 'id="mobDockBtn_tab6"' in dash_html
+    assert "🔔 5. Bildirim Merkezi" in dash_html
+    assert "function jumpToNotificationCenter()" in dash_html
     assert "function jumpToStarDistribution()" in dash_html
     assert "Mağaza: ★ 4.6 (10)" in dash_html
     assert "Yazılı: ★ 4.3 (6)" in dash_html
@@ -1649,6 +1654,11 @@ def test_cockpit_unified_in_app_feedbacks_integration(client, db_session, monkey
     redir_res = client.get("/admin/feedbacks", params={"pin": "MISIL-REV-9842"}, follow_redirects=False)
     assert redir_res.status_code in (302, 307)
     assert "/api/v1/analytics/dashboard?pin=MISIL-REV-9842#inAppFeedbacksCard" in redir_res.headers.get("location", "")
+
+    # /admin/notifications kısayolu doğrudan bağımsız Bildirim Merkezi (#satisfactionPulseCard / #tabPane_tab6) sayfasına yönlendirmeli
+    notif_redir = client.get("/admin/notifications", params={"pin": "MISIL-REV-9842"}, follow_redirects=False)
+    assert notif_redir.status_code in (302, 307)
+    assert "/api/v1/analytics/dashboard?pin=MISIL-REV-9842#satisfactionPulseCard" in notif_redir.headers.get("location", "")
 
     # /api/v1/analytics/summary içinde in_app_feedbacks JSON dizisi dönmeli
     sum_res = client.get("/api/v1/analytics/summary", params={"pin": "MISIL-REV-9842"})

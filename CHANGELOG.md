@@ -2,6 +2,15 @@
  
 Tüm önemli değişiklikler bu dosyada belgelenecektir.
 
+## [4.58.13-cockpit-standalone-notification-center-page] - 2026-11-28 (Yerel Doğrulama — Kurucu Kokpitinde (`/admin/analytics`) Bildirim & Pop-up Gönderim Merkezinin `💬 Yazılı Mağaza Yorumları` İçinden Çıkarılıp Sol Menüde Bağımsız `🔔 5. Bildirim Merkezi` Sayfası (`#tabPane_tab6`) ve `/admin/notifications` Doğrudan Rotası Olarak Ayrılması • 🟢 Yeni Native EAS Build Gerekmez)
+### 🔔📱 Bağımsız Bildirim & Pop-up Gönderim Merkezi Sayfası (`app/api/v1/endpoints/analytics.py`, `app/main.py`, `tests/test_analytics_cockpit_resilience.py`)
+1. **İcra Modu & Doğrulama (`AGENTS.md §5.2`):**
+   - **İcra Modu:** Tek Ajan (Yalnızca Antigravity — Claude/Codex CLI çalıştırılmadı; `15/15 pytest PASS` ile doğrulandı).
+2. **Sol Menüde ve Mobil Alt Barda Bağımsız `🔔 5. Bildirim Merkezi` Sayfası (`#tabPane_tab6` & `/admin/notifications`):**
+   - Bildirim ve pop-up tasarım merkezi (`#satisfactionPulseCard`), 4. sekmenin altındaki `💬 Yazılı Mağaza Yorumları` kartının içinden çıkarılarak sol menüdeki `MODÜLLER` listesine **`🔔 5. Bildirim Merkezi`** (`#tabBtn_tab6`, mobil alt barda `#mobDockBtn_tab6`) olarak kendi bağımsız tam sayfasına (`#tabPane_tab6`) taşındı.
+   - `app/main.py` içerisine doğrudan Bildirim Merkezi sayfasını açan `GET /admin/notifications` kısayolu eklendi.
+   - Gizli çekmece (`⚙️ Tasarla & Gönder` ➔ `display:none`) kaldırılarak sayfa açılır açılmaz **Sol sütunda** 3 hazır şablon (`👑 Kurucu VIP Aile Hediyesi`, `🔔 Çözüm Yoklaması`, `✨ Yeni Özellik Duyurusu`) + hedefleme/mesaj tasarım formu, **Sağ sütunda** ise **📱 Canlı iPhone & Android Ekran Önizlemesi (`#livePulsePhonePreview`)** ve üstte canlı gönderim sayaçları (`👁️ Gören Cihaz`, `😍 Olumlu / Davet`, `💬 Sorun Bildiren`) her zaman tam boy açık hale getirildi.
+
 ## [4.58.12-math-simplification-and-cockpit-preview-pulse-center] - 2026-11-28 (Yerel Doğrulama — `repairCorruptedRoutineTimestamps`, `calculateMışılSpot`, `saveLiveSleepStartEdit` ve `renderHomeTodayTimeline` Zaman/Uyku Matematiği Sadeleştirmesi + Kurucu Kokpiti (`/admin/analytics`) Canlı iPhone Önizlemeli Pop-up & Push Bildirim Gönderim Merkezi • 🟢 Yeni Native EAS Build Gerekmez)
 ### 🧮🔔 Zaman/Uyku Kilitlerinin Saf Matematikle Sadeleştirilmesi & Kokpit Önizlemeli Pop-up + Bildirim Merkezi (`public/app.html`, `app/api/v1/endpoints/analytics.py`, `mobile/features/webview/offlineHtml.generated.ts`, `tests/test_analytics_cockpit_resilience.py`)
 1. **3'lü Gerçek CLI Konsensüsü & Sıfır-Regresyon Denetimi (`AGENTS.md §5.1–§5.2`):**
