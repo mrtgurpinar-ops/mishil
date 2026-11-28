@@ -1870,6 +1870,30 @@ def test_notification_center_delivery_categories_and_date_sorted_history(client,
     assert "📲 Push Bildirimi" in dash_html
     assert "🪟 Pop-up" in dash_html
 
+    # Kokpitin render edilen inline <script> bloğunun sıfır JS sözdizimi hatası (SyntaxError) içerdiğini node --check ile doğrula
+    import shutil
+    import subprocess
+    import tempfile
+    import os
+
+    s_idx = dash_html.find("<script>")
+    e_idx = dash_html.rfind("</script>")
+    assert s_idx > -1 and e_idx > s_idx
+    script_body = dash_html[s_idx + len("<script>") : e_idx]
+    node_bin = shutil.which("node")
+    if node_bin:
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write(script_body)
+            tmp_js_path = tf.name
+        try:
+            chk = subprocess.run([node_bin, "--check", tmp_js_path], capture_output=True, text=True, timeout=15)
+            assert chk.returncode == 0, f"Cockpit inline JS SyntaxError: {chk.stderr}"
+        finally:
+            try:
+                os.remove(tmp_js_path)
+            except OSError:
+                pass
+
 
 
 

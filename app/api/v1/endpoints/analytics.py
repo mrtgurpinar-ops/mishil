@@ -10086,7 +10086,7 @@ def analytics_dashboard_page(
           <td>{ph_st_badge}</td>
           <td>
             <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
-              <button type="button" class="btn" onclick="reusePulseFromHistory('{ph_pid}')" style="font-size:10.5px; padding:4px 8px;">🔄 Forma Yükle</button>
+              <button type="button" class="btn" data-pulse-id="{ph_pid}" onclick="reusePulseFromHistory(this.dataset.pulseId)" style="font-size:10.5px; padding:4px 8px;">🔄 Forma Yükle</button>
               {ph_stop_btn}
             </div>
           </td>
@@ -14635,7 +14635,7 @@ def analytics_dashboard_page(
                 '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.14); color:var(--stage-5);">💬 ' + issCnt + '</span>' +
               '</td>' +
               '<td>' + stBadge + '</td>' +
-              '<td><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><button type="button" class="btn" onclick="reusePulseFromHistory(\'' + pid + '\')" style="font-size:10.5px; padding:4px 8px;">🔄 Forma Yükle</button>' + stopBtn + '</div></td>' +
+              '<td><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><button type="button" class="btn" data-pulse-id="' + pid + '" onclick="reusePulseFromHistory(this.dataset.pulseId)" style="font-size:10.5px; padding:4px 8px;">🔄 Forma Yükle</button>' + stopBtn + '</div></td>' +
             '</tr>';
           }}
           tbody.innerHTML = rowsOut;

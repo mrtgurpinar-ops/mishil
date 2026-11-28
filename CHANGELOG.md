@@ -2,6 +2,14 @@
  
 Tüm önemli değişiklikler bu dosyada belgelenecektir.
 
+## [4.58.15-cockpit-mobile-menu-js-escape-fix] - 2026-11-28 (Yerel Doğrulama — Kurucu Kokpitinde (`/admin/analytics`) `renderNotificationHistoryTable` İçindeki Python `f-string` Tek Tırnak Kaçışı (`\'`) Kaynaklı JS `SyntaxError` Hatasının `this.dataset.pulseId` İle Giderilmesi, Mobil & Masaüstü Menü Butonlarının (`switchTab`) Aktifleştirilmesi ve `node --check` Otomatik JS Sözdizimi Test Kilidi • 🟢 Yeni Native EAS Build Gerekmez)
+### 🛠️📱 Mobil & Masaüstü Kokpit Menü Butonları JS Sözdizimi Onarımı (`app/api/v1/endpoints/analytics.py`, `tests/test_analytics_cockpit_resilience.py`)
+1. **İcra Modu & Doğrulama (`AGENTS.md §5.2`):**
+   - **İcra Modu:** Tek Ajan (Yalnızca Antigravity — Claude/Codex CLI çalıştırılmadı; `16/16 pytest PASS` + `node --check` 0 hata ile doğrulandı).
+2. **Kök Neden & Onarım:**
+   - `analytics.py` içindeki Python `f"""..."""` bloğunda `onclick="reusePulseFromHistory(\'' + pid + '\')"` satırındaki `\'` kaçışının Python tarafından yutularak tarayıcıda `SyntaxError: Unexpected string` üretmesi ve tüm kokpit `<script>` bloğunu (`switchTab` menü geçişlerini) durdurması, `data-pulse-id` + `onclick="reusePulseFromHistory(this.dataset.pulseId)"` yapısına geçilerek tamamen giderildi.
+   - `test_analytics_cockpit_resilience.py` içine render edilen kokpit `<script>` bloğunu her testte `node --check` ile denetleyen kalıcı regresyon kilidi eklendi.
+
 ## [4.58.14-cockpit-notification-center-categories-and-history] - 2026-11-28 (Yerel Doğrulama — Kurucu Kokpiti `🔔 5. Bildirim Merkezi` (`/admin/notifications`) İçinde `🪟 Pop-up` / `📲 Push` / `🔔 Pop-up + Push` Gönderim Kategorisi Seçicisi, Kategoriye Göre Değişen Canlı Telefon Önizlemesi, Net `🔔 Bildirimi Gönder` Butonu, Alt Alanda Tarih Bazlı `📜 Gönderilen Bildirimler Geçmişi` Tablosu (`satisfaction_pulse_history`), `pulse_id` Bazlı Sayaç Mutabakatı ve `MishilUnifiedWebView.tsx` `TRIGGER_CAMPAIGN_NOTIFICATION` Native Push Köprüsü • 🟢 WebView/Kokpit Katmanı Railway İle Anında Canlıya Geçer)
 ### 🔔📜 Gönderim Kategorili (`Pop-up / Push`) & Tarih Bazlı Geçmiş Tablolu Tam Teşekküllü Bildirim Merkezi (`app/api/v1/endpoints/analytics.py`, `public/app.html`, `mobile/features/webview/offlineHtml.generated.ts`, `mobile/features/notifications/careNotificationEngine.ts`, `mobile/components/MishilUnifiedWebView.tsx`, `tests/test_analytics_cockpit_resilience.py`)
 1. **Seviye 2 3'lü Gerçek CLI Konsensüsü (`AGENTS.md §5.1–§5.2`):**
