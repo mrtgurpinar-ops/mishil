@@ -24905,10 +24905,13 @@
                 if ((Array.isArray(_famMembers) && _famMembers.length >= 3) || !_fCodeDisp || _fCodeDisp.length < 4) return;
               }
 
-              var existingCard = document.getElementById('mishil-satisfaction-pulse-banner');
-              if (existingCard) existingCard.remove();
-              var card = document.createElement('div');
-              card.id = 'mishil-satisfaction-pulse-banner';
+              var _delivChan = String(pData.delivery_channel || (pData.send_local_push ? 'popup_and_push' : 'popup')).toLowerCase();
+              if (_delivChan !== 'popup' && _delivChan !== 'push' && _delivChan !== 'popup_and_push') {
+                _delivChan = pData.send_local_push ? 'popup_and_push' : 'popup';
+              }
+              var _shouldShowPopup = (_delivChan === 'popup' || _delivChan === 'popup_and_push');
+              var _shouldSendPush = (_delivChan === 'push' || _delivChan === 'popup_and_push' || Boolean(pData.send_local_push));
+
               var titleTxt = pData.title_tr || trEnDe('Uyku saatleri kaydı iyileştirildi', 'Sleep time logging improved', 'Schlafzeit-Speicherung verbessert');
               var qTxt = pData.question_tr || trEnDe('Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?', 'Are your sleep logs working smoothly after our latest update?', 'Funktionieren Ihre Schlafeinträge nach dem Update reibungslos?');
               var badgeTxt = pData.badge_tr || (_ctaAction === 'family_invite' ? '👑 KURUCU VIP AİLE HEDİYESİ' : '🔔 MIŞIL DUYURU');
@@ -24918,58 +24921,66 @@
                     ? trEnDe('✨ Teşekkürler, Anladım', '✨ Got It, Thanks', '✨ Verstanden, danke')
                     : trEnDe('😍 Evet, Düzeldi', '😍 Yes, Fixed!', '😍 Ja, super!')));
 
-              if (_ctaAction === 'family_invite') {
-                var _fCodeDisp = (typeof getOrGenerateFamilyCode === 'function') ? getOrGenerateFamilyCode() : (localStorage.getItem('mishil_family_code') || '—');
-                var _mCnt = Math.min(3, Math.max(1, Array.isArray(_famMembers) ? _famMembers.length : 1));
-                var _seat2Filled = _mCnt >= 2;
-                var _seat3Filled = _mCnt >= 3;
-                card.style.cssText = 'position:fixed; inset:0; z-index:10005; background:rgba(12,10,16,0.74); backdrop-filter:blur(8px); display:flex; align-items:center; justify-content:center; padding:18px;';
-                card.innerHTML =
-                  '<div style="width:100%; max-width:385px; background:linear-gradient(165deg,#25202D 0%,#18151F 100%); border:1.5px solid rgba(232,185,117,0.48); border-radius:26px; padding:22px 18px 18px; box-shadow:0 24px 60px rgba(0,0,0,0.68); text-align:center; color:#FAF5EE;">' +
-                    '<div style="display:inline-flex; align-items:center; gap:6px; background:rgba(232,185,117,0.16); border:1px solid rgba(232,185,117,0.45); color:#F3CA8A; font-size:10.5px; font-weight:800; padding:5px 12px; border-radius:999px; margin-bottom:12px;">' + escapeHtml(badgeTxt) + '</div>' +
-                    '<div style="width:58px; height:58px; margin:0 auto 10px; border-radius:18px; background:rgba(243,202,138,0.16); border:1.5px solid rgba(243,202,138,0.45); display:flex; align-items:center; justify-content:center; font-size:30px;">👨‍👩‍👧</div>' +
-                    '<div style="font-size:17.5px; font-weight:800; color:#FAF5EE; line-height:1.3; margin-bottom:7px;">' + escapeHtml(titleTxt) + '</div>' +
-                    '<div style="font-size:12.5px; color:rgba(250,245,238,0.82); line-height:1.5; margin-bottom:14px;">' + escapeHtml(qTxt) + '</div>' +
-                    '<div style="background:rgba(255,255,255,0.045); border:1px solid rgba(232,185,117,0.28); border-radius:16px; padding:12px; margin-bottom:14px; text-align:left;">' +
-                      '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">' +
-                        '<span style="font-size:11.5px; font-weight:700; color:#F3CA8A;">✨ Aile Koltuklarınız (' + _mCnt + ' / 3 Kişi)</span>' +
-                        '<span style="background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.4); color:#86EFAC; font-size:10px; font-weight:800; padding:2px 7px; border-radius:7px;">Üyeliğinize Dahil • ₺0</span>' +
+              var card = null;
+              if (_shouldShowPopup) {
+                var existingCard = document.getElementById('mishil-satisfaction-pulse-banner');
+                if (existingCard) existingCard.remove();
+                card = document.createElement('div');
+                card.id = 'mishil-satisfaction-pulse-banner';
+
+                if (_ctaAction === 'family_invite') {
+                  var _fCodeDisp = (typeof getOrGenerateFamilyCode === 'function') ? getOrGenerateFamilyCode() : (localStorage.getItem('mishil_family_code') || '—');
+                  var _mCnt = Math.min(3, Math.max(1, Array.isArray(_famMembers) ? _famMembers.length : 1));
+                  var _seat2Filled = _mCnt >= 2;
+                  var _seat3Filled = _mCnt >= 3;
+                  card.style.cssText = 'position:fixed; inset:0; z-index:10005; background:rgba(12,10,16,0.74); backdrop-filter:blur(8px); display:flex; align-items:center; justify-content:center; padding:18px;';
+                  card.innerHTML =
+                    '<div style="width:100%; max-width:385px; background:linear-gradient(165deg,#25202D 0%,#18151F 100%); border:1.5px solid rgba(232,185,117,0.48); border-radius:26px; padding:22px 18px 18px; box-shadow:0 24px 60px rgba(0,0,0,0.68); text-align:center; color:#FAF5EE;">' +
+                      '<div style="display:inline-flex; align-items:center; gap:6px; background:rgba(232,185,117,0.16); border:1px solid rgba(232,185,117,0.45); color:#F3CA8A; font-size:10.5px; font-weight:800; padding:5px 12px; border-radius:999px; margin-bottom:12px;">' + escapeHtml(badgeTxt) + '</div>' +
+                      '<div style="width:58px; height:58px; margin:0 auto 10px; border-radius:18px; background:rgba(243,202,138,0.16); border:1.5px solid rgba(243,202,138,0.45); display:flex; align-items:center; justify-content:center; font-size:30px;">👨‍👩‍👧</div>' +
+                      '<div style="font-size:17.5px; font-weight:800; color:#FAF5EE; line-height:1.3; margin-bottom:7px;">' + escapeHtml(titleTxt) + '</div>' +
+                      '<div style="font-size:12.5px; color:rgba(250,245,238,0.82); line-height:1.5; margin-bottom:14px;">' + escapeHtml(qTxt) + '</div>' +
+                      '<div style="background:rgba(255,255,255,0.045); border:1px solid rgba(232,185,117,0.28); border-radius:16px; padding:12px; margin-bottom:14px; text-align:left;">' +
+                        '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">' +
+                          '<span style="font-size:11.5px; font-weight:700; color:#F3CA8A;">✨ Aile Koltuklarınız (' + _mCnt + ' / 3 Kişi)</span>' +
+                          '<span style="background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.4); color:#86EFAC; font-size:10px; font-weight:800; padding:2px 7px; border-radius:7px;">Üyeliğinize Dahil • ₺0</span>' +
+                        '</div>' +
+                        '<div style="display:flex; gap:6px; margin-bottom:10px;">' +
+                          '<div style="flex:1; background:rgba(232,185,117,0.14); border:1px solid rgba(232,185,117,0.5); border-radius:10px; padding:6px 4px; text-align:center; font-size:10.5px; color:#F3CA8A; font-weight:700;">👩 Siz<br><span style="font-size:9px; opacity:0.85;">👑 Kurucu VIP</span></div>' +
+                          '<div style="flex:1; background:rgba(255,255,255,0.05); border:1px ' + (_seat2Filled ? 'solid rgba(74,222,128,0.45)' : 'dashed rgba(232,185,117,0.35)') + '; border-radius:10px; padding:6px 4px; text-align:center; font-size:10.5px; color:#FAF5EE; font-weight:700;">' + (_seat2Filled ? '✓ 2. Aile Üyesi<br><span style="font-size:9px; color:#86EFAC;">Bağlı</span>' : '➕ Eş / Baba<br><span style="font-size:9px; color:#86EFAC;">Ücretsiz Koltuk</span>') + '</div>' +
+                          '<div style="flex:1; background:rgba(255,255,255,0.05); border:1px ' + (_seat3Filled ? 'solid rgba(74,222,128,0.45)' : 'dashed rgba(232,185,117,0.35)') + '; border-radius:10px; padding:6px 4px; text-align:center; font-size:10.5px; color:#FAF5EE; font-weight:700;">' + (_seat3Filled ? '✓ 3. Aile Üyesi<br><span style="font-size:9px; color:#86EFAC;">Bağlı</span>' : '➕ Anneanne<br><span style="font-size:9px; color:#86EFAC;">Ücretsiz Koltuk</span>') + '</div>' +
+                        '</div>' +
+                        '<div style="display:flex; align-items:center; justify-content:space-between; background:rgba(15,13,20,0.78); border:1px solid rgba(255,255,255,0.12); border-radius:10px; padding:8px 11px;">' +
+                          '<span style="font-size:11px; color:rgba(250,245,238,0.7);">6 Haneli Aile Kodunuz:</span>' +
+                          '<strong style="font-size:14px; font-weight:800; color:#F3CA8A; letter-spacing:2px;">' + escapeHtml(_fCodeDisp) + '</strong>' +
+                        '</div>' +
                       '</div>' +
-                      '<div style="display:flex; gap:6px; margin-bottom:10px;">' +
-                        '<div style="flex:1; background:rgba(232,185,117,0.14); border:1px solid rgba(232,185,117,0.5); border-radius:10px; padding:6px 4px; text-align:center; font-size:10.5px; color:#F3CA8A; font-weight:700;">👩 Siz<br><span style="font-size:9px; opacity:0.85;">👑 Kurucu VIP</span></div>' +
-                        '<div style="flex:1; background:rgba(255,255,255,0.05); border:1px ' + (_seat2Filled ? 'solid rgba(74,222,128,0.45)' : 'dashed rgba(232,185,117,0.35)') + '; border-radius:10px; padding:6px 4px; text-align:center; font-size:10.5px; color:#FAF5EE; font-weight:700;">' + (_seat2Filled ? '✓ 2. Aile Üyesi<br><span style="font-size:9px; color:#86EFAC;">Bağlı</span>' : '➕ Eş / Baba<br><span style="font-size:9px; color:#86EFAC;">Ücretsiz Koltuk</span>') + '</div>' +
-                        '<div style="flex:1; background:rgba(255,255,255,0.05); border:1px ' + (_seat3Filled ? 'solid rgba(74,222,128,0.45)' : 'dashed rgba(232,185,117,0.35)') + '; border-radius:10px; padding:6px 4px; text-align:center; font-size:10.5px; color:#FAF5EE; font-weight:700;">' + (_seat3Filled ? '✓ 3. Aile Üyesi<br><span style="font-size:9px; color:#86EFAC;">Bağlı</span>' : '➕ Anneanne<br><span style="font-size:9px; color:#86EFAC;">Ücretsiz Koltuk</span>') + '</div>' +
-                      '</div>' +
-                      '<div style="display:flex; align-items:center; justify-content:space-between; background:rgba(15,13,20,0.78); border:1px solid rgba(255,255,255,0.12); border-radius:10px; padding:8px 11px;">' +
-                        '<span style="font-size:11px; color:rgba(250,245,238,0.7);">6 Haneli Aile Kodunuz:</span>' +
-                        '<strong style="font-size:14px; font-weight:800; color:#F3CA8A; letter-spacing:2px;">' + escapeHtml(_fCodeDisp) + '</strong>' +
-                      '</div>' +
-                    '</div>' +
-                    '<button type="button" id="btnPulseSatisfied" style="width:100%; border:none; border-radius:14px; padding:13px 14px; font-size:13px; font-weight:800; background:linear-gradient(135deg,#F3CA8A 0%,#D99B4E 100%); color:#18141E; cursor:pointer; margin-bottom:8px;">' + escapeHtml(primaryLbl) + '</button>' +
-                    '<button type="button" id="btnPulseCloseX" style="width:100%; background:none; border:none; color:rgba(250,245,238,0.68); font-size:12px; font-weight:600; padding:6px; cursor:pointer;">Teşekkürler, Daha Sonra ✨</button>' +
-                  '</div>';
-              } else {
-                card.style.cssText = 'position:fixed; left:14px; right:14px; bottom:94px; z-index:9998; background:rgba(24,20,36,0.97); border:1.5px solid rgba(244,162,97,0.55); border-radius:22px; padding:14px 16px; box-shadow:0 16px 38px rgba(0,0,0,0.65); color:#FAF5EE; font-family:inherit; backdrop-filter:blur(16px);';
-                var buttonsHtml = (_ctaAction === 'dismiss_only')
-                  ? '<button type="button" id="btnPulseSatisfied" style="width:100%; border:none; border-radius:14px; padding:10px 12px; font-size:12.5px; font-weight:800; background:linear-gradient(135deg,#F3CA8A,#D99B4E); color:#18141E; cursor:pointer;">' + escapeHtml(primaryLbl) + '</button>'
-                  : '<div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">' +
-                      '<button type="button" id="btnPulseSatisfied" style="border:none; border-radius:14px; padding:9px 10px; font-size:12px; font-weight:800; background:linear-gradient(135deg,#74C69D,#40916C); color:#0E1712; cursor:pointer;">' +
-                        escapeHtml(primaryLbl) +
-                      '</button>' +
-                      '<button type="button" id="btnPulseIssue" style="border:1px solid rgba(244,162,97,0.45); border-radius:14px; padding:9px 10px; font-size:12px; font-weight:700; background:rgba(255,255,255,0.06); color:#FAF5EE; cursor:pointer;">' +
-                        escapeHtml(trEnDe('💬 Sorun Var', '💬 Still an Issue', '💬 Noch ein Problem')) +
-                      '</button>' +
+                      '<button type="button" id="btnPulseSatisfied" style="width:100%; border:none; border-radius:14px; padding:13px 14px; font-size:13px; font-weight:800; background:linear-gradient(135deg,#F3CA8A 0%,#D99B4E 100%); color:#18141E; cursor:pointer; margin-bottom:8px;">' + escapeHtml(primaryLbl) + '</button>' +
+                      '<button type="button" id="btnPulseCloseX" style="width:100%; background:none; border:none; color:rgba(250,245,238,0.68); font-size:12px; font-weight:600; padding:6px; cursor:pointer;">Teşekkürler, Daha Sonra ✨</button>' +
                     '</div>';
-                card.innerHTML =
-                  '<div style="display:inline-flex; align-items:center; gap:5px; background:rgba(244,162,97,0.16); border:1px solid rgba(244,162,97,0.45); color:#F4A261; font-size:9.5px; font-weight:800; padding:3px 9px; border-radius:999px; margin-bottom:6px;">' + escapeHtml(badgeTxt) + '</div>' +
-                  '<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">' +
-                    '<strong style="font-size:13px; color:#F4A261;">🔔 ' + escapeHtml(titleTxt) + '</strong>' +
-                    '<button type="button" id="btnPulseCloseX" style="background:none; border:none; color:#9E94B0; font-size:16px; cursor:pointer; padding:2px 6px;">✕</button>' +
-                  '</div>' +
-                  '<div style="font-size:12.5px; color:#E2DAE8; line-height:1.45; margin-bottom:10px;">' + escapeHtml(qTxt) + '</div>' +
-                  buttonsHtml;
+                } else {
+                  card.style.cssText = 'position:fixed; left:14px; right:14px; bottom:94px; z-index:9998; background:rgba(24,20,36,0.97); border:1.5px solid rgba(244,162,97,0.55); border-radius:22px; padding:14px 16px; box-shadow:0 16px 38px rgba(0,0,0,0.65); color:#FAF5EE; font-family:inherit; backdrop-filter:blur(16px);';
+                  var buttonsHtml = (_ctaAction === 'dismiss_only')
+                    ? '<button type="button" id="btnPulseSatisfied" style="width:100%; border:none; border-radius:14px; padding:10px 12px; font-size:12.5px; font-weight:800; background:linear-gradient(135deg,#F3CA8A,#D99B4E); color:#18141E; cursor:pointer;">' + escapeHtml(primaryLbl) + '</button>'
+                    : '<div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">' +
+                        '<button type="button" id="btnPulseSatisfied" style="border:none; border-radius:14px; padding:9px 10px; font-size:12px; font-weight:800; background:linear-gradient(135deg,#74C69D,#40916C); color:#0E1712; cursor:pointer;">' +
+                          escapeHtml(primaryLbl) +
+                        '</button>' +
+                        '<button type="button" id="btnPulseIssue" style="border:1px solid rgba(244,162,97,0.45); border-radius:14px; padding:9px 10px; font-size:12px; font-weight:700; background:rgba(255,255,255,0.06); color:#FAF5EE; cursor:pointer;">' +
+                          escapeHtml(trEnDe('💬 Sorun Var', '💬 Still an Issue', '💬 Noch ein Problem')) +
+                        '</button>' +
+                      '</div>';
+                  card.innerHTML =
+                    '<div style="display:inline-flex; align-items:center; gap:5px; background:rgba(244,162,97,0.16); border:1px solid rgba(244,162,97,0.45); color:#F4A261; font-size:9.5px; font-weight:800; padding:3px 9px; border-radius:999px; margin-bottom:6px;">' + escapeHtml(badgeTxt) + '</div>' +
+                    '<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">' +
+                      '<strong style="font-size:13px; color:#F4A261;">🔔 ' + escapeHtml(titleTxt) + '</strong>' +
+                      '<button type="button" id="btnPulseCloseX" style="background:none; border:none; color:#9E94B0; font-size:16px; cursor:pointer; padding:2px 6px;">✕</button>' +
+                    '</div>' +
+                    '<div style="font-size:12.5px; color:#E2DAE8; line-height:1.45; margin-bottom:10px;">' + escapeHtml(qTxt) + '</div>' +
+                    buttonsHtml;
+                }
+                document.body.appendChild(card);
               }
-              document.body.appendChild(card);
 
               localStorage.setItem(_seenKey, '1');
               fetch(apiBase + '/api/v1/analytics/satisfaction-pulse/respond', {
@@ -24978,28 +24989,34 @@
                 body: JSON.stringify({ pulse_id: pData.pulse_id, device_uid: _duid, outcome: 'shown', platform: _os, app_version: _activeAppVer })
               }).catch(function() {});
 
-              if (pData.send_local_push && window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
-                try {
-                  window.ReactNativeWebView.postMessage(JSON.stringify({
-                    type: 'TRIGGER_CAMPAIGN_NOTIFICATION',
-                    payload: {
-                      pulseId: pData.pulse_id,
-                      title: pData.title_tr || 'Mışıl Baby',
-                      body: pData.question_tr || ''
-                    }
-                  }));
-                } catch (_npErr) {}
+              if (_shouldSendPush) {
+                if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+                  try {
+                    window.ReactNativeWebView.postMessage(JSON.stringify({
+                      type: 'TRIGGER_CAMPAIGN_NOTIFICATION',
+                      payload: {
+                        pulseId: pData.pulse_id,
+                        title: titleTxt || 'Mışıl Baby',
+                        body: qTxt || ''
+                      }
+                    }));
+                  } catch (_npErr) {}
+                } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+                  try {
+                    new Notification(titleTxt || 'Mışıl Baby', { body: qTxt || '', icon: '/icon-192.png' });
+                  } catch (_wnErr) {}
+                }
               }
 
               var closeBtn = document.getElementById('btnPulseCloseX');
-              if (closeBtn) {
+              if (closeBtn && card) {
                 closeBtn.onclick = function() {
                   localStorage.setItem(_seenKey, '1');
                   card.remove();
                 };
               }
               var satBtn = document.getElementById('btnPulseSatisfied');
-              if (satBtn) {
+              if (satBtn && card) {
                 satBtn.onclick = function() {
                   localStorage.setItem(_seenKey, '1');
                   card.remove();
@@ -25016,7 +25033,7 @@
                 };
               }
               var issBtn = document.getElementById('btnPulseIssue');
-              if (issBtn) {
+              if (issBtn && card) {
                 issBtn.onclick = function() {
                   localStorage.setItem(_seenKey, '1');
                   card.remove();

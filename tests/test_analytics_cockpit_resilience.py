@@ -1754,6 +1754,124 @@ def test_cockpit_csv_exports_and_group_b_paused_state(client, db_session, monkey
     assert "🍼 4–6 Ay: 1" in dash_html
 
 
+def test_notification_center_delivery_categories_and_date_sorted_history(client, db_session, monkeypatch):
+    """
+    v4.58.14:
+    1) Gönderim kategorisi ('popup', 'push', 'popup_and_push') seçiminin hem aktif kampanyada hem de
+       tarih bazlı Gönderilen Bildirimler Geçmişi ('satisfaction_pulse_history') listesinde saklandığını doğrular.
+    2) Yeni bir bildirim gönderildiğinde önceki bildirimin silinmeyip geçmiş listesinde korunduğunu,
+       eski bildirimin pulse_id'siyle gelen gecikmeli yanıtın aktif bildirimin sayacını bozmadan
+       geçmişteki ilgili kaydın sayacını güncellediğini doğrular.
+    3) Kokpit HTML'inde #pulseDeliveryChannel, #btnStartPulse ('🔔 Bildirimi Gönder'),
+       #notificationHistoryCard ve #notificationHistoryTbody alanlarının yer aldığını doğrular.
+    """
+    from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+    from app.db.models import StoreSyncState
+
+    monkeypatch.setenv("MISIL_SKIP_LIVE_STORE_SYNC_IN_SUMMARY", "1")
+    monkeypatch.setattr("app.api.v1.endpoints.analytics._get_live_apple_itunes_rating", lambda: None)
+
+    db_session.query(StoreSyncState).filter(
+        StoreSyncState.state_key.in_(["active_satisfaction_pulse", "satisfaction_pulse_history"])
+    ).delete(synchronize_session=False)
+    db_session.commit()
+    invalidate_analytics_summary_cache(mark_reconcile=False)
+
+    # 1. Bildirim: Sadece Pop-up ('popup')
+    r_popup = client.post(
+        "/api/v1/analytics/satisfaction-pulse",
+        params={"pin": "MISIL-REV-9842"},
+        json={
+            "active": True,
+            "delivery_channel": "popup",
+            "target_platform": "ios",
+            "target_audience": "all",
+            "cta_action": "satisfaction_vote",
+            "badge_tr": "🔔 ÇÖZÜM YOKLAMASI",
+            "title_tr": "1. Kampanya: Uyku Kaydı Pop-up",
+            "question_tr": "Pop-up memnuniyet sorusu",
+            "reset_counters": True,
+        },
+    )
+    assert r_popup.status_code == 200
+    p1_id = r_popup.json()["satisfaction_pulse"]["pulse_id"]
+    assert r_popup.json()["satisfaction_pulse"]["delivery_channel"] == "popup"
+    assert r_popup.json()["satisfaction_pulse"]["send_local_push"] is False
+
+    # 1. Bildirime 1 cihaz 'shown' gönderir
+    client.post(
+        "/api/v1/analytics/satisfaction-pulse/respond",
+        json={"pulse_id": p1_id, "device_uid": "dev_hist_1", "outcome": "shown", "platform": "ios"},
+    )
+
+    # 2. Bildirim: Sadece Push ('push')
+    r_push = client.post(
+        "/api/v1/analytics/satisfaction-pulse",
+        params={"pin": "MISIL-REV-9842"},
+        json={
+            "active": True,
+            "delivery_channel": "push",
+            "target_platform": "all",
+            "target_audience": "all",
+            "cta_action": "dismiss_only",
+            "badge_tr": "✨ YENİ SÜRÜM",
+            "title_tr": "2. Kampanya: Sadece Push Duyurusu",
+            "question_tr": "Push bildirim çubuğu mesajı",
+            "reset_counters": True,
+        },
+    )
+    assert r_push.status_code == 200
+    p2_data = r_push.json()["satisfaction_pulse"]
+    p2_id = p2_data["pulse_id"]
+    assert p2_id != p1_id
+    assert p2_data["delivery_channel"] == "push"
+    assert p2_data["send_local_push"] is True
+
+    # İstemci /satisfaction-pulse/active sorguladığında delivery_channel='push' dönmeli
+    act_res = client.get("/api/v1/analytics/satisfaction-pulse/active", params={"platform": "android", "device_uid": "dev_push_99", "audience": "free"})
+    assert act_res.status_code == 200
+    assert act_res.json()["active"] is True
+    assert act_res.json()["delivery_channel"] == "push"
+    assert act_res.json()["send_local_push"] is True
+
+    # 1. Bildirime (artık geçmişte kalan p1_id) gecikmeli 'satisfied' yanıtı geldiğinde p2'yi bozmamalı, p1'i güncellemelidir
+    client.post(
+        "/api/v1/analytics/satisfaction-pulse/respond",
+        json={"pulse_id": p1_id, "device_uid": "dev_hist_1", "outcome": "satisfied", "platform": "ios"},
+    )
+    # 2. Bildirime (aktif p2_id) yeni bir cihaz 'shown' gönderir
+    client.post(
+        "/api/v1/analytics/satisfaction-pulse/respond",
+        json={"pulse_id": p2_id, "device_uid": "dev_push_99", "outcome": "shown", "platform": "android"},
+    )
+
+    sum_res = client.get("/api/v1/analytics/summary", params={"pin": "MISIL-REV-9842"}).json()
+    hist = sum_res["satisfaction_pulse_history"]
+    assert len(hist) >= 2
+    assert hist[0]["pulse_id"] == p2_id
+    assert hist[0]["delivery_channel"] == "push"
+    assert hist[0]["active"] is True
+    assert hist[0]["shown_count"] == 1
+    assert hist[0]["satisfied_count"] == 0
+
+    p1_hist = next(x for x in hist if x["pulse_id"] == p1_id)
+    assert p1_hist["delivery_channel"] == "popup"
+    assert p1_hist["active"] is False
+    assert p1_hist["shown_count"] == 1
+    assert p1_hist["satisfied_count"] == 1
+
+    dash_html = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"}).text
+    assert 'id="pulseDeliveryChannel"' in dash_html
+    assert 'id="notificationHistoryCard"' in dash_html
+    assert 'id="notificationHistoryTbody"' in dash_html
+    assert "🔔 Bildirimi Gönder" in dash_html
+    assert "1. Kampanya: Uyku Kaydı Pop-up" in dash_html
+    assert "2. Kampanya: Sadece Push Duyurusu" in dash_html
+    assert "📲 Push Bildirimi" in dash_html
+    assert "🪟 Pop-up" in dash_html
+
+
+
 
 
 

@@ -734,3 +734,59 @@ export async function cancelAllCareNotifications(): Promise<void> {
     console.warn('[CareNotification] cancelAllCareNotifications hatası:', err);
   }
 }
+
+export const STORAGE_KEY_CAMPAIGN_PUSH_PREFIX = '@mishil_campaign_push_done_';
+
+/**
+ * Kurucu Kokpitinden ('push' veya 'popup_and_push' kategorisiyle) gönderilen
+ * anlık bildirimleri tekilleştirerek (pulseId bazlı) cihazın native bildirim çubuğuna düşürür.
+ */
+export async function triggerImmediateCampaignNotification(params: {
+  pulseId: string;
+  title: string;
+  body: string;
+}): Promise<{ triggered: boolean; reason?: string }> {
+  if (Platform.OS === 'web') {
+    return { triggered: false, reason: 'web_platform' };
+  }
+  const cleanId = String(params?.pulseId || '').trim();
+  const cleanTitle = String(params?.title || 'Mışıl Baby').trim();
+  const cleanBody = String(params?.body || '').trim();
+  if (!cleanId) {
+    return { triggered: false, reason: 'missing_pulse_id' };
+  }
+  const dedupKey = `${STORAGE_KEY_CAMPAIGN_PUSH_PREFIX}${cleanId}`;
+  try {
+    const alreadyDone = await AsyncStorage.getItem(dedupKey);
+    if (alreadyDone === '1') {
+      return { triggered: false, reason: 'already_triggered' };
+    }
+    const { status: existingStatus } = await Notifications.getPermissionsAsync();
+    let finalStatus = existingStatus;
+    if (existingStatus !== 'granted') {
+      const { status } = await Notifications.requestPermissionsAsync();
+      finalStatus = status;
+    }
+    if (finalStatus !== 'granted') {
+      return { triggered: false, reason: 'permission_denied' };
+    }
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: cleanTitle,
+        body: cleanBody,
+        sound: true,
+        data: {
+          isMishilCampaignNotification: true,
+          pulseId: cleanId,
+        },
+      },
+      trigger: null,
+    });
+    await AsyncStorage.setItem(dedupKey, '1');
+    return { triggered: true };
+  } catch (err) {
+    console.warn('[CareNotification] triggerImmediateCampaignNotification hatası:', err);
+    return { triggered: false, reason: 'schedule_error' };
+  }
+}
+

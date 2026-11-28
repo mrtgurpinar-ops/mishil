@@ -7245,15 +7245,96 @@ def _build_analytics_summary(
         if (pulse_state_row and isinstance(pulse_state_row.snapshot_json, dict))
         else {}
     )
+    pulse_history_row = (
+        db.query(StoreSyncState)
+        .filter(StoreSyncState.state_key == "satisfaction_pulse_history")
+        .first()
+    )
+    raw_pulse_history_list = (
+        list(pulse_history_row.snapshot_json.get("items") or [])
+        if (pulse_history_row and isinstance(pulse_history_row.snapshot_json, dict))
+        else []
+    )
+    raw_deliv_chan = str(raw_pulse_snap.get("delivery_channel") or "").strip().lower()
+    if raw_deliv_chan not in ("popup", "push", "popup_and_push"):
+        raw_deliv_chan = "popup_and_push" if bool(raw_pulse_snap.get("send_local_push", False)) else "popup"
+
+    satisfaction_pulse_history: List[Dict[str, Any]] = []
+    seen_hist_ids = set()
+    for h_item in raw_pulse_history_list:
+        if not isinstance(h_item, dict):
+            continue
+        h_pid = str(h_item.get("pulse_id") or "").strip()
+        if not h_pid or h_pid in seen_hist_ids:
+            continue
+        seen_hist_ids.add(h_pid)
+        h_chan = str(h_item.get("delivery_channel") or "").strip().lower()
+        if h_chan not in ("popup", "push", "popup_and_push"):
+            h_chan = "popup_and_push" if bool(h_item.get("send_local_push", False)) else "popup"
+        is_curr_active = bool(raw_pulse_snap.get("active", False)) and h_pid == str(raw_pulse_snap.get("pulse_id") or "")
+        satisfaction_pulse_history.append({
+            "pulse_id": h_pid,
+            "active": is_curr_active,
+            "status": "active" if is_curr_active else str(h_item.get("status") or ("active" if h_item.get("active") else "ended")),
+            "delivery_channel": h_chan,
+            "send_local_push": h_chan in ("push", "popup_and_push"),
+            "target_platform": str(h_item.get("target_platform") or "ios"),
+            "target_audience": str(h_item.get("target_audience") or "all"),
+            "cta_action": str(h_item.get("cta_action") or "satisfaction_vote"),
+            "badge_tr": str(h_item.get("badge_tr") or "🔔 MIŞIL DUYURU"),
+            "cta_primary_tr": str(h_item.get("cta_primary_tr") or ""),
+            "quiet_hours_guard": bool(h_item.get("quiet_hours_guard", True)),
+            "topic_key": str(h_item.get("topic_key") or "sleep_save_fix"),
+            "title_tr": str(h_item.get("title_tr") or ""),
+            "question_tr": str(h_item.get("question_tr") or ""),
+            "reference_author": str(h_item.get("reference_author") or ""),
+            "reference_review_id": str(h_item.get("reference_review_id") or ""),
+            "triggered_at": str(h_item.get("triggered_at") or ""),
+            "created_at_iso": str(h_item.get("created_at_iso") or ""),
+            "stopped_at": str(h_item.get("stopped_at") or ""),
+            "shown_count": int(raw_pulse_snap.get("shown_count", 0) or 0) if is_curr_active else int(h_item.get("shown_count", 0) or 0),
+            "satisfied_count": int(raw_pulse_snap.get("satisfied_count", 0) or 0) if is_curr_active else int(h_item.get("satisfied_count", 0) or 0),
+            "issue_persists_count": int(raw_pulse_snap.get("issue_persists_count", 0) or 0) if is_curr_active else int(h_item.get("issue_persists_count", 0) or 0),
+        })
+
+    curr_pid = str(raw_pulse_snap.get("pulse_id") or "").strip()
+    if curr_pid and curr_pid not in seen_hist_ids:
+        is_act_now = bool(raw_pulse_snap.get("active", False))
+        satisfaction_pulse_history.insert(0, {
+            "pulse_id": curr_pid,
+            "active": is_act_now,
+            "status": "active" if is_act_now else "ended",
+            "delivery_channel": raw_deliv_chan,
+            "send_local_push": raw_deliv_chan in ("push", "popup_and_push"),
+            "target_platform": str(raw_pulse_snap.get("target_platform") or "ios"),
+            "target_audience": str(raw_pulse_snap.get("target_audience") or "all"),
+            "cta_action": str(raw_pulse_snap.get("cta_action") or "satisfaction_vote"),
+            "badge_tr": str(raw_pulse_snap.get("badge_tr") or "🔔 MIŞIL DUYURU"),
+            "cta_primary_tr": str(raw_pulse_snap.get("cta_primary_tr") or ""),
+            "quiet_hours_guard": bool(raw_pulse_snap.get("quiet_hours_guard", True)),
+            "topic_key": str(raw_pulse_snap.get("topic_key") or "sleep_save_fix"),
+            "title_tr": str(raw_pulse_snap.get("title_tr") or ""),
+            "question_tr": str(raw_pulse_snap.get("question_tr") or ""),
+            "reference_author": str(raw_pulse_snap.get("reference_author") or ""),
+            "reference_review_id": str(raw_pulse_snap.get("reference_review_id") or ""),
+            "triggered_at": str(raw_pulse_snap.get("triggered_at") or ""),
+            "created_at_iso": str(raw_pulse_snap.get("created_at_iso") or ""),
+            "stopped_at": str(raw_pulse_snap.get("stopped_at") or ""),
+            "shown_count": int(raw_pulse_snap.get("shown_count", 0) or 0),
+            "satisfied_count": int(raw_pulse_snap.get("satisfied_count", 0) or 0),
+            "issue_persists_count": int(raw_pulse_snap.get("issue_persists_count", 0) or 0),
+        })
+
     satisfaction_pulse = {
-        "pulse_id": str(raw_pulse_snap.get("pulse_id") or ""),
+        "pulse_id": curr_pid,
         "active": bool(raw_pulse_snap.get("active", False)),
+        "delivery_channel": raw_deliv_chan,
         "target_platform": str(raw_pulse_snap.get("target_platform") or "ios"),
         "target_audience": str(raw_pulse_snap.get("target_audience") or "all"),
         "cta_action": str(raw_pulse_snap.get("cta_action") or "satisfaction_vote"),
         "badge_tr": str(raw_pulse_snap.get("badge_tr") or "🔔 MIŞIL DUYURU"),
         "cta_primary_tr": str(raw_pulse_snap.get("cta_primary_tr") or ""),
-        "send_local_push": bool(raw_pulse_snap.get("send_local_push", False)),
+        "send_local_push": raw_deliv_chan in ("push", "popup_and_push"),
         "quiet_hours_guard": bool(raw_pulse_snap.get("quiet_hours_guard", True)),
         "topic_key": str(raw_pulse_snap.get("topic_key") or "sleep_save_fix"),
         "title_tr": str(raw_pulse_snap.get("title_tr") or "Uyku ve uyanma saatleri kaydı iyileştirildi"),
@@ -7261,9 +7342,12 @@ def _build_analytics_summary(
         "reference_author": str(raw_pulse_snap.get("reference_author") or ""),
         "reference_review_id": str(raw_pulse_snap.get("reference_review_id") or ""),
         "triggered_at": str(raw_pulse_snap.get("triggered_at") or ""),
+        "created_at_iso": str(raw_pulse_snap.get("created_at_iso") or ""),
+        "stopped_at": str(raw_pulse_snap.get("stopped_at") or ""),
         "shown_count": int(raw_pulse_snap.get("shown_count", 0) or 0),
         "satisfied_count": int(raw_pulse_snap.get("satisfied_count", 0) or 0),
         "issue_persists_count": int(raw_pulse_snap.get("issue_persists_count", 0) or 0),
+        "history": satisfaction_pulse_history[:100],
     }
 
     ios_total_rec = len(ios_subs_list)
@@ -7768,6 +7852,7 @@ def _build_analytics_summary(
         "platform_split": platform_split,
         "reviews_star_distribution": reviews_star_distribution,
         "satisfaction_pulse": satisfaction_pulse,
+        "satisfaction_pulse_history": satisfaction_pulse_history[:100],
         "google_play_subscriptions_catalog": gp_catalog,
         "kpi_deltas": {
             "recent_3d_impressions": recent_3d_imp,
@@ -8826,6 +8911,7 @@ async def reply_to_store_review(
 
 class SatisfactionPulseConfigPayload(BaseModel):
     active: bool = Field(default=True)
+    delivery_channel: Optional[str] = Field(default=None, max_length=32)  # 'popup', 'push', 'popup_and_push'
     target_platform: str = Field(default="ios", max_length=32)  # 'ios', 'android', 'all'
     target_audience: str = Field(default="all", max_length=32)  # 'all', 'vip_primary', 'free_only'
     cta_action: str = Field(default="satisfaction_vote", max_length=32)  # 'satisfaction_vote', 'family_invite', 'dismiss_only'
@@ -8850,6 +8936,10 @@ class SatisfactionPulseResponsePayload(BaseModel):
     note: Optional[str] = Field(default="", max_length=500)
 
 
+def _strip_pulse_device_lists(entry: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in entry.items() if k not in ("shown_devices", "responded_devices")}
+
+
 @router.post("/satisfaction-pulse")
 def configure_satisfaction_pulse(
     payload: SatisfactionPulseConfigPayload,
@@ -8859,8 +8949,9 @@ def configure_satisfaction_pulse(
     db: Session = Depends(get_db),
 ):
     """
-    Kurucu Kokpiti (Sekme 4) üzerinden hedef kitleye ('all', 'vip_primary', 'free_only') ve aksiyona
-    ('satisfaction_vote', 'family_invite', 'dismiss_only') göre önizlemeli pop-up + yerel bildirim başlatır/durdurur.
+    Kurucu Kokpiti (🔔 5. Bildirim Merkezi) üzerinden kategoriye ('popup', 'push', 'popup_and_push'),
+    hedef kitleye ('all', 'vip_primary', 'free_only') ve aksiyona ('satisfaction_vote', 'family_invite', 'dismiss_only')
+    göre bildirim gönderir/durdurur ve tarih bazlı bildirim geçmişine ('satisfaction_pulse_history') kaydeder.
     """
     if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz veya eksik Yönetici PIN kodu.")
@@ -8879,8 +8970,17 @@ def configure_satisfaction_pulse(
     if clean_cta == "family_invite":
         clean_aud = "vip_primary"
 
+    raw_chan = (payload.delivery_channel or "").strip().lower()
+    if raw_chan in ("popup", "push", "popup_and_push"):
+        clean_channel = raw_chan
+    else:
+        clean_channel = "popup_and_push" if bool(payload.send_local_push) else "popup"
+    effective_send_push = clean_channel in ("push", "popup_and_push")
+
     tz_tr = timezone(timedelta(hours=3))
-    now_tr_str = datetime.now(tz_tr).strftime("%d.%m.%Y %H:%M")
+    now_utc_dt = datetime.now(timezone.utc)
+    now_tr_str = now_utc_dt.astimezone(tz_tr).strftime("%d.%m.%Y %H:%M")
+    now_iso_str = now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     st_row = (
         db.query(StoreSyncState)
@@ -8892,50 +8992,102 @@ def configure_satisfaction_pulse(
         if (st_row and isinstance(st_row.snapshot_json, dict))
         else {}
     )
+    hist_row = (
+        db.query(StoreSyncState)
+        .filter(StoreSyncState.state_key == "satisfaction_pulse_history")
+        .first()
+    )
+    history_items: List[Dict[str, Any]] = (
+        [dict(x) for x in (hist_row.snapshot_json.get("items") or []) if isinstance(x, dict)]
+        if (hist_row and isinstance(hist_row.snapshot_json, dict))
+        else []
+    )
+
     clean_badge = (payload.badge_tr or ("👑 KURUCU VIP AİLE HEDİYESİ" if clean_cta == "family_invite" else "🔔 MIŞIL DUYURU")).strip()
     clean_pri = (payload.cta_primary_tr or "").strip()
+    prev_chan = str(prev_snap.get("delivery_channel") or ("popup_and_push" if prev_snap.get("send_local_push") else "popup")).lower()
     is_new_campaign = bool(
         payload.reset_counters
         or not prev_snap.get("pulse_id")
         or (payload.active and not prev_snap.get("active"))
+        or (payload.active and prev_chan != clean_channel)
         or (payload.active and str(prev_snap.get("cta_action") or "") != clean_cta)
         or (payload.active and str(prev_snap.get("target_audience") or "") != clean_aud)
         or (payload.active and str(prev_snap.get("target_platform") or "") != clean_plat)
         or (payload.active and str(prev_snap.get("badge_tr") or "") != clean_badge)
         or (payload.active and str(prev_snap.get("cta_primary_tr") or "") != clean_pri)
-        or (payload.active and bool(prev_snap.get("send_local_push", False)) != bool(payload.send_local_push))
         or (payload.active and bool(prev_snap.get("quiet_hours_guard", True)) != bool(payload.quiet_hours_guard))
         or (payload.active and str(prev_snap.get("title_tr") or "") != (payload.title_tr or "").strip())
         or (payload.active and str(prev_snap.get("question_tr") or "") != (payload.question_tr or "").strip())
     )
-    pulse_id = (
-        f"pulse_{int(time.time() * 1000)}"
-        if is_new_campaign
-        else str(prev_snap.get("pulse_id") or f"pulse_{int(time.time() * 1000)}")
-    )
+    now_ms = int(time.time() * 1000)
+    prev_pid = str(prev_snap.get("pulse_id") or "")
+    if is_new_campaign and payload.active:
+        pulse_id = f"pulse_{now_ms}"
+        if pulse_id == prev_pid:
+            pulse_id = f"pulse_{now_ms + 1}"
+    else:
+        pulse_id = prev_pid or f"pulse_{now_ms}"
 
-    new_snap = {
-        "pulse_id": pulse_id,
-        "active": bool(payload.active),
-        "target_platform": clean_plat,
-        "target_audience": clean_aud,
-        "cta_action": clean_cta,
-        "badge_tr": clean_badge,
-        "cta_primary_tr": clean_pri,
-        "send_local_push": bool(payload.send_local_push),
-        "quiet_hours_guard": bool(payload.quiet_hours_guard),
-        "topic_key": (payload.topic_key or "sleep_save_fix").strip(),
-        "title_tr": (payload.title_tr or "Uyku ve uyanma saatleri kaydı iyileştirildi").strip(),
-        "question_tr": (payload.question_tr or "Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?").strip(),
-        "reference_author": (payload.reference_author or "").strip(),
-        "reference_review_id": (payload.reference_review_id or "").strip(),
-        "triggered_at": now_tr_str if payload.active else str(prev_snap.get("triggered_at") or now_tr_str),
-        "shown_count": 0 if is_new_campaign else int(prev_snap.get("shown_count", 0) or 0),
-        "satisfied_count": 0 if is_new_campaign else int(prev_snap.get("satisfied_count", 0) or 0),
-        "issue_persists_count": 0 if is_new_campaign else int(prev_snap.get("issue_persists_count", 0) or 0),
-        "shown_devices": [] if is_new_campaign else list(prev_snap.get("shown_devices") or [])[-500:],
-        "responded_devices": [] if is_new_campaign else list(prev_snap.get("responded_devices") or [])[-500:],
-    }
+    # Eğer önceki aktif bir kampanya varsa ve yeni bir kampanya başlıyorsa veya durduruluyorsa geçmişteki kaydını güncelle/ekle
+    if prev_pid:
+        prev_archived = dict(prev_snap)
+        if not payload.active or (is_new_campaign and pulse_id != prev_pid):
+            prev_archived["active"] = False
+            prev_archived["status"] = "stopped" if not payload.active else "completed"
+            prev_archived["stopped_at"] = prev_archived.get("stopped_at") or now_tr_str
+        found_prev = False
+        for idx_h, h_it in enumerate(history_items):
+            if str(h_it.get("pulse_id") or "") == prev_pid:
+                history_items[idx_h] = prev_archived
+                found_prev = True
+                break
+        if not found_prev:
+            history_items.insert(0, prev_archived)
+
+    if not payload.active and prev_pid:
+        new_snap = dict(prev_snap)
+        new_snap["active"] = False
+        new_snap["status"] = "stopped"
+        new_snap["stopped_at"] = now_tr_str
+    else:
+        new_snap = {
+            "pulse_id": pulse_id,
+            "active": bool(payload.active),
+            "status": "active" if payload.active else "stopped",
+            "delivery_channel": clean_channel,
+            "target_platform": clean_plat,
+            "target_audience": clean_aud,
+            "cta_action": clean_cta,
+            "badge_tr": clean_badge,
+            "cta_primary_tr": clean_pri,
+            "send_local_push": effective_send_push,
+            "quiet_hours_guard": bool(payload.quiet_hours_guard),
+            "topic_key": (payload.topic_key or "sleep_save_fix").strip(),
+            "title_tr": (payload.title_tr or "Uyku ve uyanma saatleri kaydı iyileştirildi").strip(),
+            "question_tr": (payload.question_tr or "Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?").strip(),
+            "reference_author": (payload.reference_author or "").strip(),
+            "reference_review_id": (payload.reference_review_id or "").strip(),
+            "triggered_at": now_tr_str if (payload.active and is_new_campaign) else str(prev_snap.get("triggered_at") or now_tr_str),
+            "created_at_iso": now_iso_str if (payload.active and is_new_campaign) else str(prev_snap.get("created_at_iso") or now_iso_str),
+            "stopped_at": "" if payload.active else now_tr_str,
+            "shown_count": 0 if is_new_campaign else int(prev_snap.get("shown_count", 0) or 0),
+            "satisfied_count": 0 if is_new_campaign else int(prev_snap.get("satisfied_count", 0) or 0),
+            "issue_persists_count": 0 if is_new_campaign else int(prev_snap.get("issue_persists_count", 0) or 0),
+            "shown_devices": [] if is_new_campaign else list(prev_snap.get("shown_devices") or [])[-500:],
+            "responded_devices": [] if is_new_campaign else list(prev_snap.get("responded_devices") or [])[-500:],
+        }
+
+    # Yeni / güncellenen kampanyayı history_items en üstüne senkronla
+    curr_snap_pid = str(new_snap.get("pulse_id") or "")
+    if curr_snap_pid:
+        existing_idx = next((i for i, x in enumerate(history_items) if str(x.get("pulse_id") or "") == curr_snap_pid), None)
+        if existing_idx is not None:
+            history_items[existing_idx] = dict(new_snap)
+        elif payload.active:
+            history_items.insert(0, dict(new_snap))
+
+    history_items = history_items[:100]
 
     if st_row:
         st_row.snapshot_json = new_snap
@@ -8948,11 +9100,28 @@ def configure_satisfaction_pulse(
                 last_synced_at_str=now_tr_str,
             )
         )
+
+    if hist_row:
+        hist_row.snapshot_json = {"items": history_items}
+        hist_row.last_synced_at_str = now_tr_str
+    else:
+        db.add(
+            StoreSyncState(
+                state_key="satisfaction_pulse_history",
+                snapshot_json={"items": history_items},
+                last_synced_at_str=now_tr_str,
+            )
+        )
+
     db.commit()
     invalidate_analytics_summary_cache(mark_reconcile=False, reset_baseline_stamp=False)
+    clean_hist_out = [_strip_pulse_device_lists(x) for x in history_items]
+    clean_pulse_out = _strip_pulse_device_lists(new_snap)
+    clean_pulse_out["history"] = clean_hist_out
     return {
         "status": "ok",
-        "satisfaction_pulse": {k: v for k, v in new_snap.items() if k not in ("shown_devices", "responded_devices")},
+        "satisfaction_pulse": clean_pulse_out,
+        "satisfaction_pulse_history": clean_hist_out,
     }
 
 
@@ -8963,7 +9132,7 @@ def get_active_satisfaction_pulse(
     audience: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Mobil uygulama / WebView açılışında aktif bir pop-up kampanyası veya memnuniyet yoklaması olup olmadığını döner."""
+    """Mobil uygulama / WebView açılışında aktif bir pop-up kampanyası, push bildirimi veya memnuniyet yoklaması olup olmadığını döner."""
     st_row = (
         db.query(StoreSyncState)
         .filter(StoreSyncState.state_key == "active_satisfaction_pulse")
@@ -8995,15 +9164,20 @@ def get_active_satisfaction_pulse(
     if clean_duid and clean_duid in responded_list:
         return {"active": False, "already_responded": True}
 
+    deliv_chan = str(snap.get("delivery_channel") or "").strip().lower()
+    if deliv_chan not in ("popup", "push", "popup_and_push"):
+        deliv_chan = "popup_and_push" if bool(snap.get("send_local_push", False)) else "popup"
+
     return {
         "active": True,
         "pulse_id": str(snap.get("pulse_id") or ""),
+        "delivery_channel": deliv_chan,
         "target_platform": tgt_plat,
         "target_audience": tgt_aud,
         "cta_action": str(snap.get("cta_action") or "satisfaction_vote"),
         "badge_tr": str(snap.get("badge_tr") or "🔔 MIŞIL DUYURU"),
         "cta_primary_tr": str(snap.get("cta_primary_tr") or ""),
-        "send_local_push": bool(snap.get("send_local_push", False)),
+        "send_local_push": deliv_chan in ("push", "popup_and_push"),
         "quiet_hours_guard": bool(snap.get("quiet_hours_guard", True)),
         "topic_key": str(snap.get("topic_key") or "sleep_save_fix"),
         "title_tr": str(snap.get("title_tr") or ""),
@@ -9019,79 +9193,118 @@ def respond_to_satisfaction_pulse(
     db: Session = Depends(get_db),
 ):
     """
-    Kullanıcının uygulama içi memnuniyet yoklamasına verdiği yanıtı ('shown', 'satisfied', 'issue_persists') kaydeder.
-    'issue_persists' durumunda doğrudan Feedback tablosuna kayıt düşer; 'satisfied' durumunda mağaza puanlaması tetiklenir.
+    Kullanıcının uygulama içi pop-up veya push bildirimine verdiği yanıtı ('shown', 'satisfied', 'issue_persists') kaydeder.
+    Gelen pulse_id hem aktif kampanya hem de geçmiş tablosundaki ('satisfaction_pulse_history') ilgili kayıtla eşleştirilir.
     """
     st_row = (
         db.query(StoreSyncState)
         .filter(StoreSyncState.state_key == "active_satisfaction_pulse")
         .first()
     )
-    if not st_row or not isinstance(st_row.snapshot_json, dict):
+    hist_row = (
+        db.query(StoreSyncState)
+        .filter(StoreSyncState.state_key == "satisfaction_pulse_history")
+        .first()
+    )
+    if (not st_row or not isinstance(st_row.snapshot_json, dict)) and (not hist_row or not isinstance(hist_row.snapshot_json, dict)):
         return {"status": "inactive"}
 
-    snap = dict(st_row.snapshot_json)
+    req_pulse_id = (payload.pulse_id or "").strip()
     clean_duid = (payload.device_uid or "").strip()[:120]
     clean_outcome = (payload.outcome or "").strip().lower()
     clean_plat = "android" if "android" in (payload.platform or "ios").lower() else "ios"
 
-    shown_devs = list(snap.get("shown_devices") or [])
-    resp_devs = list(snap.get("responded_devices") or [])
+    snap = dict(st_row.snapshot_json) if (st_row and isinstance(st_row.snapshot_json, dict)) else {}
+    history_items: List[Dict[str, Any]] = (
+        [dict(x) for x in (hist_row.snapshot_json.get("items") or []) if isinstance(x, dict)]
+        if (hist_row and isinstance(hist_row.snapshot_json, dict))
+        else []
+    )
 
-    if clean_outcome == "shown":
-        if clean_duid and clean_duid not in shown_devs:
-            shown_devs.append(clean_duid)
-            snap["shown_devices"] = shown_devs[-500:]
-            snap["shown_count"] = int(snap.get("shown_count", 0) or 0) + 1
-    elif clean_outcome in ("satisfied", "issue_persists"):
-        if clean_duid and clean_duid not in shown_devs:
-            shown_devs.append(clean_duid)
-            snap["shown_devices"] = shown_devs[-500:]
-            snap["shown_count"] = int(snap.get("shown_count", 0) or 0) + 1
-        if clean_duid and clean_duid not in resp_devs:
-            resp_devs.append(clean_duid)
-            snap["responded_devices"] = resp_devs[-500:]
-            if clean_outcome == "satisfied":
-                snap["satisfied_count"] = int(snap.get("satisfied_count", 0) or 0) + 1
-            else:
-                snap["issue_persists_count"] = int(snap.get("issue_persists_count", 0) or 0) + 1
+    def _apply_outcome_to_target(target_dict: Dict[str, Any], emit_side_effects: bool) -> None:
+        shown_devs = list(target_dict.get("shown_devices") or [])
+        resp_devs = list(target_dict.get("responded_devices") or [])
+        if clean_outcome == "shown":
+            if clean_duid and clean_duid not in shown_devs:
+                shown_devs.append(clean_duid)
+                target_dict["shown_devices"] = shown_devs[-500:]
+                target_dict["shown_count"] = int(target_dict.get("shown_count", 0) or 0) + 1
+        elif clean_outcome in ("satisfied", "issue_persists"):
+            if clean_duid and clean_duid not in shown_devs:
+                shown_devs.append(clean_duid)
+                target_dict["shown_devices"] = shown_devs[-500:]
+                target_dict["shown_count"] = int(target_dict.get("shown_count", 0) or 0) + 1
+            if clean_duid and clean_duid not in resp_devs:
+                resp_devs.append(clean_duid)
+                target_dict["responded_devices"] = resp_devs[-500:]
+                if clean_outcome == "satisfied":
+                    target_dict["satisfied_count"] = int(target_dict.get("satisfied_count", 0) or 0) + 1
+                else:
+                    target_dict["issue_persists_count"] = int(target_dict.get("issue_persists_count", 0) or 0) + 1
 
-            clean_app_ver = (payload.app_version or "4.58.11").strip()[:32] or "4.58.11"
-            if clean_outcome == "issue_persists":
-                note_txt = (payload.note or "").strip() or f"[{snap.get('title_tr', 'Çözüm Yoklaması')}] Kullanıcı sorunun devam ettiğini bildirdi."
-                db.add(
-                    Feedback(
-                        message=f"🔔 [Çözüm Yoklaması #{snap.get('pulse_id', '')}] {note_txt}",
-                        sentiment="needs_improvement",
-                        contact_info=clean_duid,
-                        platform=clean_plat,
-                        app_version=clean_app_ver,
-                        ip_address=_extract_client_ip(request),
+                if emit_side_effects:
+                    clean_app_ver = (payload.app_version or "4.58.13").strip()[:32] or "4.58.13"
+                    if clean_outcome == "issue_persists":
+                        note_txt = (payload.note or "").strip() or f"[{target_dict.get('title_tr', 'Çözüm Yoklaması')}] Kullanıcı sorunun devam ettiğini bildirdi."
+                        db.add(
+                            Feedback(
+                                message=f"🔔 [Çözüm Yoklaması #{target_dict.get('pulse_id', req_pulse_id)}] {note_txt}",
+                                sentiment="needs_improvement",
+                                contact_info=clean_duid,
+                                platform=clean_plat,
+                                app_version=clean_app_ver,
+                                ip_address=_extract_client_ip(request),
+                            )
+                        )
+                    db.add(
+                        AppInstallSignal(
+                            device_uid=clean_duid or "msl_pulse",
+                            event_type=f"pulse_{clean_outcome}",
+                            os_family=clean_plat,
+                            platform=f"{clean_plat}_native",
+                            app_version=clean_app_ver,
+                            ip_masked=_extract_client_ip(request),
+                            country="TR",
+                            match_confidence="unmatched",
+                        )
                     )
-                )
 
-            db.add(
-                AppInstallSignal(
-                    device_uid=clean_duid or "msl_pulse",
-                    event_type=f"pulse_{clean_outcome}",
-                    os_family=clean_plat,
-                    platform=f"{clean_plat}_native",
-                    app_version=clean_app_ver,
-                    ip_masked=_extract_client_ip(request),
-                    country="TR",
-                    match_confidence="unmatched",
-                )
-            )
+    active_pid = str(snap.get("pulse_id") or "")
+    matched_active = bool(snap and (not req_pulse_id or req_pulse_id == active_pid))
+    side_effects_emitted = False
+    out_target = snap
 
-    st_row.snapshot_json = snap
+    if matched_active:
+        _apply_outcome_to_target(snap, emit_side_effects=True)
+        side_effects_emitted = True
+        if st_row:
+            st_row.snapshot_json = snap
+        out_target = snap
+
+    if history_items:
+        hist_updated = False
+        for idx_h, h_it in enumerate(history_items):
+            if str(h_it.get("pulse_id") or "") == (req_pulse_id or active_pid):
+                if matched_active:
+                    history_items[idx_h] = dict(snap)
+                else:
+                    _apply_outcome_to_target(h_it, emit_side_effects=not side_effects_emitted)
+                    side_effects_emitted = True
+                    history_items[idx_h] = h_it
+                    out_target = h_it
+                hist_updated = True
+                break
+        if hist_updated and hist_row:
+            hist_row.snapshot_json = {"items": history_items}
+
     db.commit()
     invalidate_analytics_summary_cache(mark_reconcile=False, reset_baseline_stamp=False)
     return {
         "status": "ok",
         "outcome": clean_outcome,
-        "shown_count": int(snap.get("shown_count", 0) or 0),
-        "satisfied_count": int(snap.get("satisfied_count", 0) or 0),
-        "issue_persists_count": int(snap.get("issue_persists_count", 0) or 0),
+        "shown_count": int(out_target.get("shown_count", 0) or 0),
+        "satisfied_count": int(out_target.get("satisfied_count", 0) or 0),
+        "issue_persists_count": int(out_target.get("issue_persists_count", 0) or 0),
     }
 
 
@@ -9804,6 +10017,9 @@ def analytics_dashboard_page(
 
     pulse_info = s.get("satisfaction_pulse") or {}
     pulse_is_active = bool(pulse_info.get("active", False))
+    pulse_deliv_chan = str(pulse_info.get("delivery_channel") or ("popup_and_push" if pulse_info.get("send_local_push") else "popup")).lower()
+    if pulse_deliv_chan not in ("popup", "push", "popup_and_push"):
+        pulse_deliv_chan = "popup_and_push" if pulse_info.get("send_local_push") else "popup"
     pulse_status_badge = (
         f"🟢 Aktif ({html.escape(str(pulse_info.get('target_platform', 'ios')).upper())})"
         if pulse_is_active
@@ -9811,6 +10027,79 @@ def analytics_dashboard_page(
     )
     pulse_status_bg = "rgba(16,185,129,0.16)" if pulse_is_active else "rgba(148,163,184,0.15)"
     pulse_status_col = "#059669" if pulse_is_active else "var(--text-muted)"
+
+    pulse_history_list = s.get("satisfaction_pulse_history") or pulse_info.get("history") or []
+    pulse_history_json_str = json.dumps(pulse_history_list, ensure_ascii=False)
+    pulse_history_rows_html = ""
+    for idx_ph, ph in enumerate(pulse_history_list):
+        ph_pid = html.escape(str(ph.get("pulse_id") or f"pulse_{idx_ph}"))
+        ph_trig = html.escape(str(ph.get("triggered_at") or "-"))
+        ph_stop = html.escape(str(ph.get("stopped_at") or ""))
+        ph_time_cell = f"<div><strong>{ph_trig}</strong></div>" + (f"<div style='font-size:10.5px; color:var(--text-muted);'>⏹️ {ph_stop}</div>" if ph_stop and not ph.get("active") else "")
+        ph_chan = str(ph.get("delivery_channel") or ("popup_and_push" if ph.get("send_local_push") else "popup")).lower()
+        if ph_chan == "push":
+            ph_chan_badge = '<span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">📲 Push Bildirimi</span>'
+        elif ph_chan == "popup_and_push":
+            ph_chan_badge = '<span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED;">🔔 Pop-up + Push</span>'
+        else:
+            ph_chan_badge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706;">🪟 Pop-up</span>'
+
+        ph_aud = str(ph.get("target_audience") or "all").lower()
+        ph_aud_lbl = "👑 Aktif Ana VIP" if ph_aud == "vip_primary" else ("🆓 Ücretsiz" if ph_aud == "free_only" else "🌍 Tüm Kullanıcılar")
+        ph_plat = str(ph.get("target_platform") or "ios").lower()
+        ph_plat_lbl = "🍏 iOS" if ph_plat == "ios" else ("🤖 Android" if ph_plat == "android" else "📱 iOS + Android")
+
+        ph_title = html.escape(str(ph.get("title_tr") or "-"))
+        ph_q = html.escape(str(ph.get("question_tr") or ""))
+        ph_badge_tr = html.escape(str(ph.get("badge_tr") or "🔔 MIŞIL DUYURU"))
+
+        ph_shown = int(ph.get("shown_count", 0) or 0)
+        ph_sat = int(ph.get("satisfied_count", 0) or 0)
+        ph_iss = int(ph.get("issue_persists_count", 0) or 0)
+
+        ph_act = bool(ph.get("active", False))
+        ph_st_badge = (
+            '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669;">🟢 Yayında</span>'
+            if ph_act
+            else '<span class="badge" style="background:rgba(148,163,184,0.15); color:var(--text-muted);">⚪ Tamamlandı</span>'
+        )
+        ph_stop_btn = (
+            '<button type="button" class="btn" onclick="submitSatisfactionPulseConfig(false)" style="font-size:10.5px; padding:4px 8px;">⏹️ Durdur</button>'
+            if ph_act
+            else ""
+        )
+        pulse_history_rows_html += f"""
+        <tr data-pulse-id="{ph_pid}">
+          <td style="font-variant-numeric:tabular-nums; white-space:nowrap;">{ph_time_cell}</td>
+          <td>{ph_chan_badge}</td>
+          <td><div style="font-weight:700; font-size:11.5px;">{ph_aud_lbl}</div><div style="font-size:10.5px; color:var(--text-muted);">{ph_plat_lbl}</div></td>
+          <td>
+            <div style="font-size:10px; font-weight:800; color:#D97706;">{ph_badge_tr}</div>
+            <div style="font-weight:700; color:var(--text-primary);">{ph_title}</div>
+            <div style="font-size:11px; color:var(--text-secondary);">{ph_q}</div>
+          </td>
+          <td style="font-variant-numeric:tabular-nums;">
+            <span class="badge" style="background:rgba(244,162,97,0.14); color:#D97706;">👁️ {ph_shown}</span>
+            <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">😍 {ph_sat}</span>
+            <span class="badge" style="background:rgba(var(--stage-5-rgb),0.14); color:var(--stage-5);">💬 {ph_iss}</span>
+          </td>
+          <td>{ph_st_badge}</td>
+          <td>
+            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+              <button type="button" class="btn" onclick="reusePulseFromHistory('{ph_pid}')" style="font-size:10.5px; padding:4px 8px;">🔄 Forma Yükle</button>
+              {ph_stop_btn}
+            </div>
+          </td>
+        </tr>
+        """
+    if not pulse_history_rows_html:
+        pulse_history_rows_html = """
+        <tr id="notificationHistoryEmptyRow">
+          <td colspan="7" style="text-align:center; color:var(--text-muted); padding:18px;">
+            Henüz gönderilmiş bir Pop-up veya Push bildirimi bulunmuyor. Yukarıdan kategori seçip <strong>🔔 Bildirimi Gönder</strong> butonuna bastığınızda tarih bazlı olarak burada listelenir.
+          </td>
+        </tr>
+        """
 
     reviews_html = ""
     for idx_rv, rv in enumerate(reviews_list):
@@ -13620,10 +13909,10 @@ def analytics_dashboard_page(
 
         <!-- SEKME 6 (MODÜL 5): BAĞIMSIZ BİLDİRİM & POP-UP GÖNDERİM MERKEZİ SAYFASI -->
         <div id="tabPane_tab6" class="tab-pane">
-          <div class="bento-card" id="satisfactionPulseCard" style="border-left:4px solid #F4A261;">
+          <div class="bento-card" id="satisfactionPulseCard" style="border-left:4px solid #F4A261; margin-bottom:14px;">
             <div class="section-head" style="margin-bottom:14px;">
               <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-                <span style="font-size:15px; font-weight:800; color:#F4A261;">🔔 Önizlemeli Pop-up &amp; Push Bildirim Merkezi</span>
+                <span style="font-size:15px; font-weight:800; color:#F4A261;">🔔 Pop-up &amp; Push Bildirim Gönderim Merkezi</span>
                 <span class="badge" id="pulseStatusBadge" style="background:{pulse_status_bg}; color:{pulse_status_col}; font-size:11.5px; padding:4px 10px;">{pulse_status_badge}</span>
               </div>
               <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
@@ -13643,9 +13932,20 @@ def analytics_dashboard_page(
               </div>
 
               <div class="bento-split-2col-equal" style="align-items:start;">
-                <!-- SOL SÜTUN: HEDEFLEME, METİN & GÖNDERİM FORMU -->
+                <!-- SOL SÜTUN: KATEGORİ, HEDEFLEME, METİN & GÖNDERİM FORMU -->
                 <div class="step-box" style="border-left:4px solid #D97706; padding:16px;">
-                  <div style="font-size:12.5px; font-weight:800; color:var(--text-primary); margin-bottom:10px;">🎯 1. Hedef Kitle, Platform &amp; Mesaj Tasarımı</div>
+                  <div style="font-size:12.5px; font-weight:800; color:var(--text-primary); margin-bottom:10px;">🎯 1. Gönderim Kategorisi, Hedef Kitle &amp; Mesaj Tasarımı</div>
+
+                  <!-- GÖNDERİM KATEGORİSİ SEÇİCİSİ (POP-UP / PUSH / POP-UP + PUSH) -->
+                  <div style="margin-bottom:10px;">
+                    <div style="font-size:10.5px; font-weight:800; color:#D97706; margin-bottom:4px;">Gönderim Kategorisi (Pop-up / Push)</div>
+                    <select id="pulseDeliveryChannel" onchange="onPulseDeliveryChannelChange()" style="width:100%; border-radius:10px; border:1.5px solid rgba(244,162,97,0.55); background:var(--bg-card); color:var(--text-primary); padding:9px 10px; font-size:12.5px; font-weight:700;">
+                      <option value="popup" {'selected' if pulse_deliv_chan == 'popup' else ''}>🪟 Sadece Pop-up (Uygulama İçi Ekran Kartı)</option>
+                      <option value="push" {'selected' if pulse_deliv_chan == 'push' else ''}>📲 Sadece Push Bildirimi (Telefon Bildirim Çubuğu)</option>
+                      <option value="popup_and_push" {'selected' if pulse_deliv_chan == 'popup_and_push' else ''}>🔔 Pop-up + Push Birlikte (Hem Ekran Kartı Hem Bildirim Çubuğu)</option>
+                    </select>
+                  </div>
+
                   <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; margin-bottom:10px;">
                     <div>
                       <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Hedef Kitle</div>
@@ -13664,7 +13964,7 @@ def analytics_dashboard_page(
                       </select>
                     </div>
                     <div>
-                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Kart Tipi &amp; Aksiyon</div>
+                      <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Pop-up Kart Tipi &amp; Aksiyon</div>
                       <select id="pulseCtaAction" onchange="renderLivePulsePhonePreview()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;">
                         <option value="family_invite" {'selected' if pulse_info.get('cta_action') == 'family_invite' else ''}>👨‍👩‍👧 6 Haneli Aile Kodu &amp; WhatsApp Davet</option>
                         <option value="satisfaction_vote" {'selected' if pulse_info.get('cta_action', 'satisfaction_vote') == 'satisfaction_vote' else ''}>🔔 Çözüm Yoklaması (Evet Düzeldi / Sorun Var)</option>
@@ -13685,12 +13985,12 @@ def analytics_dashboard_page(
                   </div>
 
                   <div style="margin-bottom:8px;">
-                    <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Bildirim &amp; Pop-up Başlığı</div>
+                    <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Bildirim Başlığı</div>
                     <input type="text" id="pulseTitleInput" oninput="renderLivePulsePhonePreview()" value="{html.escape(str(pulse_info.get('title_tr') or 'Uyku ve uyanma saatleri kaydı iyileştirildi'))}" placeholder="Başlık (Örn: Mışıl'ın İlk VIP Ailelerinden Olduğunuz İçin Teşekkürler!)" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px;" />
                   </div>
 
                   <div style="margin-bottom:10px;">
-                    <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Mesaj / Alt Açıklama</div>
+                    <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); margin-bottom:3px;">Bildirim Mesajı / İçerik</div>
                     <textarea id="pulseQuestionInput" rows="3" oninput="renderLivePulsePhonePreview()" placeholder="Mesaj / Alt açıklama..." style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:8px 10px; font-size:12px; font-family:inherit; resize:vertical;">{html.escape(str(pulse_info.get('question_tr') or 'Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?'))}</textarea>
                   </div>
 
@@ -13699,17 +13999,15 @@ def analytics_dashboard_page(
                       <input type="checkbox" id="pulseQuietGuardCheck" {'checked' if pulse_info.get('quiet_hours_guard', True) else ''} onchange="renderLivePulsePhonePreview()" />
                       <span>🌙 Gece &amp; Ses Kalkanı (Sadece 08:00–21:00 ve ninni/uyku kapalıyken göster)</span>
                     </label>
-                    <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
-                      <input type="checkbox" id="pulseLocalPushCheck" {'checked' if pulse_info.get('send_local_push', False) else ''} onchange="renderLivePulsePhonePreview()" />
-                      <span>📲 Yerel Push Bildirimi de Gönder (Native Bildirim Çubuğu)</span>
-                    </label>
+                    <input type="checkbox" id="pulseLocalPushCheck" {'checked' if pulse_deliv_chan in ('push', 'popup_and_push') else ''} style="display:none;" />
                   </div>
 
                   <input type="hidden" id="pulseRefAuthor" value="{html.escape(str(pulse_info.get('reference_author') or 'Rabia Özcan Kahya'))}" />
                   <input type="hidden" id="pulseRefReviewId" value="{html.escape(str(pulse_info.get('reference_review_id') or ''))}" />
+                  <div id="pulseSendFeedbackBanner" style="display:none; margin-bottom:10px; padding:8px 12px; border-radius:10px; font-size:11.5px; font-weight:700;"></div>
                   <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px dashed var(--border-subtle);">
-                    <button type="button" class="btn" onclick="submitSatisfactionPulseConfig(false)" id="btnStopPulse" style="padding:8px 14px; font-size:12px;">⏹️ Durdur (Kimseye Çıkmasın)</button>
-                    <button type="button" class="subcat-pill active" onclick="submitSatisfactionPulseConfig(true)" id="btnStartPulse" style="padding:8px 16px; font-size:12px; font-weight:800;">🚀 Önizlemedeki Pop-up &amp; Bildirimi Yayına Al (Tek Seferlik)</button>
+                    <button type="button" class="btn" onclick="submitSatisfactionPulseConfig(false)" id="btnStopPulse" style="padding:9px 14px; font-size:12px;">⏹️ Aktif Bildirimi Durdur</button>
+                    <button type="button" class="subcat-pill active" onclick="submitSatisfactionPulseConfig(true)" id="btnStartPulse" style="padding:9px 18px; font-size:12.5px; font-weight:800;">🔔 Bildirimi Gönder</button>
                   </div>
                 </div>
 
@@ -13720,6 +14018,37 @@ def analytics_dashboard_page(
                   </div>
                 </div>
               </div>
+            </div>
+          </div>
+
+          <!-- ALT ALAN: TARİH BAZLI GÖNDERİLEN BİLDİRİMLER GEÇMİŞİ TABLOSU -->
+          <div class="bento-card" id="notificationHistoryCard" style="border-left:4px solid #059669;">
+            <div class="section-head">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="notificationHistoryHeadSpan">📜 Gönderilen Bildirimler Geçmişi ({len(pulse_history_list)})</span>
+                <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">Tarih Bazlı Kayıt &amp; Canlı Sayaçlar</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <input type="search" id="notificationHistorySearchInput" class="table-search-input" placeholder="🔍 Başlık, kategori, hedef kitle ara..." oninput="filterTableByQuery(this, 'notificationHistoryTbody')" />
+              </div>
+            </div>
+            <div class="table-wrap table-scroll-bounded">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Tarih / Saat (TSİ)</th>
+                    <th>Kategori</th>
+                    <th>Hedef Kitle &amp; Platform</th>
+                    <th>Başlık &amp; Bildirim İçeriği</th>
+                    <th>Canlı Etkileşim (👁️ / 😍 / 💬)</th>
+                    <th>Durum</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody id="notificationHistoryTbody">
+                  {pulse_history_rows_html}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -13820,6 +14149,7 @@ def analytics_dashboard_page(
 
       <script>
         var PLATFORM_SPLIT = {ps_json_str};
+        var PULSE_HISTORY_ITEMS = {pulse_history_json_str};
         var currentPlatform = 'all';
         var currentOnbAbCohort = 'all';
 
@@ -13990,6 +14320,7 @@ def analytics_dashboard_page(
           filterTableByQuery(document.getElementById('countryRevenueSearchInput'), 'countryRevenueTableBody');
           filterTableByQuery(document.getElementById('appleLedgerSearchInput'), 'appleLedgerTbody');
           filterTableByQuery(document.getElementById('liveClicksSearchInput'), 'liveClicksTbody');
+          filterTableByQuery(document.getElementById('notificationHistorySearchInput'), 'notificationHistoryTbody');
           filterInAppFeedbacks(document.getElementById('inAppFeedbacksSearchInput'));
         }}
 
@@ -14068,7 +14399,18 @@ def analytics_dashboard_page(
           return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
         }}
 
+        function onPulseDeliveryChannelChange() {{
+          var chanSel = document.getElementById('pulseDeliveryChannel');
+          var pushChk = document.getElementById('pulseLocalPushCheck');
+          var cVal = chanSel ? chanSel.value : 'popup';
+          if (pushChk) {{
+            pushChk.checked = (cVal === 'push' || cVal === 'popup_and_push');
+          }}
+          renderLivePulsePhonePreview();
+        }}
+
         function applyPulseTemplate(tplKey) {{
+          var chanSel = document.getElementById('pulseDeliveryChannel');
           var audSel = document.getElementById('pulseTargetAudience');
           var platSel = document.getElementById('pulseTargetPlat');
           var ctaSel = document.getElementById('pulseCtaAction');
@@ -14078,6 +14420,7 @@ def analytics_dashboard_page(
           var qIn = document.getElementById('pulseQuestionInput');
           var quietChk = document.getElementById('pulseQuietGuardCheck');
           if (tplKey === 'founder_vip_family') {{
+            if (chanSel) chanSel.value = 'popup_and_push';
             if (audSel) audSel.value = 'vip_primary';
             if (platSel) platSel.value = 'all';
             if (ctaSel) ctaSel.value = 'family_invite';
@@ -14087,6 +14430,7 @@ def analytics_dashboard_page(
             if (qIn) qIn.value = 'VIP aboneliğinize hiçbir ek ücret olmadan 2 kişilik ortak aile takip hakkı (Eş / Anneanne) tanımlanmıştır.';
             if (quietChk) quietChk.checked = true;
           }} else if (tplKey === 'feature_announce') {{
+            if (chanSel) chanSel.value = 'push';
             if (audSel) audSel.value = 'all';
             if (platSel) platSel.value = 'all';
             if (ctaSel) ctaSel.value = 'dismiss_only';
@@ -14096,6 +14440,7 @@ def analytics_dashboard_page(
             if (qIn) qIn.value = 'Bebeğinizin uyku ve rutin takibi için yeni özelliklerimiz eklendi.';
             if (quietChk) quietChk.checked = true;
           }} else {{
+            if (chanSel) chanSel.value = 'popup';
             if (audSel) audSel.value = 'all';
             if (ctaSel) ctaSel.value = 'satisfaction_vote';
             if (badgeIn) badgeIn.value = '🔔 ÇÖZÜM YOKLAMASI';
@@ -14104,12 +14449,13 @@ def analytics_dashboard_page(
             if (qIn) qIn.value = 'Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?';
             if (quietChk) quietChk.checked = true;
           }}
-          renderLivePulsePhonePreview();
+          onPulseDeliveryChannelChange();
         }}
 
         function renderLivePulsePhonePreview() {{
           var host = document.getElementById('livePulsePhonePreview');
           if (!host) return;
+          var chanSel = document.getElementById('pulseDeliveryChannel');
           var audSel = document.getElementById('pulseTargetAudience');
           var platSel = document.getElementById('pulseTargetPlat');
           var ctaSel = document.getElementById('pulseCtaAction');
@@ -14120,6 +14466,9 @@ def analytics_dashboard_page(
           var quietChk = document.getElementById('pulseQuietGuardCheck');
           var pushChk = document.getElementById('pulseLocalPushCheck');
 
+          var chanVal = chanSel ? chanSel.value : ((pushChk && pushChk.checked) ? 'popup_and_push' : 'popup');
+          var showPopupPreview = (chanVal === 'popup' || chanVal === 'popup_and_push');
+          var showPushPreview = (chanVal === 'push' || chanVal === 'popup_and_push');
           var audVal = audSel ? audSel.value : 'all';
           var platVal = platSel ? platSel.value : 'ios';
           var ctaVal = ctaSel ? ctaSel.value : 'satisfaction_vote';
@@ -14130,58 +14479,173 @@ def analytics_dashboard_page(
           var audBadge = audVal === 'vip_primary' ? '👑 Sadece Aktif Ana VIP' : (audVal === 'free_only' ? '🆓 Abone Olmayanlar' : '🌍 Tüm Kullanıcılar');
           var platBadge = platVal === 'ios' ? '🍏 iOS' : (platVal === 'android' ? '🤖 Android' : '📱 iOS + Android');
           var guardBadge = (quietChk && quietChk.checked) ? '🌙 08:00–21:00 & Ses Korumalı' : '⚡ Anında Göster';
-          var pushBadge = (pushChk && pushChk.checked) ? ' • 📲 Push Aktif' : '';
+          var chanLabel = chanVal === 'push' ? '📲 Sadece Push' : (chanVal === 'popup_and_push' ? '🔔 Pop-up + Push' : '🪟 Sadece Pop-up');
 
-          var previewInner = '';
-          if (ctaVal === 'family_invite') {{
-            previewInner =
-              '<div style="max-width:340px; margin:0 auto; background:linear-gradient(165deg,#25202D 0%,#18151F 100%); border:1.5px solid rgba(232,185,117,0.48); border-radius:22px; padding:16px 14px 14px; text-align:center;">' +
-                '<div style="display:inline-block; background:rgba(232,185,117,0.16); border:1px solid rgba(232,185,117,0.45); color:#F3CA8A; font-size:10px; font-weight:800; padding:4px 10px; border-radius:999px; margin-bottom:8px;">' + escapePulsePreviewHtml(badgeTxt) + '</div>' +
-                '<div style="font-size:15px; font-weight:800; color:#FAF5EE; line-height:1.3; margin-bottom:6px;">' + escapePulsePreviewHtml(titleTxt) + '</div>' +
-                '<div style="font-size:11.5px; color:rgba(250,245,238,0.82); line-height:1.45; margin-bottom:10px;">' + escapePulsePreviewHtml(qTxt) + '</div>' +
-                '<div style="background:rgba(255,255,255,0.045); border:1px solid rgba(232,185,117,0.28); border-radius:14px; padding:10px; margin-bottom:10px; text-align:left;">' +
-                  '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">' +
-                    '<span style="font-size:10.5px; font-weight:700; color:#F3CA8A;">✨ Aile Koltuklarınız (1 / 3 Kişi)</span>' +
-                    '<span style="background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.4); color:#86EFAC; font-size:9.5px; font-weight:800; padding:2px 6px; border-radius:6px;">Üyeliğinize Dahil • ₺0</span>' +
-                  '</div>' +
-                  '<div style="display:flex; justify-content:space-between; align-items:center; background:rgba(15,13,20,0.78); border-radius:9px; padding:6px 10px;">' +
-                    '<span style="font-size:10.5px; color:rgba(250,245,238,0.7);">6 Haneli Aile Kodunuz (Her Cihazın Kendi Kodu):</span>' +
-                    '<strong style="font-size:12px; font-weight:800; color:#F3CA8A; letter-spacing:1px;">[AİLE KODU]</strong>' +
-                  '</div>' +
+          var pushBannerHtml = '';
+          if (showPushPreview) {{
+            pushBannerHtml =
+              '<div style="max-width:340px; margin:0 auto ' + (showPopupPreview ? '12px' : '0') + '; background:rgba(34,30,48,0.96); border:1.5px solid rgba(116,198,157,0.45); border-radius:18px; padding:12px 14px; box-shadow:0 12px 28px rgba(0,0,0,0.45); text-align:left;">' +
+                '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-size:10px; color:#A8A0B8;">' +
+                  '<span style="display:inline-flex; align-items:center; gap:5px; font-weight:800; color:#FAF5EE;">🌙 MIŞIL BABY • <span style="color:#74C69D;">PUSH BİLDİRİMİ</span></span>' +
+                  '<span>şimdi</span>' +
                 '</div>' +
-                '<div style="width:100%; border-radius:12px; padding:10px; font-size:12px; font-weight:800; background:linear-gradient(135deg,#F3CA8A 0%,#D99B4E 100%); color:#18141E; margin-bottom:6px;">' + escapePulsePreviewHtml(priTxt) + '</div>' +
-                '<div style="font-size:11px; color:rgba(250,245,238,0.65);">Teşekkürler, Daha Sonra ✨</div>' +
+                '<div style="font-size:13px; font-weight:800; color:#FAF5EE; line-height:1.3; margin-bottom:4px;">' + escapePulsePreviewHtml(titleTxt) + '</div>' +
+                '<div style="font-size:11.5px; color:rgba(250,245,238,0.84); line-height:1.4;">' + escapePulsePreviewHtml(qTxt) + '</div>' +
               '</div>';
-          }} else {{
-            var btns = (ctaVal === 'dismiss_only')
-              ? '<div style="width:100%; border-radius:12px; padding:9px; font-size:11.5px; font-weight:800; background:linear-gradient(135deg,#F3CA8A,#D99B4E); color:#18141E; text-align:center;">' + escapePulsePreviewHtml(priTxt) + '</div>'
-              : '<div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">' +
-                  '<div style="border-radius:12px; padding:8px; font-size:11.5px; font-weight:800; background:linear-gradient(135deg,#74C69D,#40916C); color:#0E1712; text-align:center;">' + escapePulsePreviewHtml(priTxt) + '</div>' +
-                  '<div style="border:1px solid rgba(244,162,97,0.45); border-radius:12px; padding:8px; font-size:11.5px; font-weight:700; background:rgba(255,255,255,0.06); color:#FAF5EE; text-align:center;">💬 Sorun Var</div>' +
+          }}
+
+          var popupCardHtml = '';
+          if (showPopupPreview) {{
+            if (ctaVal === 'family_invite') {{
+              popupCardHtml =
+                '<div style="max-width:340px; margin:0 auto; background:linear-gradient(165deg,#25202D 0%,#18151F 100%); border:1.5px solid rgba(232,185,117,0.48); border-radius:22px; padding:16px 14px 14px; text-align:center;">' +
+                  '<div style="display:inline-block; background:rgba(232,185,117,0.16); border:1px solid rgba(232,185,117,0.45); color:#F3CA8A; font-size:10px; font-weight:800; padding:4px 10px; border-radius:999px; margin-bottom:8px;">' + escapePulsePreviewHtml(badgeTxt) + '</div>' +
+                  '<div style="font-size:15px; font-weight:800; color:#FAF5EE; line-height:1.3; margin-bottom:6px;">' + escapePulsePreviewHtml(titleTxt) + '</div>' +
+                  '<div style="font-size:11.5px; color:rgba(250,245,238,0.82); line-height:1.45; margin-bottom:10px;">' + escapePulsePreviewHtml(qTxt) + '</div>' +
+                  '<div style="background:rgba(255,255,255,0.045); border:1px solid rgba(232,185,117,0.28); border-radius:14px; padding:10px; margin-bottom:10px; text-align:left;">' +
+                    '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">' +
+                      '<span style="font-size:10.5px; font-weight:700; color:#F3CA8A;">✨ Aile Koltuklarınız (1 / 3 Kişi)</span>' +
+                      '<span style="background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.4); color:#86EFAC; font-size:9.5px; font-weight:800; padding:2px 6px; border-radius:6px;">Üyeliğinize Dahil • ₺0</span>' +
+                    '</div>' +
+                    '<div style="display:flex; justify-content:space-between; align-items:center; background:rgba(15,13,20,0.78); border-radius:9px; padding:6px 10px;">' +
+                      '<span style="font-size:10.5px; color:rgba(250,245,238,0.7);">6 Haneli Aile Kodunuz (Her Cihazın Kendi Kodu):</span>' +
+                      '<strong style="font-size:12px; font-weight:800; color:#F3CA8A; letter-spacing:1px;">[AİLE KODU]</strong>' +
+                    '</div>' +
+                  '</div>' +
+                  '<div style="width:100%; border-radius:12px; padding:10px; font-size:12px; font-weight:800; background:linear-gradient(135deg,#F3CA8A 0%,#D99B4E 100%); color:#18141E; margin-bottom:6px;">' + escapePulsePreviewHtml(priTxt) + '</div>' +
+                  '<div style="font-size:11px; color:rgba(250,245,238,0.65);">Teşekkürler, Daha Sonra ✨</div>' +
                 '</div>';
-            previewInner =
-              '<div style="max-width:340px; margin:0 auto; background:rgba(24,20,36,0.97); border:1.5px solid rgba(244,162,97,0.55); border-radius:18px; padding:12px 14px;">' +
-                '<div style="display:inline-block; background:rgba(244,162,97,0.16); border:1px solid rgba(244,162,97,0.45); color:#F4A261; font-size:9.5px; font-weight:800; padding:3px 9px; border-radius:999px; margin-bottom:6px;">' + escapePulsePreviewHtml(badgeTxt) + '</div>' +
-                '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">' +
-                  '<strong style="font-size:12.5px; color:#F4A261;">🔔 ' + escapePulsePreviewHtml(titleTxt) + '</strong>' +
-                  '<span style="color:#9E94B0; font-size:13px;">✕</span>' +
-                '</div>' +
-                '<div style="font-size:11.5px; color:#E2DAE8; line-height:1.4; margin-bottom:10px;">' + escapePulsePreviewHtml(qTxt) + '</div>' +
-                btns +
-              '</div>';
+            }} else {{
+              var btns = (ctaVal === 'dismiss_only')
+                ? '<div style="width:100%; border-radius:12px; padding:9px; font-size:11.5px; font-weight:800; background:linear-gradient(135deg,#F3CA8A,#D99B4E); color:#18141E; text-align:center;">' + escapePulsePreviewHtml(priTxt) + '</div>'
+                : '<div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">' +
+                    '<div style="border-radius:12px; padding:8px; font-size:11.5px; font-weight:800; background:linear-gradient(135deg,#74C69D,#40916C); color:#0E1712; text-align:center;">' + escapePulsePreviewHtml(priTxt) + '</div>' +
+                    '<div style="border:1px solid rgba(244,162,97,0.45); border-radius:12px; padding:8px; font-size:11.5px; font-weight:700; background:rgba(255,255,255,0.06); color:#FAF5EE; text-align:center;">💬 Sorun Var</div>' +
+                  '</div>';
+              popupCardHtml =
+                '<div style="max-width:340px; margin:0 auto; background:rgba(24,20,36,0.97); border:1.5px solid rgba(244,162,97,0.55); border-radius:18px; padding:12px 14px;">' +
+                  '<div style="display:inline-block; background:rgba(244,162,97,0.16); border:1px solid rgba(244,162,97,0.45); color:#F4A261; font-size:9.5px; font-weight:800; padding:3px 9px; border-radius:999px; margin-bottom:6px;">' + escapePulsePreviewHtml(badgeTxt) + '</div>' +
+                  '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">' +
+                    '<strong style="font-size:12.5px; color:#F4A261;">🔔 ' + escapePulsePreviewHtml(titleTxt) + '</strong>' +
+                    '<span style="color:#9E94B0; font-size:13px;">✕</span>' +
+                  '</div>' +
+                  '<div style="font-size:11.5px; color:#E2DAE8; line-height:1.4; margin-bottom:10px;">' + escapePulsePreviewHtml(qTxt) + '</div>' +
+                  btns +
+                '</div>';
+            }}
           }}
 
           host.innerHTML =
             '<div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:10px; font-size:10.5px; color:#F3CA8A;">' +
-              '<strong>📱 CANLI TELEFON ÖNİZLEMESİ (Tek Seferlik Gösterim)</strong>' +
-              '<span>' + audBadge + ' • ' + platBadge + ' • ' + guardBadge + pushBadge + '</span>' +
+              '<strong>📱 CANLI TELEFON ÖNİZLEMESİ (' + chanLabel + ')</strong>' +
+              '<span>' + audBadge + ' • ' + platBadge + ' • ' + guardBadge + '</span>' +
             '</div>' +
-            previewInner;
+            pushBannerHtml +
+            popupCardHtml;
+        }}
+
+        function reusePulseFromHistory(pulseId) {{
+          if (!Array.isArray(PULSE_HISTORY_ITEMS)) return;
+          var target = null;
+          for (var i = 0; i < PULSE_HISTORY_ITEMS.length; i++) {{
+            if (String(PULSE_HISTORY_ITEMS[i].pulse_id || '') === String(pulseId || '')) {{
+              target = PULSE_HISTORY_ITEMS[i];
+              break;
+            }}
+          }}
+          if (!target) return;
+          var chanSel = document.getElementById('pulseDeliveryChannel');
+          var audSel = document.getElementById('pulseTargetAudience');
+          var platSel = document.getElementById('pulseTargetPlat');
+          var ctaSel = document.getElementById('pulseCtaAction');
+          var badgeIn = document.getElementById('pulseBadgeInput');
+          var priIn = document.getElementById('pulseCtaPrimaryInput');
+          var titleIn = document.getElementById('pulseTitleInput');
+          var qIn = document.getElementById('pulseQuestionInput');
+          var quietChk = document.getElementById('pulseQuietGuardCheck');
+          var tChan = target.delivery_channel || (target.send_local_push ? 'popup_and_push' : 'popup');
+          if (chanSel) chanSel.value = tChan;
+          if (audSel) audSel.value = target.target_audience || 'all';
+          if (platSel) platSel.value = target.target_platform || 'ios';
+          if (ctaSel) ctaSel.value = target.cta_action || 'satisfaction_vote';
+          if (badgeIn) badgeIn.value = target.badge_tr || '🔔 MIŞIL DUYURU';
+          if (priIn) priIn.value = target.cta_primary_tr || '';
+          if (titleIn) titleIn.value = target.title_tr || '';
+          if (qIn) qIn.value = target.question_tr || '';
+          if (quietChk) quietChk.checked = (target.quiet_hours_guard !== false);
+          onPulseDeliveryChannelChange();
+          var card = document.getElementById('satisfactionPulseCard');
+          if (card && card.scrollIntoView) {{
+            try {{ card.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ card.scrollIntoView(); }}
+          }}
+        }}
+
+        function renderNotificationHistoryTable(histList) {{
+          if (!Array.isArray(histList)) return;
+          PULSE_HISTORY_ITEMS = histList;
+          var headEl = document.getElementById('notificationHistoryHeadSpan');
+          if (headEl) headEl.textContent = '📜 Gönderilen Bildirimler Geçmişi (' + histList.length + ')';
+          var tbody = document.getElementById('notificationHistoryTbody');
+          if (!tbody) return;
+          if (histList.length === 0) {{
+            tbody.innerHTML = '<tr id="notificationHistoryEmptyRow"><td colspan="7" style="text-align:center; color:var(--text-muted); padding:18px;">Henüz gönderilmiş bir Pop-up veya Push bildirimi bulunmuyor.</td></tr>';
+            return;
+          }}
+          var rowsOut = '';
+          for (var i = 0; i < histList.length; i++) {{
+            var ph = histList[i] || {{}};
+            var pid = escapePulsePreviewHtml(ph.pulse_id || ('pulse_' + i));
+            var trig = escapePulsePreviewHtml(ph.triggered_at || '-');
+            var stopAt = escapePulsePreviewHtml(ph.stopped_at || '');
+            var isAct = Boolean(ph.active);
+            var timeCell = '<div><strong>' + trig + '</strong></div>' + ((!isAct && stopAt) ? ('<div style="font-size:10.5px; color:var(--text-muted);">⏹️ ' + stopAt + '</div>') : '');
+            var chan = String(ph.delivery_channel || (ph.send_local_push ? 'popup_and_push' : 'popup')).toLowerCase();
+            var chanBadge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706;">🪟 Pop-up</span>';
+            if (chan === 'push') chanBadge = '<span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">📲 Push Bildirimi</span>';
+            else if (chan === 'popup_and_push') chanBadge = '<span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED;">🔔 Pop-up + Push</span>';
+
+            var aud = String(ph.target_audience || 'all').toLowerCase();
+            var audLbl = aud === 'vip_primary' ? '👑 Aktif Ana VIP' : (aud === 'free_only' ? '🆓 Ücretsiz' : '🌍 Tüm Kullanıcılar');
+            var plat = String(ph.target_platform || 'ios').toLowerCase();
+            var platLbl = plat === 'ios' ? '🍏 iOS' : (plat === 'android' ? '🤖 Android' : '📱 iOS + Android');
+
+            var bTr = escapePulsePreviewHtml(ph.badge_tr || '🔔 MIŞIL DUYURU');
+            var tTr = escapePulsePreviewHtml(ph.title_tr || '-');
+            var qTr = escapePulsePreviewHtml(ph.question_tr || '');
+
+            var shCnt = Number(ph.shown_count || 0);
+            var satCnt = Number(ph.satisfied_count || 0);
+            var issCnt = Number(ph.issue_persists_count || 0);
+
+            var stBadge = isAct
+              ? '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669;">🟢 Yayında</span>'
+              : '<span class="badge" style="background:rgba(148,163,184,0.15); color:var(--text-muted);">⚪ Tamamlandı</span>';
+            var stopBtn = isAct
+              ? '<button type="button" class="btn" onclick="submitSatisfactionPulseConfig(false)" style="font-size:10.5px; padding:4px 8px;">⏹️ Durdur</button>'
+              : '';
+
+            rowsOut += '<tr data-pulse-id="' + pid + '">' +
+              '<td style="font-variant-numeric:tabular-nums; white-space:nowrap;">' + timeCell + '</td>' +
+              '<td>' + chanBadge + '</td>' +
+              '<td><div style="font-weight:700; font-size:11.5px;">' + audLbl + '</div><div style="font-size:10.5px; color:var(--text-muted);">' + platLbl + '</div></td>' +
+              '<td><div style="font-size:10px; font-weight:800; color:#D97706;">' + bTr + '</div><div style="font-weight:700; color:var(--text-primary);">' + tTr + '</div><div style="font-size:11px; color:var(--text-secondary);">' + qTr + '</div></td>' +
+              '<td style="font-variant-numeric:tabular-nums;">' +
+                '<span class="badge" style="background:rgba(244,162,97,0.14); color:#D97706;">👁️ ' + shCnt + '</span> ' +
+                '<span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">😍 ' + satCnt + '</span> ' +
+                '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.14); color:var(--stage-5);">💬 ' + issCnt + '</span>' +
+              '</td>' +
+              '<td>' + stBadge + '</td>' +
+              '<td><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><button type="button" class="btn" onclick="reusePulseFromHistory(\'' + pid + '\')" style="font-size:10.5px; padding:4px 8px;">🔄 Forma Yükle</button>' + stopBtn + '</div></td>' +
+            '</tr>';
+          }}
+          tbody.innerHTML = rowsOut;
+          filterTableByQuery(document.getElementById('notificationHistorySearchInput'), 'notificationHistoryTbody');
         }}
 
         function prefillAndTriggerPulse(plat, authorName, revId, revTitle) {{
           switchTab('tab6');
           var drawer = document.getElementById('pulseConfigDrawer');
+          var chanSel = document.getElementById('pulseDeliveryChannel');
           var platSel = document.getElementById('pulseTargetPlat');
           var audSel = document.getElementById('pulseTargetAudience');
           var ctaSel = document.getElementById('pulseCtaAction');
@@ -14190,6 +14654,7 @@ def analytics_dashboard_page(
           var authIn = document.getElementById('pulseRefAuthor');
           var revIn = document.getElementById('pulseRefReviewId');
           if (drawer) drawer.style.display = 'block';
+          if (chanSel) chanSel.value = 'popup';
           if (platSel) platSel.value = (plat === 'android' ? 'android' : 'ios');
           if (audSel) audSel.value = 'all';
           if (ctaSel) ctaSel.value = 'satisfaction_vote';
@@ -14197,7 +14662,7 @@ def analytics_dashboard_page(
           if (revIn) revIn.value = revId || '';
           if (titleIn) titleIn.value = 'Uyku ve uyanma saatleri kaydı iyileştirildi';
           if (qIn) qIn.value = 'Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?';
-          renderLivePulsePhonePreview();
+          onPulseDeliveryChannelChange();
           var card = document.getElementById('satisfactionPulseCard');
           if (card && card.scrollIntoView) {{
             try {{ card.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ card.scrollIntoView(); }}
@@ -14205,6 +14670,7 @@ def analytics_dashboard_page(
         }}
 
         async function submitSatisfactionPulseConfig(isActive) {{
+          var chanSel = document.getElementById('pulseDeliveryChannel');
           var platSel = document.getElementById('pulseTargetPlat');
           var audSel = document.getElementById('pulseTargetAudience');
           var ctaSel = document.getElementById('pulseCtaAction');
@@ -14217,22 +14683,28 @@ def analytics_dashboard_page(
           var authIn = document.getElementById('pulseRefAuthor');
           var revIn = document.getElementById('pulseRefReviewId');
           var startBtn = document.getElementById('btnStartPulse');
+          var stopBtn = document.getElementById('btnStopPulse');
+          var fbBanner = document.getElementById('pulseSendFeedbackBanner');
           if (startBtn) startBtn.disabled = true;
+          if (stopBtn) stopBtn.disabled = true;
           try {{
             var ctaVal = ctaSel ? ctaSel.value : 'satisfaction_vote';
+            var chanVal = chanSel ? chanSel.value : ((pushChk && pushChk.checked) ? 'popup_and_push' : 'popup');
+            var sendPushBool = (chanVal === 'push' || chanVal === 'popup_and_push');
             var res = await fetch('/api/v1/analytics/satisfaction-pulse', {{
               method: 'POST',
               headers: {{ 'Content-Type': 'application/json', 'Accept': 'application/json' }},
               credentials: 'same-origin',
               body: JSON.stringify({{
                 active: Boolean(isActive),
+                delivery_channel: chanVal,
                 target_platform: platSel ? platSel.value : 'ios',
                 target_audience: audSel ? audSel.value : 'all',
                 cta_action: ctaVal,
                 badge_tr: badgeIn ? badgeIn.value : '',
                 cta_primary_tr: priIn ? priIn.value : '',
                 quiet_hours_guard: quietChk ? Boolean(quietChk.checked) : true,
-                send_local_push: pushChk ? Boolean(pushChk.checked) : false,
+                send_local_push: sendPushBool,
                 topic_key: ctaVal === 'family_invite' ? 'founder_vip_family' : 'sleep_save_fix',
                 title_tr: titleIn ? titleIn.value : 'Uyku ve uyanma saatleri kaydı iyileştirildi',
                 question_tr: qIn ? qIn.value : 'Son güncellememizden sonra uyku kayıtlarınız sorunsuz çalışıyor mu?',
@@ -14243,15 +14715,35 @@ def analytics_dashboard_page(
             }});
             var data = await res.json();
             if (res.ok && data.satisfaction_pulse) {{
-              updateSatisfactionPulseDom(data.satisfaction_pulse);
+              updateSatisfactionPulseDom(data.satisfaction_pulse, data.satisfaction_pulse_history);
+              if (fbBanner) {{
+                fbBanner.style.display = 'block';
+                fbBanner.style.background = isActive ? 'rgba(16,185,129,0.16)' : 'rgba(148,163,184,0.16)';
+                fbBanner.style.color = isActive ? '#059669' : 'var(--text-secondary)';
+                fbBanner.textContent = isActive
+                  ? '✅ Bildirim yayına alındı ve aşağıdaki Gönderilen Bildirimler Geçmişi tablosuna eklendi.'
+                  : '⏹️ Aktif bildirim durduruldu.';
+              }}
+            }} else if (fbBanner) {{
+              fbBanner.style.display = 'block';
+              fbBanner.style.background = 'rgba(var(--stage-5-rgb),0.14)';
+              fbBanner.style.color = 'var(--stage-5)';
+              fbBanner.textContent = '⚠️ Bildirim gönderilemedi: ' + (data.detail || res.status);
             }}
           }} catch (_pe) {{
+            if (fbBanner) {{
+              fbBanner.style.display = 'block';
+              fbBanner.style.background = 'rgba(var(--stage-5-rgb),0.14)';
+              fbBanner.style.color = 'var(--stage-5)';
+              fbBanner.textContent = '⚠️ Ağ bağlantı hatası oluştu.';
+            }}
           }} finally {{
             if (startBtn) startBtn.disabled = false;
+            if (stopBtn) stopBtn.disabled = false;
           }}
         }}
 
-        function updateSatisfactionPulseDom(sp) {{
+        function updateSatisfactionPulseDom(sp, spHistory) {{
           if (!sp) return;
           var stBadge = document.getElementById('pulseStatusBadge');
           var shCnt = document.getElementById('pulseShownCnt');
@@ -14266,6 +14758,10 @@ def analytics_dashboard_page(
           if (shCnt) shCnt.textContent = String(Number(sp.shown_count || 0));
           if (satCnt) satCnt.textContent = String(Number(sp.satisfied_count || 0));
           if (issCnt) issCnt.textContent = String(Number(sp.issue_persists_count || 0));
+          var histArr = Array.isArray(spHistory) ? spHistory : (Array.isArray(sp.history) ? sp.history : null);
+          if (histArr) {{
+            renderNotificationHistoryTable(histArr);
+          }}
         }}
 
         function updatePlatformStarDistDom(platKey, sd) {{
@@ -14954,7 +15450,7 @@ def analytics_dashboard_page(
                 switchPlatform(currentPlatform, true);
               }}
               if (data.satisfaction_pulse) {{
-                updateSatisfactionPulseDom(data.satisfaction_pulse);
+                updateSatisfactionPulseDom(data.satisfaction_pulse, data.satisfaction_pulse_history);
               }}
               if (data.in_app_feedbacks) {{
                 var fbObj = data.in_app_feedbacks;

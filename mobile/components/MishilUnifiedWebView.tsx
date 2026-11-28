@@ -28,6 +28,7 @@ import {
   cancelAllCareNotifications,
   getStoredNotificationSettings,
   saveStoredNotificationSettings,
+  triggerImmediateCampaignNotification,
   normalizeCareLang,
   CareLang,
 } from '../features/notifications/careNotificationEngine';
@@ -1039,6 +1040,16 @@ export default function MishilUnifiedWebView() {
           void AsyncStorage.setItem('@mishil_onboarding_completed', 'true');
           void storage.mergeDeviceQuotas({ onboardedOnce: true });
           logMetaOnboardingCompleted();
+          break;
+
+        case 'TRIGGER_CAMPAIGN_NOTIFICATION':
+          if (msg.payload && typeof msg.payload === 'object') {
+            void triggerImmediateCampaignNotification({
+              pulseId: String(msg.payload.pulseId || ''),
+              title: String(msg.payload.title || 'Mışıl Baby'),
+              body: String(msg.payload.body || ''),
+            });
+          }
           break;
 
         case 'SYNC_DEVICE_QUOTAS':
