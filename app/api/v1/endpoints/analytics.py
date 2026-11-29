@@ -51,6 +51,7 @@ from app.db.models import (
     Baby,
     FamilyGroup,
     FamilyMember,
+    FamilyWhisper,
     CryEvent,
     SleepLog,
     RoutineLog,
@@ -3603,6 +3604,10 @@ def _sync_live_store_apis_inner(days_back: int = 5) -> Dict[str, Any]:
                     )
                 )
             db_state.commit()
+            try:
+                purge_expired_passive_baby_data(db_state)
+            except Exception as purge_sync_err:
+                logger.warning("Periodic 30-day passive data purge warning: %s", purge_sync_err)
         finally:
             db_state.close()
     except Exception as e:
@@ -4534,6 +4539,21 @@ def _short_device_uid(raw_uid: Optional[str]) -> str:
     return f"{val[:8]}…{val[-4:]}"
 
 
+PASSIVE_DATA_RETENTION_DAYS = 30
+SUBSCRIPTION_GRACE_PERIOD_DAYS = 2
+_PURGED_PASSIVE_STATS_STATE_KEY = "purged_passive_accounts_stats"
+
+
+def _parse_iso_date_safe(raw_date_str: Optional[str]) -> Optional[datetime]:
+    val = (raw_date_str or "").strip()[:10]
+    if len(val) != 10:
+        return None
+    try:
+        return datetime.strptime(val, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
 def _build_baby_family_directory(
     db: Session,
     subscriber_ledger_list: List[Dict[str, Any]],
@@ -4541,14 +4561,28 @@ def _build_baby_family_directory(
     tz_tr: timezone,
 ) -> Dict[str, Any]:
     """
-    Bebek Bazlı Kullanıcılar & Aile Üyeleri (Ana Kullanıcı + 1. ve 2. Ek Kullanıcılar) Rehberi:
-    - Sıfır N+1 sorgu: Baby, FamilyGroup, FamilyMember, User ve SleepLog/RoutineLog (GROUP BY baby_id)
-      kayıtlarını tek seferde toplu (batch) çeker.
-    - Hem aile grubuna bağlı bebekleri hem bireysel (kodsuz) bebekleri hem de henüz bebek profili
-      eklenmemiş aktif aile gruplarını ('Bebek Profili Bekleniyor') kapsar.
+    Bebek Bazlı Kullanıcılar & Aile Üyeleri (Ana Kullanıcı + 1. ve 2. Ek Kullanıcılar) Rehberi (%100 Salt-Okunur / Read-Only Query):
+    - Hard-Paywall (Sıfır Ücretsiz Versiyon) Kuralı:
+      1) 'active' (🟢 Aktif Hesap): Aktif ödeme/deneme/kodlu aboneliği devam edenler.
+      2) 'passive_expired' (🔴 Pasif — Aboneliği Biten / İptal): Daha önce abonelik başlatmış ancak
+         iptal edilmiş veya vadesi (maturity_or_renewal_date) dolmuş olanlar (30 gün koruma süresinde).
+      3) 'passive_unpaid' (⚪ Pasif — Ödeme Yapmayan): Bebek/aile profili açmış ancak hiç ödeme yapmamış
+         olanlar (kayıt/son güncellemeden itibaren 30 gün koruma süresinde).
+    - Strict CQRS (Query/Command Ayrımı):
+      Bu fonksiyon %100 salt-okunurdur; hiçbir koşulda veritabanında DELETE/UPDATE çalıştırmaz.
+      Yalnızca 30 günü dolan pasif kayıtları canlı dizinden filtreler. Kalıcı silme işlemi ayrı
+      komut fonksiyonu `purge_expired_passive_baby_data(db)` tarafından yürütülür.
     """
     empty_res: Dict[str, Any] = {
+        "retention_policy_days": PASSIVE_DATA_RETENTION_DAYS,
         "total_babies_count": 0,
+        "active_babies_count": 0,
+        "passive_babies_count": 0,
+        "total_mothers_count": 0,
+        "total_fathers_or_partners_count": 0,
+        "total_caregivers_count": 0,
+        "total_families_count": 0,
+        "single_parent_families_count": 0,
         "total_rows_count": 0,
         "families_with_code_count": 0,
         "multi_member_families_count": 0,
@@ -4556,6 +4590,12 @@ def _build_baby_family_directory(
         "connected_extra_slot2_count": 0,
         "total_extra_users_count": 0,
         "total_connected_members_count": 0,
+        "active_accounts_count": 0,
+        "passive_accounts_count": 0,
+        "passive_expired_count": 0,
+        "passive_unpaid_count": 0,
+        "expiring_within_7d_count": 0,
+        "purged_30d_total_count": 0,
         "vip_babies_count": 0,
         "active_tracking_babies_count": 0,
         "ios_babies_count": 0,
@@ -4576,10 +4616,17 @@ def _build_baby_family_directory(
             .order_by(desc(FamilyGroup.updated_at), desc(FamilyGroup.id))
             .all()
         )
-        member_rows: List[FamilyMember] = (
+        all_member_rows: List[FamilyMember] = (
             db.query(FamilyMember)
-            .filter(or_(FamilyMember.is_active.is_(True), FamilyMember.is_active.is_(None)))
             .order_by(FamilyMember.joined_at.asc(), FamilyMember.id.asc())
+            .all()
+        )
+        member_rows: List[FamilyMember] = [
+            fm for fm in all_member_rows if (fm.is_active is True or fm.is_active is None)
+        ]
+        db_ledger_rows: List[SubscriberLedger] = (
+            db.query(SubscriberLedger)
+            .order_by(SubscriberLedger.id.asc())
             .all()
         )
         referenced_user_ids = {
@@ -4587,7 +4634,7 @@ def _build_baby_family_directory(
             for uid in (
                 [b.user_id for b in babies_rows if b.user_id is not None]
                 + [fg.created_by_user_id for fg in family_rows if fg.created_by_user_id is not None]
-                + [fm.user_id for fm in member_rows if fm.user_id is not None]
+                + [fm.user_id for fm in all_member_rows if fm.user_id is not None]
             )
         }
         user_rows: List[User] = []
@@ -4608,20 +4655,36 @@ def _build_baby_family_directory(
             .group_by(RoutineLog.baby_id)
             .all()
         )
+        purge_state_row = (
+            db.query(StoreSyncState)
+            .filter(StoreSyncState.state_key == _PURGED_PASSIVE_STATS_STATE_KEY)
+            .first()
+        )
     except Exception as exc:
         logger.warning("Baby/family directory query fallback triggered: %s", exc)
-        try:
-            db.rollback()
-        except Exception:
-            pass
         return empty_res
+
+    purged_stats_payload: Dict[str, Any] = {}
+    if purge_state_row and isinstance(purge_state_row.snapshot_json, dict):
+        purged_stats_payload = dict(purge_state_row.snapshot_json)
+    purged_30d_total_cnt = int(purged_stats_payload.get("purged_total_count", 0) or 0)
 
     families_by_id: Dict[int, FamilyGroup] = {int(fg.id): fg for fg in family_rows if fg.id is not None}
     users_by_id: Dict[int, User] = {int(u.id): u for u in user_rows if u.id is not None}
+    all_members_by_family: Dict[int, List[FamilyMember]] = {}
+    for fm in all_member_rows:
+        if fm.family_id is not None:
+            all_members_by_family.setdefault(int(fm.family_id), []).append(fm)
+
     members_by_family: Dict[int, List[FamilyMember]] = {}
     for fm in member_rows:
         if fm.family_id is not None:
             members_by_family.setdefault(int(fm.family_id), []).append(fm)
+
+    babies_by_family: Dict[int, List[Baby]] = {}
+    for b_item in babies_rows:
+        if b_item.family_id is not None:
+            babies_by_family.setdefault(int(b_item.family_id), []).append(b_item)
 
     sleep_counts_by_baby: Dict[int, int] = {
         int(b_id): int(cnt or 0) for b_id, cnt in sleep_cnt_rows if b_id is not None
@@ -4656,20 +4719,254 @@ def _build_baby_family_directory(
             if not meta["app_version"] and s_ver:
                 meta["app_version"] = s_ver
 
-    # Aktif SubscriberLedger eşleştirmesi (subscriber_id & device_uid)
+    now_utc = datetime.now(timezone.utc)
+    now_utc_naive = now_utc.replace(tzinfo=None)
+    grace_cutoff_date = (now_utc - timedelta(days=SUBSCRIPTION_GRACE_PERIOD_DAYS)).date()
+
     active_Statuses = {"paid_active", "intro_free_trial", "offer_code_trial"}
+
+    def _is_ledger_dict_currently_active(l_dict: Dict[str, Any]) -> bool:
+        st_val = str(l_dict.get("status") or "").strip()
+        if st_val not in active_Statuses:
+            return False
+        mat_dt = _parse_iso_date_safe(str(l_dict.get("maturity_or_renewal_date") or ""))
+        if mat_dt is not None and mat_dt.date() < grace_cutoff_date:
+            return False
+        return True
+
+    # Hem subscriber_ledger_list hem de doğrudan DB SubscriberLedger satırlarını birleştir (aktif olan daima öncelikli)
     ledger_by_sub_id: Dict[str, Dict[str, Any]] = {}
     ledger_by_dev_uid: Dict[str, Dict[str, Any]] = {}
-    for l_row in subscriber_ledger_list or []:
+
+    combined_ledger_dicts: List[Dict[str, Any]] = list(subscriber_ledger_list or [])
+    for db_lr in db_ledger_rows:
+        combined_ledger_dicts.append({
+            "subscriber_id": db_lr.subscriber_id or "",
+            "rc_app_user_id": getattr(db_lr, "rc_app_user_id", None) or "",
+            "device_uid": getattr(db_lr, "device_uid", None) or "",
+            "platform": db_lr.platform or "",
+            "product_id": db_lr.product_id or "",
+            "plan_label": db_lr.plan_label or "",
+            "status": db_lr.status or "",
+            "started_date": db_lr.started_date or "",
+            "converted_or_renewed_date": db_lr.converted_or_renewed_date or "",
+            "maturity_or_renewal_date": db_lr.maturity_or_renewal_date or "",
+            "auto_renew_enabled": bool(db_lr.auto_renew_enabled),
+            "country": db_lr.country or "TR",
+            "updated_at": getattr(db_lr, "updated_at", None),
+        })
+
+    def _should_replace_ledger(existing: Optional[Dict[str, Any]], candidate: Dict[str, Any]) -> bool:
+        if existing is None:
+            return True
+        ex_act = _is_ledger_dict_currently_active(existing)
+        ca_act = _is_ledger_dict_currently_active(candidate)
+        if ca_act and not ex_act:
+            return True
+        if ex_act and not ca_act:
+            return False
+        ex_mat = str(existing.get("maturity_or_renewal_date") or "")[:10]
+        ca_mat = str(candidate.get("maturity_or_renewal_date") or "")[:10]
+        return ca_mat >= ex_mat
+
+    for l_row in combined_ledger_dicts:
         sid = str(l_row.get("subscriber_id") or "").strip()
+        rc_id = str(l_row.get("rc_app_user_id") or "").strip()
         d_uid = str(l_row.get("device_uid") or "").strip()
-        is_act = str(l_row.get("status") or "") in active_Statuses
-        if sid and (sid not in ledger_by_sub_id or is_act):
-            ledger_by_sub_id[sid] = l_row
-        if d_uid and (d_uid not in ledger_by_dev_uid or is_act):
+        for k_id in (sid, rc_id):
+            if k_id and _should_replace_ledger(ledger_by_sub_id.get(k_id), l_row):
+                ledger_by_sub_id[k_id] = l_row
+        if d_uid and _should_replace_ledger(ledger_by_dev_uid.get(d_uid), l_row):
             ledger_by_dev_uid[d_uid] = l_row
 
-    now_utc_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    def _match_family_or_baby_ledger(
+        fam_obj: Optional[FamilyGroup],
+        baby_obj: Optional[Baby],
+        f_members: List[FamilyMember],
+    ) -> Optional[Dict[str, Any]]:
+        cand_sub_ids: List[str] = []
+        if fam_obj and fam_obj.vip_subscriber_id:
+            raw_vsid = fam_obj.vip_subscriber_id.strip()
+            if raw_vsid:
+                cand_sub_ids.append(raw_vsid)
+                if not raw_vsid.startswith("RC_T0_"):
+                    cand_sub_ids.append(f"RC_T0_{raw_vsid}")
+        for c_sid in cand_sub_ids:
+            if c_sid in ledger_by_sub_id:
+                return ledger_by_sub_id[c_sid]
+
+        cand_uids: List[str] = []
+        for fm in f_members:
+            if fm.device_uid:
+                cand_uids.append(fm.device_uid.strip())
+        if baby_obj and baby_obj.device_uid:
+            cand_uids.append(baby_obj.device_uid.strip())
+
+        best_match: Optional[Dict[str, Any]] = None
+        for u_id in cand_uids:
+            if u_id and u_id in ledger_by_dev_uid:
+                cand_l = ledger_by_dev_uid[u_id]
+                if _should_replace_ledger(best_match, cand_l):
+                    best_match = cand_l
+        return best_match
+
+    def _resolve_account_status_and_retention(
+        fam_obj: Optional[FamilyGroup],
+        baby_obj: Optional[Baby],
+        f_members: List[FamilyMember],
+        matched_ledger: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """
+        Hard-Paywall Hesap Durumu ve 30 Günlük Otomatik Silme Geri Sayımı:
+        - active: 🟢 Aktif Hesap (Ödeme Yapan / Aktif Abone)
+        - passive_expired: 🔴 Pasif (Aboneliği Biten / İptal) -> Bitiş tarihinden itibaren 30 gün koruma
+        - passive_unpaid: ⚪ Pasif (Ödeme Yapmayan) -> Kayıt/son görülme tarihinden itibaren 30 gün koruma
+        """
+        ledger_is_active = bool(matched_ledger is not None and _is_ledger_dict_currently_active(matched_ledger))
+        fam_flag_active = bool(fam_obj and fam_obj.vip_active)
+        # Eğer FamilyGroup.vip_active True ise ancak eşleşen ledger açıkça iptal/süresi dolmuş ise ledger kazanır
+        if matched_ledger is not None and not ledger_is_active:
+            is_active = False
+        else:
+            is_active = bool(ledger_is_active or fam_flag_active)
+
+        if is_active:
+            if matched_ledger and matched_ledger.get("plan_label"):
+                plan_lbl = str(matched_ledger.get("plan_label"))
+            elif fam_obj and fam_obj.vip_plan and fam_obj.vip_plan != "free":
+                plan_lbl = "Mışıl Baby Yıllık VIP" if ("year" in fam_obj.vip_plan.lower() or "annual" in fam_obj.vip_plan.lower()) else "Mışıl Baby Aylık VIP"
+            else:
+                plan_lbl = "Kurucu VIP Aile"
+            mat_str = str(matched_ledger.get("maturity_or_renewal_date") or "—")[:10] if matched_ledger else "—"
+            auto_ren = bool(matched_ledger.get("auto_renew_enabled", True)) if matched_ledger else True
+            return {
+                "account_status": "active",
+                "is_account_active": True,
+                "account_status_label": "🟢 Aktif Hesap",
+                "account_reason_label": f"{plan_lbl}" + (f" (Vade: {mat_str})" if mat_str and mat_str != "-" and mat_str != "—" else ""),
+                "vip_plan_label": plan_lbl,
+                "maturity_date_str": mat_str,
+                "auto_renew_enabled": auto_ren,
+                "days_until_purge": None,
+                "purge_deadline_str": "— (Aktif Koruma)",
+                "should_purge_now": False,
+            }
+
+        # Pasif Hesap: Aboneliği Biten (passive_expired) mi yoksa Hiç Ödeme Yapmayan (passive_unpaid) mı?
+        had_prior_subscription = bool(
+            matched_ledger is not None
+            or (fam_obj and fam_obj.vip_subscriber_id)
+            or (fam_obj and fam_obj.vip_plan and fam_obj.vip_plan not in ("free", ""))
+        )
+
+        # Pasiflik başlangıç referans tarihi (passive_anchor_dt)
+        passive_anchor_dt: Optional[datetime] = None
+        mat_str = "—"
+        if matched_ledger is not None:
+            raw_mat = str(matched_ledger.get("maturity_or_renewal_date") or "").strip()[:10]
+            if raw_mat and raw_mat != "-":
+                mat_str = raw_mat
+                passive_anchor_dt = _parse_iso_date_safe(raw_mat)
+            if passive_anchor_dt is None:
+                raw_conv = str(matched_ledger.get("converted_or_renewed_date") or matched_ledger.get("started_date") or "").strip()[:10]
+                passive_anchor_dt = _parse_iso_date_safe(raw_conv)
+            if passive_anchor_dt is None and matched_ledger.get("updated_at"):
+                u_dt = matched_ledger.get("updated_at")
+                if isinstance(u_dt, datetime):
+                    passive_anchor_dt = u_dt.replace(tzinfo=timezone.utc) if u_dt.tzinfo is None else u_dt.astimezone(timezone.utc)
+
+        if passive_anchor_dt is None:
+            cand_dts = [
+                dt for dt in (
+                    [baby_obj.created_at if baby_obj else None, fam_obj.updated_at if fam_obj else None, fam_obj.created_at if fam_obj else None]
+                    + [fm.last_seen_at or fm.joined_at for fm in f_members]
+                ) if dt is not None
+            ]
+            norm_cands: List[datetime] = []
+            for c_dt in cand_dts:
+                try:
+                    norm_cands.append(c_dt.replace(tzinfo=timezone.utc) if c_dt.tzinfo is None else c_dt.astimezone(timezone.utc))
+                except Exception:
+                    pass
+            passive_anchor_dt = max(norm_cands) if norm_cands else now_utc
+
+        purge_deadline_dt = passive_anchor_dt + timedelta(days=PASSIVE_DATA_RETENTION_DAYS)
+        days_remaining = math.ceil((purge_deadline_dt - now_utc).total_seconds() / 86400.0)
+        should_purge_now = bool(days_remaining <= 0)
+        safe_days_rem = max(0, int(days_remaining))
+        purge_deadline_str = purge_deadline_dt.astimezone(tz_tr).strftime("%d.%m.%Y")
+
+        if had_prior_subscription:
+            prev_plan = str(matched_ledger.get("plan_label") or "Eski VIP") if matched_ledger else "Eski VIP"
+            return {
+                "account_status": "passive_expired",
+                "is_account_active": False,
+                "account_status_label": "🔴 Pasif (Aboneliği Biten)",
+                "account_reason_label": f"Abonelik Sona Erdi ({mat_str if mat_str != '—' else prev_plan}) • ⏳ Silinmeye {safe_days_rem} Gün",
+                "vip_plan_label": f"Süresi Bitti ({prev_plan})",
+                "maturity_date_str": mat_str,
+                "auto_renew_enabled": False,
+                "days_until_purge": safe_days_rem,
+                "purge_deadline_str": purge_deadline_str,
+                "should_purge_now": should_purge_now,
+            }
+
+        return {
+            "account_status": "passive_unpaid",
+            "is_account_active": False,
+            "account_status_label": "⚪ Pasif (Ödeme Yapmayan)",
+            "account_reason_label": f"Paywall Öncesi / Ödeme Yok • ⏳ Silinmeye {safe_days_rem} Gün",
+            "vip_plan_label": "Ödeme Yapmadı",
+            "maturity_date_str": "—",
+            "auto_renew_enabled": False,
+            "days_until_purge": safe_days_rem,
+            "purge_deadline_str": purge_deadline_str,
+            "should_purge_now": should_purge_now,
+        }
+
+    # =========================================================================
+    # ADIM 1: 30 GÜNÜ DOLAN PASİF HESAPLARIN SALT-OKUNUR FİLTRELENMESİ (CQRS QUERY)
+    # Bu fonksiyon DB'de hiçbir DELETE/UPDATE çalıştırmaz; yalnızca 30 günü dolmuş
+    # pasif kayıtları canlı dizinden filtreler.
+    # =========================================================================
+    expired_30d_baby_ids: set = set()
+    expired_30d_family_ids: set = set()
+
+    # Aile bazlı değerlendirme: bir ailede birden fazla bebek varsa aile durumu ortaktır (tüm üyeler ve tüm bebekler kontrol edilir)
+    evaluated_family_status: Dict[int, Dict[str, Any]] = {}
+    for fg_id, fg_obj in families_by_id.items():
+        fg_all_members = all_members_by_family.get(fg_id, [])
+        fg_babies = babies_by_family.get(fg_id, [])
+        first_b = fg_babies[0] if fg_babies else None
+        # Ailedeki tüm bebeklerin device_uid'lerini de kontrol et
+        best_fam_led = _match_family_or_baby_ledger(fg_obj, first_b, fg_all_members)
+        for extra_b in fg_babies[1:]:
+            b_led = _match_family_or_baby_ledger(fg_obj, extra_b, fg_all_members)
+            if b_led and _should_replace_ledger(best_fam_led, b_led):
+                best_fam_led = b_led
+        st_info = _resolve_account_status_and_retention(fg_obj, first_b, fg_all_members, best_fam_led)
+        evaluated_family_status[fg_id] = st_info
+        if st_info["should_purge_now"]:
+            expired_30d_family_ids.add(fg_id)
+            for fb in fg_babies:
+                if fb.id is not None:
+                    expired_30d_baby_ids.add(int(fb.id))
+
+    # Ailesiz (bireysel) bebeklerin 30 gün kontrolü
+    for b_obj in babies_rows:
+        if b_obj.family_id is not None:
+            continue
+        m_led = _match_family_or_baby_ledger(None, b_obj, [])
+        st_info = _resolve_account_status_and_retention(None, b_obj, [], m_led)
+        if st_info["should_purge_now"] and b_obj.id is not None:
+            expired_30d_baby_ids.add(int(b_obj.id))
+
+    pending_purge_count = max(len(expired_30d_baby_ids), len(expired_30d_family_ids))
+    if expired_30d_baby_ids or expired_30d_family_ids:
+        babies_rows = [b for b in babies_rows if int(b.id or 0) not in expired_30d_baby_ids]
+        families_by_id = {fid: fg for fid, fg in families_by_id.items() if fid not in expired_30d_family_ids}
+        members_by_family = {fid: fms for fid, fms in members_by_family.items() if fid not in expired_30d_family_ids}
+        purged_30d_total_cnt += pending_purge_count
     covered_family_ids: set = set()
     items: List[Dict[str, Any]] = []
 
@@ -4836,7 +5133,7 @@ def _build_baby_family_directory(
         leap_cnt = len(leap_list)
         active_sleep_actor = (fam_obj.active_sleep_actor if fam_obj and fam_obj.active_sleep_start_iso else "") or ""
 
-        # VIP ve Platform çözümlemesi
+        # Hard-Paywall Hesap Durumu, VIP ve Platform çözümlemesi
         all_uids = [
             u for u in [
                 seat_primary.get("device_uid") or "",
@@ -4845,25 +5142,21 @@ def _build_baby_family_directory(
                 (baby_obj.device_uid if baby_obj else "") or "",
             ] if u
         ]
-        matched_ledger = None
-        if fam_obj and fam_obj.vip_subscriber_id:
-            matched_ledger = ledger_by_sub_id.get(fam_obj.vip_subscriber_id.strip())
-        if not matched_ledger:
-            for cand_uid in all_uids:
-                if cand_uid in ledger_by_dev_uid:
-                    matched_ledger = ledger_by_dev_uid[cand_uid]
-                    break
+        matched_ledger = _match_family_or_baby_ledger(fam_obj, baby_obj, ordered_members)
+        status_info = (
+            evaluated_family_status[fam_id]
+            if (fam_id is not None and fam_id in evaluated_family_status)
+            else _resolve_account_status_and_retention(fam_obj, baby_obj, ordered_members, matched_ledger)
+        )
 
-        ledger_is_active = bool(matched_ledger and str(matched_ledger.get("status") or "") in active_Statuses)
-        vip_active = bool((fam_obj and fam_obj.vip_active) or ledger_is_active)
-        if matched_ledger and matched_ledger.get("plan_label"):
-            vip_plan_label = str(matched_ledger.get("plan_label"))
-        elif fam_obj and fam_obj.vip_plan and fam_obj.vip_plan != "free":
-            vip_plan_label = "Yıllık VIP" if "year" in fam_obj.vip_plan.lower() or "annual" in fam_obj.vip_plan.lower() else "Aylık VIP"
-        elif vip_active:
-            vip_plan_label = "Kurucu VIP Aile"
-        else:
-            vip_plan_label = "Ücretsiz"
+        vip_active = bool(status_info["is_account_active"])
+        vip_plan_label = str(status_info["vip_plan_label"])
+        account_status = str(status_info["account_status"])
+        account_status_label = str(status_info["account_status_label"])
+        account_reason_label = str(status_info["account_reason_label"])
+        days_until_purge = status_info["days_until_purge"]
+        purge_deadline_str = str(status_info["purge_deadline_str"])
+        maturity_date_str = str(status_info["maturity_date_str"])
 
         vip_sub_id = (
             (fam_obj.vip_subscriber_id if fam_obj and fam_obj.vip_subscriber_id else "")
@@ -4895,6 +5188,11 @@ def _build_baby_family_directory(
             resolved_plat = "all"
 
         created_dt = (baby_obj.created_at if baby_obj and baby_obj.created_at else (fam_obj.created_at if fam_obj else None))
+        created_epoch = (
+            (created_dt.replace(tzinfo=timezone.utc) if created_dt.tzinfo is None else created_dt.astimezone(timezone.utc)).timestamp()
+            if created_dt is not None
+            else 0.0
+        )
         candidate_dts = [
             dt for dt in [
                 created_dt,
@@ -4937,6 +5235,13 @@ def _build_baby_family_directory(
             "max_members": max_members,
             "seats_badge": f"{member_count}/{max_members} Üye",
             "is_multi_member": member_count >= 2,
+            "account_status": account_status,
+            "is_account_active": vip_active,
+            "account_status_label": account_status_label,
+            "account_reason_label": account_reason_label,
+            "days_until_purge": days_until_purge,
+            "purge_deadline_str": purge_deadline_str,
+            "maturity_date_str": maturity_date_str,
             "vip_active": vip_active,
             "vip_plan_label": vip_plan_label,
             "vip_subscriber_id": vip_sub_id,
@@ -4954,6 +5259,8 @@ def _build_baby_family_directory(
             "app_version": resolved_ver,
             "created_at_tr": _format_dt_tr_short(created_dt, tz_tr),
             "last_active_tr": _format_dt_tr_short(latest_dt, tz_tr),
+            "created_epoch": round(created_epoch, 1),
+            "last_active_epoch": round(sort_epoch, 1),
             "_sort_epoch": sort_epoch,
         }
 
@@ -4973,18 +5280,78 @@ def _build_baby_family_directory(
         it["row_num"] = idx
         it.pop("_sort_epoch", None)
 
-    slot1_cnt = sum(1 for x in items if x["extra_user_1"]["connected"])
-    slot2_cnt = sum(1 for x in items if x["extra_user_2"]["connected"])
-    multi_cnt = sum(1 for x in items if x["is_multi_member"])
-    vip_cnt = sum(1 for x in items if x["vip_active"])
+    # Tekil hane / aile gruplaması (aynı family_id altındaki ikiz bebeklerde aile ve ebeveynleri çifte sayma)
+    seen_households: set = set()
+    total_families_cnt = 0
+    single_parent_families_cnt = 0
+    multi_cnt = 0
+    fam_code_cnt = 0
+    slot1_cnt = 0
+    slot2_cnt = 0
+    tot_mothers_cnt = 0
+    tot_fathers_cnt = 0
+    tot_caregivers_cnt = 0
+    tot_members_cnt = 0
+
+    for x in items:
+        hh_key = f"fam_{x['family_id']}" if int(x.get("family_id") or 0) > 0 else f"solo_baby_{x['baby_id']}"
+        if hh_key in seen_households:
+            continue
+        seen_households.add(hh_key)
+        total_families_cnt += 1
+        if x["has_invite_code"]:
+            fam_code_cnt += 1
+        if x["is_multi_member"]:
+            multi_cnt += 1
+        else:
+            single_parent_families_cnt += 1
+        if x["extra_user_1"]["connected"]:
+            slot1_cnt += 1
+        if x["extra_user_2"]["connected"]:
+            slot2_cnt += 1
+        tot_members_cnt += int(x["member_count"] or 1)
+
+        for seat_key in ("primary_user", "extra_user_1", "extra_user_2"):
+            st_obj = x.get(seat_key) or {}
+            if not st_obj.get("connected"):
+                continue
+            r_code = str(st_obj.get("role") or "mother").lower()
+            if r_code == "mother":
+                tot_mothers_cnt += 1
+            elif r_code == "father":
+                tot_fathers_cnt += 1
+            else:
+                tot_caregivers_cnt += 1
+
+    active_acc_cnt = sum(1 for x in items if x["account_status"] == "active")
+    passive_exp_cnt = sum(1 for x in items if x["account_status"] == "passive_expired")
+    passive_unp_cnt = sum(1 for x in items if x["account_status"] == "passive_unpaid")
+    passive_acc_cnt = passive_exp_cnt + passive_unp_cnt
+    expiring_7d_cnt = sum(
+        1
+        for x in items
+        if not x["is_account_active"]
+        and x.get("days_until_purge") is not None
+        and int(x["days_until_purge"]) <= 7
+    )
+
+    active_babies_cnt = sum(1 for x in items if x["has_baby_profile"] and x["is_account_active"])
+    passive_babies_cnt = sum(1 for x in items if x["has_baby_profile"] and not x["is_account_active"])
+    vip_cnt = active_acc_cnt
     active_trk_cnt = sum(1 for x in items if x["total_activity_count"] > 0)
-    fam_code_cnt = sum(1 for x in items if x["has_invite_code"])
-    tot_members_cnt = sum(int(x["member_count"] or 1) for x in items)
     ios_cnt = sum(1 for x in items if x["platform"] == "ios")
     android_cnt = sum(1 for x in items if x["platform"] == "android")
 
     return {
+        "retention_policy_days": PASSIVE_DATA_RETENTION_DAYS,
         "total_babies_count": len(babies_rows),
+        "active_babies_count": active_babies_cnt,
+        "passive_babies_count": passive_babies_cnt,
+        "total_mothers_count": tot_mothers_cnt,
+        "total_fathers_or_partners_count": tot_fathers_cnt,
+        "total_caregivers_count": tot_caregivers_cnt,
+        "total_families_count": total_families_cnt,
+        "single_parent_families_count": single_parent_families_cnt,
         "total_rows_count": len(items),
         "families_with_code_count": fam_code_cnt,
         "multi_member_families_count": multi_cnt,
@@ -4992,11 +5359,312 @@ def _build_baby_family_directory(
         "connected_extra_slot2_count": slot2_cnt,
         "total_extra_users_count": slot1_cnt + slot2_cnt,
         "total_connected_members_count": tot_members_cnt,
+        "active_accounts_count": active_acc_cnt,
+        "passive_accounts_count": passive_acc_cnt,
+        "passive_expired_count": passive_exp_cnt,
+        "passive_unpaid_count": passive_unp_cnt,
+        "expiring_within_7d_count": expiring_7d_cnt,
+        "purged_30d_total_count": purged_30d_total_cnt,
         "vip_babies_count": vip_cnt,
         "active_tracking_babies_count": active_trk_cnt,
         "ios_babies_count": ios_cnt,
         "android_babies_count": android_cnt,
         "items": items,
+    }
+
+
+def purge_expired_passive_baby_data(db: Session, dry_run: bool = False) -> Dict[str, Any]:
+    """
+    Standart 30 Günlük Pasif Hesap Otomatik Veri Silme Komutu (CQRS Command — `_build_baby_family_directory` sorgusundan %100 bağımsız):
+    - GET uç noktalarında hiçbir zaman çağrılmaz; yalnızca arka plan senkronunda (`sync_live_store_apis` / `run_periodic_store_sync_loop`)
+      veya açık yönetici POST çağrısında (`POST /api/v1/analytics/purge-expired-passive`) çalıştırılır.
+    - Fail-Closed Aktif Abonelik Koruması: Silme öncesi `SubscriberLedger`, `Subscription` ve `FamilyGroup.vip_active`
+      üzerinden bağımsız çift doğrulama yapar; aktif aboneliği olan hiçbir kayda dokunmaz.
+    - 30 günlük saklama süresini doldurmuş pasif hesapların kişisel bebek ve aile verilerini
+      (SleepLog -> RoutineLog -> CryEvent -> DadiChatHistory -> Baby -> FamilyWhisper -> FamilyMember -> FamilyGroup
+      ve tüm tablolarda başka hiçbir aktif/pasif referansı kalmayan yetim User kayıtlarını) tek atomik transaction'da siler.
+    - Geri izlenebilirlik için silinen kayıtların anonimleştirilmiş denetim kaydını (`audit_trail`, son 100 kayıt)
+      `StoreSyncState(state_key="purged_passive_accounts_stats")` içerisine kaydeder; finansal `SubscriberLedger` kayıtlarını %100 korur.
+    """
+    if db is None:
+        return {"status": "skipped", "purged_30d_total_count": 0}
+
+    now_utc = datetime.now(timezone.utc)
+    grace_cutoff_date = (now_utc - timedelta(days=SUBSCRIPTION_GRACE_PERIOD_DAYS)).date()
+    active_statuses = {"paid_active", "intro_free_trial", "offer_code_trial"}
+
+    try:
+        babies_rows: List[Baby] = db.query(Baby).order_by(Baby.id.asc()).all()
+        family_rows: List[FamilyGroup] = db.query(FamilyGroup).order_by(FamilyGroup.id.asc()).all()
+        all_member_rows: List[FamilyMember] = db.query(FamilyMember).order_by(FamilyMember.id.asc()).all()
+        db_ledger_rows: List[SubscriberLedger] = db.query(SubscriberLedger).order_by(SubscriberLedger.id.asc()).all()
+        db_sub_rows: List[Subscription] = db.query(Subscription).all()
+        purge_state_row = (
+            db.query(StoreSyncState)
+            .filter(StoreSyncState.state_key == _PURGED_PASSIVE_STATS_STATE_KEY)
+            .first()
+        )
+    except Exception as q_err:
+        logger.warning("purge_expired_passive_baby_data query failed: %s", q_err)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"status": "error", "purged_30d_total_count": 0}
+
+    prev_snap: Dict[str, Any] = (
+        dict(purge_state_row.snapshot_json)
+        if (purge_state_row and isinstance(purge_state_row.snapshot_json, dict))
+        else {}
+    )
+    purged_30d_total_cnt = int(prev_snap.get("purged_total_count", 0) or 0)
+    audit_trail: List[Dict[str, Any]] = list(prev_snap.get("audit_trail") or [])
+
+    def _is_ledger_row_active(lr: SubscriberLedger) -> bool:
+        if (lr.status or "").strip() not in active_statuses:
+            return False
+        mat_dt = _parse_iso_date_safe(lr.maturity_or_renewal_date)
+        if mat_dt is not None and mat_dt.date() < grace_cutoff_date:
+            return False
+        return True
+
+    active_sub_ids: set = set()
+    active_dev_uids: set = set()
+    ledger_by_sub_id: Dict[str, SubscriberLedger] = {}
+    ledger_by_dev_uid: Dict[str, SubscriberLedger] = {}
+
+    for lr in db_ledger_rows:
+        sid = (lr.subscriber_id or "").strip()
+        rc_id = (getattr(lr, "rc_app_user_id", None) or "").strip()
+        duid = (getattr(lr, "device_uid", None) or "").strip()
+        is_act = _is_ledger_row_active(lr)
+        if is_act:
+            if sid:
+                active_sub_ids.add(sid)
+            if rc_id:
+                active_sub_ids.add(rc_id)
+            if duid:
+                active_dev_uids.add(duid)
+        for k_id in (sid, rc_id):
+            if k_id:
+                prev_l = ledger_by_sub_id.get(k_id)
+                if prev_l is None or (is_act and not _is_ledger_row_active(prev_l)) or str(lr.maturity_or_renewal_date or "") >= str(prev_l.maturity_or_renewal_date or ""):
+                    ledger_by_sub_id[k_id] = lr
+        if duid:
+            prev_d = ledger_by_dev_uid.get(duid)
+            if prev_d is None or (is_act and not _is_ledger_row_active(prev_d)) or str(lr.maturity_or_renewal_date or "") >= str(prev_d.maturity_or_renewal_date or ""):
+                ledger_by_dev_uid[duid] = lr
+
+    terminal_inactive_sub_statuses = {"cancelled", "expired", "revoked", "refunded", "inactive"}
+    active_subscription_user_ids: set = {
+        int(sr.user_id)
+        for sr in db_sub_rows
+        if sr.user_id is not None
+        and str(getattr(sr, "status", "") or "").strip().lower() not in terminal_inactive_sub_statuses
+    }
+
+    members_by_family: Dict[int, List[FamilyMember]] = {}
+    for fm in all_member_rows:
+        if fm.family_id is not None:
+            members_by_family.setdefault(int(fm.family_id), []).append(fm)
+
+    babies_by_family: Dict[int, List[Baby]] = {}
+    for b_item in babies_rows:
+        if b_item.family_id is not None:
+            babies_by_family.setdefault(int(b_item.family_id), []).append(b_item)
+
+    def _compute_passive_anchor(
+        fg_obj: Optional[FamilyGroup],
+        f_babies: List[Baby],
+        f_members: List[FamilyMember],
+        matched_lr: Optional[SubscriberLedger],
+    ) -> datetime:
+        anchor_dt: Optional[datetime] = None
+        if matched_lr is not None:
+            anchor_dt = _parse_iso_date_safe(matched_lr.maturity_or_renewal_date)
+            if anchor_dt is None:
+                anchor_dt = _parse_iso_date_safe(matched_lr.converted_or_renewed_date or matched_lr.started_date)
+            if anchor_dt is None and getattr(matched_lr, "updated_at", None):
+                u_dt = matched_lr.updated_at
+                anchor_dt = u_dt.replace(tzinfo=timezone.utc) if u_dt.tzinfo is None else u_dt.astimezone(timezone.utc)
+        if anchor_dt is None:
+            cands = (
+                [b.created_at for b in f_babies if b.created_at is not None]
+                + ([fg_obj.updated_at, fg_obj.created_at] if fg_obj else [])
+                + [fm.last_seen_at or fm.joined_at for fm in f_members]
+            )
+            norm_cands: List[datetime] = []
+            for c_dt in cands:
+                if c_dt is not None:
+                    try:
+                        norm_cands.append(c_dt.replace(tzinfo=timezone.utc) if c_dt.tzinfo is None else c_dt.astimezone(timezone.utc))
+                    except Exception:
+                        pass
+            anchor_dt = max(norm_cands) if norm_cands else now_utc
+        return anchor_dt
+
+    purged_baby_ids: set = set()
+    purged_family_ids: set = set()
+    candidate_purge_user_ids: set = set()
+    batch_audit_entries: List[Dict[str, Any]] = []
+
+    # 1) Aile Gruplarının Fail-Closed 30 Gün Kontrolü
+    for fg_obj in family_rows:
+        if fg_obj.id is None:
+            continue
+        fg_id = int(fg_obj.id)
+        f_members = members_by_family.get(fg_id, [])
+        f_babies = babies_by_family.get(fg_id, [])
+
+        # Fail-closed abonelik kontrolü: herhangi bir üye/bebek device_uid, subscriber_id veya user_id aktifse ASLA silme
+        cand_sids = []
+        if fg_obj.vip_subscriber_id:
+            vsid = fg_obj.vip_subscriber_id.strip()
+            if vsid:
+                cand_sids.extend([vsid, f"RC_T0_{vsid}"])
+        cand_duids = [fm.device_uid.strip() for fm in f_members if fm.device_uid] + [
+            fb.device_uid.strip() for fb in f_babies if fb.device_uid
+        ]
+        cand_uids = (
+            ([int(fg_obj.created_by_user_id)] if fg_obj.created_by_user_id is not None else [])
+            + [int(fm.user_id) for fm in f_members if fm.user_id is not None]
+            + [int(fb.user_id) for fb in f_babies if fb.user_id is not None]
+        )
+
+        if (
+            any(s in active_sub_ids for s in cand_sids)
+            or any(d in active_dev_uids for d in cand_duids if d)
+            or any(u in active_subscription_user_ids for u in cand_uids)
+        ):
+            continue
+
+        matched_lr: Optional[SubscriberLedger] = None
+        for s in cand_sids:
+            if s in ledger_by_sub_id:
+                matched_lr = ledger_by_sub_id[s]
+                break
+        if matched_lr is None:
+            for d in cand_duids:
+                if d and d in ledger_by_dev_uid:
+                    matched_lr = ledger_by_dev_uid[d]
+                    break
+
+        if bool(fg_obj.vip_active):
+            continue
+
+        anchor_dt = _compute_passive_anchor(fg_obj, f_babies, f_members, matched_lr)
+        days_rem = math.ceil(((anchor_dt + timedelta(days=PASSIVE_DATA_RETENTION_DAYS)) - now_utc).total_seconds() / 86400.0)
+        if days_rem <= 0:
+            purged_family_ids.add(fg_id)
+            for u in cand_uids:
+                candidate_purge_user_ids.add(u)
+            for fb in f_babies:
+                if fb.id is not None:
+                    purged_baby_ids.add(int(fb.id))
+            batch_audit_entries.append({
+                "purged_at": now_utc.isoformat(),
+                "scope": "family_group",
+                "record_hash": hashlib.sha256(f"family:{fg_id}".encode("utf-8")).hexdigest()[:12],
+                "babies_count": len(f_babies),
+                "passive_anchor_utc": anchor_dt.isoformat(),
+            })
+
+    # 2) Ailesiz (Bireysel) Bebeklerin Fail-Closed 30 Gün Kontrolü
+    for b_obj in babies_rows:
+        if b_obj.family_id is not None or b_obj.id is None:
+            continue
+        b_id = int(b_obj.id)
+        b_duid = (b_obj.device_uid or "").strip()
+        b_uid = int(b_obj.user_id) if b_obj.user_id is not None else None
+        if (b_duid and b_duid in active_dev_uids) or (b_uid is not None and b_uid in active_subscription_user_ids):
+            continue
+        matched_lr = ledger_by_dev_uid.get(b_duid) if b_duid else None
+        if matched_lr is not None and _is_ledger_row_active(matched_lr):
+            continue
+        anchor_dt = _compute_passive_anchor(None, [b_obj], [], matched_lr)
+        days_rem = math.ceil(((anchor_dt + timedelta(days=PASSIVE_DATA_RETENTION_DAYS)) - now_utc).total_seconds() / 86400.0)
+        if days_rem <= 0:
+            purged_baby_ids.add(b_id)
+            if b_uid is not None:
+                candidate_purge_user_ids.add(b_uid)
+            batch_audit_entries.append({
+                "purged_at": now_utc.isoformat(),
+                "scope": "solo_baby",
+                "record_hash": hashlib.sha256(f"baby:{b_id}".encode("utf-8")).hexdigest()[:12],
+                "passive_anchor_utc": anchor_dt.isoformat(),
+            })
+
+    pending_purge_count = max(len(purged_baby_ids), len(purged_family_ids))
+    if dry_run or not (purged_baby_ids or purged_family_ids):
+        return {
+            "status": "dry_run" if dry_run else "ok",
+            "retention_policy_days": PASSIVE_DATA_RETENTION_DAYS,
+            "purged_in_this_run": 0,
+            "candidates_count": pending_purge_count,
+            "purged_30d_total_count": purged_30d_total_cnt,
+        }
+
+    # 3) Tek Atomik Transaction'da Bağımlılık Sırasıyla (Child -> Parent) Kalıcı Silme
+    # SubscriberLedger finansal tablosuna ASLA dokunulmaz!
+    try:
+        if purged_baby_ids:
+            b_id_list = list(purged_baby_ids)
+            db.query(SleepLog).filter(SleepLog.baby_id.in_(b_id_list)).delete(synchronize_session=False)
+            db.query(RoutineLog).filter(RoutineLog.baby_id.in_(b_id_list)).delete(synchronize_session=False)
+            db.query(CryEvent).filter(CryEvent.baby_id.in_(b_id_list)).delete(synchronize_session=False)
+            db.query(DadiChatHistory).filter(DadiChatHistory.baby_id.in_(b_id_list)).delete(synchronize_session=False)
+            db.query(Baby).filter(Baby.id.in_(b_id_list)).delete(synchronize_session=False)
+        if purged_family_ids:
+            f_id_list = list(purged_family_ids)
+            db.query(FamilyWhisper).filter(FamilyWhisper.family_id.in_(f_id_list)).delete(synchronize_session=False)
+            db.query(FamilyMember).filter(FamilyMember.family_id.in_(f_id_list)).delete(synchronize_session=False)
+            db.query(FamilyGroup).filter(FamilyGroup.id.in_(f_id_list)).delete(synchronize_session=False)
+
+        if candidate_purge_user_ids:
+            # Hem aktif hem pasif tüm kalan Baby, FamilyGroup ve FamilyMember satırlarını kontrol et
+            rem_b_uids = {int(r[0]) for r in db.query(Baby.user_id).filter(Baby.user_id.isnot(None)).all()}
+            rem_fg_uids = {int(r[0]) for r in db.query(FamilyGroup.created_by_user_id).filter(FamilyGroup.created_by_user_id.isnot(None)).all()}
+            rem_fm_uids = {int(r[0]) for r in db.query(FamilyMember.user_id).filter(FamilyMember.user_id.isnot(None)).all()}
+            still_used_uids = rem_b_uids | rem_fg_uids | rem_fm_uids | active_subscription_user_ids
+            orphan_user_ids = [uid for uid in candidate_purge_user_ids if uid not in still_used_uids]
+            if orphan_user_ids:
+                db.query(DadiChatHistory).filter(DadiChatHistory.user_id.in_(orphan_user_ids)).delete(synchronize_session=False)
+                db.query(Subscription).filter(Subscription.user_id.in_(orphan_user_ids)).delete(synchronize_session=False)
+                db.query(User).filter(User.id.in_(orphan_user_ids)).delete(synchronize_session=False)
+
+        purged_30d_total_cnt += pending_purge_count
+        updated_audit_trail = (batch_audit_entries + audit_trail)[:100]
+        new_purge_payload = {
+            "purged_total_count": purged_30d_total_cnt,
+            "last_purged_at": now_utc.isoformat(),
+            "last_purged_babies_count": len(purged_baby_ids),
+            "last_purged_families_count": len(purged_family_ids),
+            "audit_trail": updated_audit_trail,
+        }
+        if purge_state_row is None:
+            purge_state_row = StoreSyncState(
+                state_key=_PURGED_PASSIVE_STATS_STATE_KEY,
+                snapshot_json=new_purge_payload,
+            )
+            db.add(purge_state_row)
+        else:
+            purge_state_row.snapshot_json = new_purge_payload
+        db.commit()
+    except Exception as purge_err:
+        logger.warning("30-day passive data auto-purge rolled back on error: %s", purge_err)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"status": "error", "purged_30d_total_count": purged_30d_total_cnt}
+
+    invalidate_analytics_summary_cache(mark_reconcile=False, reset_baseline_stamp=False)
+    return {
+        "status": "ok",
+        "retention_policy_days": PASSIVE_DATA_RETENTION_DAYS,
+        "purged_in_this_run": pending_purge_count,
+        "purged_30d_total_count": purged_30d_total_cnt,
+        "audit_trail_count": len(updated_audit_trail),
     }
 
 
@@ -6240,6 +6908,8 @@ def _build_analytics_summary(
         subscriber_ledger_list.append({
             "subscriber_id": r.subscriber_id,
             "subscriber_short": f"#{r.subscriber_id[-6:]}",
+            "rc_app_user_id": getattr(r, "rc_app_user_id", None) or "",
+            "device_uid": getattr(r, "device_uid", None) or "",
             "platform": r.platform,
             "product_id": r.product_id,
             "plan_label": r.plan_label,
@@ -9832,6 +10502,20 @@ async def trigger_store_sync_now(
     }
 
 
+@router.post("/purge-expired-passive")
+def trigger_purge_expired_passive_accounts(
+    request: Request,
+    pin: Optional[str] = Query(None),
+    x_admin_pin: Optional[str] = Header(None),
+    dry_run: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """30 günlük saklama süresini doldurmuş pasif hesapların kişisel bebek/aile verilerini atomik olarak temizler (SubscriberLedger korunur)."""
+    if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz veya eksik Yönetici PIN kodu.")
+    return purge_expired_passive_baby_data(db, dry_run=dry_run)
+
+
 @router.get("/export.csv")
 def export_analytics_csv(
     request: Request,
@@ -10003,6 +10687,9 @@ def export_baby_family_directory_csv(
     pin: Optional[str] = Query(None),
     x_admin_pin: Optional[str] = Header(None),
     period: str = Query("all"),
+    status_filter: str = Query("all", alias="status"),
+    family_type: str = Query("all"),
+    age_bucket: str = Query("all"),
     db: Session = Depends(get_db),
 ):
     """Bebek Bazlı Kullanıcılar & Aile Üyeleri (Ana Kullanıcı + 1. ve 2. Ek Kullanıcılar) rehberini Excel uyumlu CSV olarak indirir."""
@@ -10012,13 +10699,45 @@ def export_baby_family_directory_csv(
     clean_period = period if period in ALLOWED_PERIODS else "all"
     s = get_resilient_analytics_summary(db, period=clean_period)
     bfd = s.get("baby_family_directory") or {}
-    rows = bfd.get("items") or []
+    raw_rows = bfd.get("items") or []
+
+    st_f = (status_filter or "all").strip().lower()
+    ft_f = (family_type or "all").strip().lower()
+    ab_f = (age_bucket or "all").strip()
+
+    rows: List[Dict[str, Any]] = []
+    for r in raw_rows:
+        acc_st = str(r.get("account_status") or "passive_unpaid")
+        if st_f == "active" and acc_st != "active":
+            continue
+        if st_f == "passive" and acc_st == "active":
+            continue
+        if st_f == "passive_expired" and acc_st != "passive_expired":
+            continue
+        if st_f == "passive_unpaid" and acc_st != "passive_unpaid":
+            continue
+        if st_f == "expiring_7d":
+            d_rem = r.get("days_until_purge")
+            if acc_st == "active" or d_rem is None or int(d_rem) > 7:
+                continue
+        if ft_f == "multi" and not r.get("is_multi_member"):
+            continue
+        if ft_f == "single" and r.get("is_multi_member"):
+            continue
+        if ft_f == "slot1" and not (r.get("extra_user_1") or {}).get("connected"):
+            continue
+        if ft_f == "slot2" and not (r.get("extra_user_2") or {}).get("connected"):
+            continue
+        if ab_f != "all" and str(r.get("age_bucket") or "") != ab_f:
+            continue
+        rows.append(r)
 
     output = io.StringIO()
     writer = csv.writer(output, delimiter=";", quoting=csv.QUOTE_MINIMAL)
     writer.writerow([
         "Sıra", "Bebek ID", "Bebek Adı", "Doğum Tarihi", "Yaş (Ay / Hafta)", "Yaş Grubu", "Cinsiyet",
-        "Aile Kodu", "VIP Durumu", "VIP Paketi", "Koltuk Doluluğu",
+        "Hesap Durumu (Aktif / Pasif)", "Durum Detayı & Vade", "Silinmeye Kalan Gün (30G Kuralı)", "Otomatik Silinme Tarihi",
+        "Aile Kodu", "VIP Paketi", "Koltuk Doluluğu",
         "Ana Kullanıcı (1. Üye) Adı", "Ana Kullanıcı Rolü", "Ana Kullanıcı Cihaz", "Ana Kullanıcı Son Görülme",
         "1. Ek Kullanıcı (2. Üye) Durumu", "1. Ek Kullanıcı Adı", "1. Ek Kullanıcı Rolü", "1. Ek Kullanıcı Cihaz", "1. Ek Kullanıcı Son Görülme",
         "2. Ek Kullanıcı (3. Üye) Durumu", "2. Ek Kullanıcı Adı", "2. Ek Kullanıcı Rolü", "2. Ek Kullanıcı Cihaz", "2. Ek Kullanıcı Son Görülme",
@@ -10028,6 +10747,8 @@ def export_baby_family_directory_csv(
         p_u = r.get("primary_user") or {}
         e1_u = r.get("extra_user_1") or {}
         e2_u = r.get("extra_user_2") or {}
+        d_rem = r.get("days_until_purge")
+        d_rem_str = f"{int(d_rem)} Gün" if d_rem is not None else "Aktif (Silinmez)"
         writer.writerow([
             sanitize_csv_cell(idx),
             sanitize_csv_cell(r.get("baby_id", 0)),
@@ -10036,8 +10757,11 @@ def export_baby_family_directory_csv(
             sanitize_csv_cell(r.get("age_label", "")),
             sanitize_csv_cell(r.get("age_bucket", "")),
             sanitize_csv_cell(r.get("gender_label", "")),
+            sanitize_csv_cell(r.get("account_status_label", "")),
+            sanitize_csv_cell(r.get("account_reason_label", "")),
+            sanitize_csv_cell(d_rem_str),
+            sanitize_csv_cell(r.get("purge_deadline_str", "—")),
             sanitize_csv_cell(r.get("invite_code", "—")),
-            "VIP AKTIF" if r.get("vip_active") else "UCRETSIZ",
             sanitize_csv_cell(r.get("vip_plan_label", "")),
             sanitize_csv_cell(r.get("seats_badge", "1/3 Üye")),
             sanitize_csv_cell(p_u.get("nickname", "")),
@@ -10678,13 +11402,24 @@ def analytics_dashboard_page(
     bfd_obj = s.get("baby_family_directory") or {}
     bfd_items = bfd_obj.get("items") or []
     bfd_tot_babies = int(bfd_obj.get("total_babies_count", 0) or 0)
+    bfd_act_babies = int(bfd_obj.get("active_babies_count", 0) or 0)
+    bfd_pas_babies = int(bfd_obj.get("passive_babies_count", 0) or 0)
+    bfd_tot_mothers = int(bfd_obj.get("total_mothers_count", 0) or 0)
+    bfd_tot_families = int(bfd_obj.get("total_families_count", 0) or 0)
+    bfd_single_families = int(bfd_obj.get("single_parent_families_count", 0) or 0)
     bfd_tot_rows = int(bfd_obj.get("total_rows_count", len(bfd_items)) or 0)
     bfd_multi_cnt = int(bfd_obj.get("multi_member_families_count", 0) or 0)
     bfd_slot1_cnt = int(bfd_obj.get("connected_extra_slot1_count", 0) or 0)
     bfd_slot2_cnt = int(bfd_obj.get("connected_extra_slot2_count", 0) or 0)
     bfd_tot_extra_cnt = int(bfd_obj.get("total_extra_users_count", bfd_slot1_cnt + bfd_slot2_cnt) or 0)
     bfd_tot_members_cnt = int(bfd_obj.get("total_connected_members_count", 0) or 0)
-    bfd_vip_cnt = int(bfd_obj.get("vip_babies_count", 0) or 0)
+    bfd_act_acc_cnt = int(bfd_obj.get("active_accounts_count", 0) or 0)
+    bfd_pas_acc_cnt = int(bfd_obj.get("passive_accounts_count", 0) or 0)
+    bfd_pas_exp_cnt = int(bfd_obj.get("passive_expired_count", 0) or 0)
+    bfd_pas_unp_cnt = int(bfd_obj.get("passive_unpaid_count", 0) or 0)
+    bfd_exp_7d_cnt = int(bfd_obj.get("expiring_within_7d_count", 0) or 0)
+    bfd_purged_30d_cnt = int(bfd_obj.get("purged_30d_total_count", 0) or 0)
+    bfd_vip_cnt = int(bfd_obj.get("vip_babies_count", bfd_act_acc_cnt) or 0)
     bfd_active_trk_cnt = int(bfd_obj.get("active_tracking_babies_count", 0) or 0)
     bfd_code_cnt = int(bfd_obj.get("families_with_code_count", 0) or 0)
 
@@ -10708,18 +11443,31 @@ def analytics_dashboard_page(
 
         b_code_safe = html.escape(str(b_row.get("invite_code") or "—"))
         b_seats_safe = html.escape(str(b_row.get("seats_badge") or "1/3 Üye"))
-        b_is_vip = bool(b_row.get("vip_active"))
+        b_acc_status = str(b_row.get("account_status") or ("active" if b_row.get("vip_active") else "passive_unpaid"))
+        b_is_acc_act = bool(b_row.get("is_account_active", b_acc_status == "active"))
         b_is_multi = bool(b_row.get("is_multi_member"))
         b_tot_act = int(b_row.get("total_activity_count") or 0)
+        b_days_rem = b_row.get("days_until_purge")
+        b_days_rem_int = int(b_days_rem) if b_days_rem is not None else 999
+        b_purge_date_safe = html.escape(str(b_row.get("purge_deadline_str") or "—"))
+        b_reason_safe = html.escape(str(b_row.get("account_reason_label") or ""))
         b_vip_plan_safe = html.escape(str(b_row.get("vip_plan_label") or "Ücretsiz"))
-        if b_is_vip:
-            b_vip_badge = f'<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669;">👑 {b_vip_plan_safe}</span>'
+
+        if b_acc_status == "active":
+            b_status_badge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;">🟢 Aktif Hesap</span>'
+            b_retention_line = f'<div style="font-size:10.5px; color:#059669; font-weight:700; margin-top:3px;">👑 {b_vip_plan_safe} • Veriler Koruma Altında</div>'
+        elif b_acc_status == "passive_expired":
+            b_status_badge = '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.15); color:var(--stage-5); font-weight:800;">🔴 Pasif (Aboneliği Biten)</span>'
+            b_retention_line = f'<div style="font-size:10.5px; color:var(--stage-5); font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>{b_days_rem_int} Gün</strong> Kaldı (Silinme: {b_purge_date_safe})</div>'
         else:
-            b_vip_badge = '<span class="badge" style="background:rgba(148,163,184,0.15); color:var(--text-muted);">🆓 Ücretsiz</span>'
+            b_status_badge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;">⚪ Pasif (Ödeme Yapmayan)</span>'
+            b_retention_line = f'<div style="font-size:10.5px; color:#D97706; font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>{b_days_rem_int} Gün</strong> Kaldı (Silinme: {b_purge_date_safe})</div>'
 
         p_u = b_row.get("primary_user") or {}
         e1_u = b_row.get("extra_user_1") or {}
         e2_u = b_row.get("extra_user_2") or {}
+        b_slot1_conn = "1" if e1_u.get("connected") else "0"
+        b_slot2_conn = "1" if e2_u.get("connected") else "0"
 
         p_cell = (
             f'<div style="font-weight:800; color:var(--text-primary);">{html.escape(str(p_u.get("nickname") or "Ebeveyn"))}</div>'
@@ -10765,14 +11513,27 @@ def analytics_dashboard_page(
         )
         b_ver = str(b_row.get("app_version") or "").strip()
         b_ver_chip = f' • v{html.escape(b_ver)}' if b_ver else ""
+        b_age_days = int(b_row.get("age_days") or 0)
+        b_last_epoch = float(b_row.get("last_active_epoch") or 0.0)
+        b_created_epoch = float(b_row.get("created_epoch") or 0.0)
 
         baby_directory_rows_html += f"""
         <tr class="baby-directory-row"
             data-platform="{html.escape(b_plat)}"
+            data-account-status="{html.escape(b_acc_status)}"
+            data-days-until-purge="{b_days_rem_int}"
             data-multi="{'1' if b_is_multi else '0'}"
-            data-vip="{'1' if b_is_vip else '0'}"
+            data-slot1="{b_slot1_conn}"
+            data-slot2="{b_slot2_conn}"
+            data-age-bucket="{b_bucket_safe}"
+            data-age-days="{b_age_days}"
+            data-vip="{'1' if b_is_acc_act else '0'}"
             data-active="{'1' if b_tot_act > 0 else '0'}"
-            style="{'background:rgba(16,185,129,0.05);' if b_is_multi else ''}">
+            data-sleeping="{'1' if b_act_slp else '0'}"
+            data-activity-count="{b_tot_act}"
+            data-last-epoch="{b_last_epoch}"
+            data-created-epoch="{b_created_epoch}"
+            style="{'background:rgba(16,185,129,0.05);' if b_is_acc_act else 'background:rgba(var(--stage-5-rgb),0.04);'}">
           <td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">#{b_idx}</td>
           <td>
             <div style="font-weight:800; color:var(--text-primary); font-size:13px;">👶 {b_name_safe}</div>
@@ -10783,11 +11544,12 @@ def analytics_dashboard_page(
             </div>
           </td>
           <td>
-            <div style="font-family:monospace; font-weight:800; font-size:12.5px; color:#D97706; letter-spacing:0.6px;">🔑 {b_code_safe}</div>
-            <div style="margin-top:4px; display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
-              {b_vip_badge}
+            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+              {b_status_badge}
               <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px;">👨‍👩‍👧 {b_seats_safe}</span>
             </div>
+            {b_retention_line}
+            <div style="font-family:monospace; font-weight:800; font-size:11.5px; color:#D97706; letter-spacing:0.5px; margin-top:3px;">🔑 Kod: {b_code_safe} <span style="font-family:inherit; font-weight:600; color:var(--text-muted);">({b_reason_safe})</span></div>
           </td>
           <td>{p_cell}</td>
           <td>{e1_cell}</td>
@@ -14778,50 +15540,53 @@ def analytics_dashboard_page(
         <div id="tabPane_tab7" class="tab-pane">
           <div class="kpi-grid">
             <div class="bento-card">
-              <div class="card-label">👶 TOPLAM BEBEK &amp; AİLE KAYDI</div>
+              <div class="card-label">👶 KAÇ BEBEK VAR?</div>
               <div class="big-num" style="color:#7C3AED;" id="bfdKpiTotalBabies">{bfd_tot_babies} Bebek</div>
               <div class="kpi-micro-meta">
-                <span class="kpi-micro-chip" id="bfdKpiTotalRowsChip">📋 {bfd_tot_rows} Kayıt</span>
-                <span class="kpi-micro-chip" id="bfdKpiInviteCodesChip">🔑 {bfd_code_cnt} Aile Kodu</span>
+                <span class="kpi-micro-chip" id="bfdKpiActiveBabiesChip">🟢 Aktif: {bfd_act_babies} Bebek</span>
+                <span class="kpi-micro-chip" id="bfdKpiPassiveBabiesChip">🔴 Pasif: {bfd_pas_babies} Bebek</span>
               </div>
               <div class="card-desc">
-                Veritabanında aktif profili bulunan <strong>{bfd_tot_babies} bebek</strong> ve aile paylaşım kodu üretilmiş <strong>{bfd_code_cnt} aile grubu</strong>.
+                Sistemde aktif veya 30 günlük koruma süresinde kayıtlı toplam <strong>{bfd_tot_babies} bebek</strong> (<strong>{bfd_act_babies} Aktif</strong> • <strong>{bfd_pas_babies} Pasif</strong>).
               </div>
             </div>
 
             <div class="bento-card">
-              <div class="card-label">👨‍👩‍👧 ORTAK BAKIM &amp; EK KULLANICILAR</div>
-              <div class="big-num" style="color:#059669;" id="bfdKpiExtraUsers">+{bfd_tot_extra_cnt} Ek Üye</div>
+              <div class="card-label">👩‍🍼 KAÇ ANNE &amp; EK KULLANICI VAR?</div>
+              <div class="big-num" style="color:#059669;" id="bfdKpiTotalMothers">{bfd_tot_mothers} Anne</div>
               <div class="kpi-micro-meta">
                 <span class="kpi-micro-chip" id="bfdKpiSlot1Chip">👨‍🍼 1. Ek (Eş/Baba): {bfd_slot1_cnt}</span>
                 <span class="kpi-micro-chip" id="bfdKpiSlot2Chip">👵 2. Ek (Bakıcı): {bfd_slot2_cnt}</span>
+                <span class="kpi-micro-chip" id="bfdKpiTotalMembersChip">👥 Toplam: {bfd_tot_members_cnt} Ebeveyn</span>
               </div>
               <div class="card-desc">
-                Davet koduyla katılan <strong>{bfd_slot1_cnt} adet 1. Ek Kullanıcı</strong> (2. Koltuk) ve <strong>{bfd_slot2_cnt} adet 2. Ek Kullanıcı</strong> (3. Koltuk).
+                <strong>{bfd_tot_mothers} Kurucu Anne</strong> + davet koduyla katılan <strong>{bfd_slot1_cnt} adet 1. Ek Kullanıcı</strong> ve <strong>{bfd_slot2_cnt} adet 2. Ek Kullanıcı</strong> (Toplam <strong>{bfd_tot_members_cnt} kişi</strong>).
               </div>
             </div>
 
             <div class="bento-card">
-              <div class="card-label">🏠 ÇOK ÜYELİ AİLELER (2–3 KİŞİ)</div>
-              <div class="big-num" style="color:#2563EB;" id="bfdKpiMultiFamilies">{bfd_multi_cnt} Aile</div>
+              <div class="card-label">🏠 KAÇ AİLE VAR?</div>
+              <div class="big-num" style="color:#2563EB;" id="bfdKpiTotalFamilies">{bfd_tot_families} Aile</div>
               <div class="kpi-micro-meta">
-                <span class="kpi-micro-chip" id="bfdKpiTotalMembersChip">👥 Toplam {bfd_tot_members_cnt} Ebeveyn</span>
-                <span class="kpi-micro-chip" id="bfdKpiActiveTrackChip">🌙 {bfd_active_trk_cnt} Aktif Takip</span>
+                <span class="kpi-micro-chip" id="bfdKpiMultiFamiliesChip">👨‍👩‍👧 Ortak (2–3 Üyeli): {bfd_multi_cnt} Aile</span>
+                <span class="kpi-micro-chip" id="bfdKpiSingleFamiliesChip">👤 Tek Ebeveyn: {bfd_single_families} Aile</span>
+                <span class="kpi-micro-chip" id="bfdKpiInviteCodesChip">🔑 Kodlu: {bfd_code_cnt}</span>
               </div>
               <div class="card-desc">
-                En az 1 ek kullanıcısı (Eş/Baba veya Anneanne/Bakıcı) bağlı olan <strong>{bfd_multi_cnt} ortak bakım ailesi</strong>.
+                Toplam <strong>{bfd_tot_families} hane / aile</strong> (<strong>{bfd_multi_cnt} çok üyeli ortak bakım ailesi</strong> • <strong>{bfd_single_families} tek ebeveynli aile</strong>).
               </div>
             </div>
 
             <div class="bento-card">
-              <div class="card-label">👑 VIP BEBEK &amp; AİLE PAKETİ</div>
-              <div class="big-num" style="color:#D97706;" id="bfdKpiVipBabies">{bfd_vip_cnt} VIP Bebek</div>
+              <div class="card-label">🛡️ HESAP DURUMU (AKTİF vs PASİF • 30G KURALI)</div>
+              <div class="big-num" style="color:#D97706;" id="bfdKpiAccountStatus">🟢 {bfd_act_acc_cnt} Aktif / 🔴 {bfd_pas_acc_cnt} Pasif</div>
               <div class="kpi-micro-meta">
-                <span class="kpi-micro-chip" id="bfdKpiIosBabiesChip">🍏 iOS: {int(bfd_obj.get('ios_babies_count', 0) or 0)}</span>
-                <span class="kpi-micro-chip" id="bfdKpiAndroidBabiesChip">🤖 Android: {int(bfd_obj.get('android_babies_count', 0) or 0)}</span>
+                <span class="kpi-micro-chip" id="bfdKpiExpiredChip">⏳ Aboneliği Biten: {bfd_pas_exp_cnt}</span>
+                <span class="kpi-micro-chip" id="bfdKpiUnpaidChip">⚪ Ödeme Yapmayan: {bfd_pas_unp_cnt}</span>
+                <span class="kpi-micro-chip" id="bfdKpiPurged30dChip">🗑️ 30G Dolup Silinen: {bfd_purged_30d_cnt}</span>
               </div>
               <div class="card-desc">
-                Kurucu veya aile aboneliğiyle VIP yetkisi aktif olan <strong>{bfd_vip_cnt} bebek ve aile grubu</strong>.
+                Ücretsiz sürüm olmadığı için ödeme yapmayanlar (<strong>{bfd_pas_unp_cnt}</strong>) ve aboneliği bitenler (<strong>{bfd_pas_exp_cnt}</strong>) pasiftir; <strong>30 gün sonunda otomatik silinir</strong>.
               </div>
             </div>
           </div>
@@ -14829,21 +15594,61 @@ def analytics_dashboard_page(
           <div class="bento-card" id="babyFamilyDirectoryCard" style="border-left:4px solid #7C3AED;">
             <div class="section-head">
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <span id="babyFamilyDirectoryHeadSpan">👨‍👩‍👧 Bebek Bazlı Kullanıcılar &amp; Aile Üyeleri Rehberi ({bfd_tot_rows} Kayıt • {bfd_tot_babies} Bebek)</span>
-                <span class="badge" id="bfdLiveSyncStatusBadge" style="background:rgba(16,185,129,0.15); color:#059669;">🟢 Canlı Senkron (15s)</span>
+                <span id="babyFamilyDirectoryHeadSpan">👨‍👩‍👧 Bebek Bazlı Kullanıcılar &amp; Aile Üyeleri Rehberi ({bfd_tot_babies} Bebek • {bfd_tot_mothers} Anne • {bfd_tot_families} Aile)</span>
+                <span class="badge" id="bfdVisibleCountBadge" style="background:rgba(124,58,237,0.15); color:#7C3AED;">Gösterilen: {bfd_tot_rows} / {bfd_tot_rows}</span>
+                <span class="badge" id="bfdLiveSyncStatusBadge" style="background:rgba(16,185,129,0.15); color:#059669;">🟢 Canlı Senkron (15s • 30G Otomatik Temizlik)</span>
               </div>
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                 <input type="search" id="babyDirectorySearchInput" class="table-search-input" placeholder="🔍 Bebek adı, aile kodu, anne/baba/bakıcı, cihaz ara..." oninput="filterBabyFamilyDirectory()" />
+                <button type="button" class="btn" id="btnResetBabyDirectoryFilters" onclick="resetBabyDirectoryFilters()" style="padding:5px 10px; font-size:11.5px;">🧹 Sıfırla</button>
                 <button type="button" class="btn" id="btnRefreshBabyDirectory" onclick="refreshBabyFamilyDirectoryNow()" style="padding:5px 10px; font-size:11.5px;">🔄 Şimdi Senkronla</button>
                 <a href="/api/v1/analytics/export-users.csv" class="btn" id="btnExportUsersCsv" style="padding:5px 10px; font-size:11.5px;">📥 CSV İndir</a>
               </div>
             </div>
 
-            <div class="subcat-bar" id="babyDirectoryFilterBar" style="margin-bottom:12px;">
-              <button type="button" class="subcat-pill active" id="bfdFilterBtn_all" onclick="setBabyDirectoryFilter('all')">🌐 Tüm Bebekler ({bfd_tot_rows})</button>
-              <button type="button" class="subcat-pill" id="bfdFilterBtn_multi" onclick="setBabyDirectoryFilter('multi')">👨‍👩‍👧 1. / 2. Ek Kullanıcılı Aileler ({bfd_multi_cnt})</button>
-              <button type="button" class="subcat-pill" id="bfdFilterBtn_vip" onclick="setBabyDirectoryFilter('vip')">👑 VIP Bebek &amp; Aileler ({bfd_vip_cnt})</button>
-              <button type="button" class="subcat-pill" id="bfdFilterBtn_active" onclick="setBabyDirectoryFilter('active')">🌙 Aktif Uyku / Rutin Kaydı Olanlar ({bfd_active_trk_cnt})</button>
+            <!-- 1. SATIR: HESAP DURUMU FİLTRE HAPLARI (AKTİF / TÜM PASİFLER / ABONELİĞİ BİTEN / ÖDEME YAPMAYAN / SON 7 GÜNÜ KALAN) -->
+            <div class="subcat-bar" id="babyDirectoryFilterBar" style="margin-bottom:8px;">
+              <button type="button" class="subcat-pill active" id="bfdFilterBtn_all" onclick="setBabyDirectoryFilter('all')">🌐 Tümü ({bfd_tot_rows})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_active" onclick="setBabyDirectoryFilter('active')">🟢 Aktif Hesaplar ({bfd_act_acc_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive" onclick="setBabyDirectoryFilter('passive')">🔴 Tüm Pasif Hesaplar ({bfd_pas_acc_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive_expired" onclick="setBabyDirectoryFilter('passive_expired')">⏳ Pasif: Aboneliği Biten / İptal ({bfd_pas_exp_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive_unpaid" onclick="setBabyDirectoryFilter('passive_unpaid')">⚪ Pasif: Ödeme Yapmayan ({bfd_pas_unp_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_expiring_7d" onclick="setBabyDirectoryFilter('expiring_7d')">⚠️ Silinmeye ≤7 Gün Kalan ({bfd_exp_7d_cnt})</button>
+            </div>
+
+            <!-- 2. SATIR: AİLE YAPISI, YAŞ GRUBU, AKTİVİTE VE SIRALAMA SEÇİCİLERİ -->
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:8px; margin-bottom:12px;">
+              <select id="bfdFamilyTypeSelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+                <option value="all">👨‍👩‍👧 Tüm Aile Yapıları ({bfd_tot_families} Aile)</option>
+                <option value="multi">🏠 Ortak Bakım: 2–3 Üyeli Aileler ({bfd_multi_cnt})</option>
+                <option value="slot1">👨‍🍼 1. Ek Kullanıcısı Bağlı ({bfd_slot1_cnt})</option>
+                <option value="slot2">👵 2. Ek Kullanıcısı Bağlı ({bfd_slot2_cnt})</option>
+                <option value="single">👤 Tek Ebeveyn / Ek Kullanıcısız ({bfd_single_families})</option>
+              </select>
+
+              <select id="bfdAgeBucketSelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+                <option value="all">👶 Tüm Bebek Yaş Grupları</option>
+                <option value="0–3 Ay">👶 0–3 Ay (Yenidoğan)</option>
+                <option value="4–6 Ay">🍼 4–6 Ay (Uyku Gerilemesi)</option>
+                <option value="7–12 Ay">🌙 7–12 Ay</option>
+                <option value="12+ Ay">🧸 12+ Ay</option>
+              </select>
+
+              <select id="bfdActivitySelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+                <option value="all">📊 Tüm Aktivite Düzeyleri</option>
+                <option value="has_logs">🌙 Uyku / Rutin Kaydı Olanlar ({bfd_active_trk_cnt})</option>
+                <option value="sleeping_now">💤 Şu An Uyuyan Bebekler</option>
+                <option value="no_logs">📭 Henüz Kayıt Tutmayanlar</option>
+              </select>
+
+              <select id="bfdSortSelect" onchange="sortAndFilterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+                <option value="last_active">⚡ Sırala: Son Etkileşim (Yeni ➔ Eski)</option>
+                <option value="active_first">🟢 Sırala: Önce Aktif Hesaplar</option>
+                <option value="purge_soon">⏳ Sırala: Silinmeye En Az Gün Kalan</option>
+                <option value="created_desc">📅 Sırala: Kayıt Tarihi (Yeni ➔ Eski)</option>
+                <option value="activity_desc">📊 Sırala: Aktivite Sayısı (Çok ➔ Az)</option>
+                <option value="age_asc">👶 Sırala: Bebek Yaşı (Küçük ➔ Büyük)</option>
+              </select>
             </div>
 
             <div class="table-wrap table-scroll-bounded">
@@ -14852,7 +15657,7 @@ def analytics_dashboard_page(
                   <tr>
                     <th>#</th>
                     <th>👶 Bebek Bilgileri (Ad / Doğum / Yaş)</th>
-                    <th>🔑 Aile Kodu &amp; VIP Durumu</th>
+                    <th>🛡️ Hesap Durumu (Aktif / Pasif • 30G Silinme) &amp; Aile Kodu</th>
                     <th>👩‍🍼 Ana Kullanıcı (1. Üye / Kurucu)</th>
                     <th>👨‍🍼 1. Ek Kullanıcı (2. Üye — Eş / Baba)</th>
                     <th>👵 2. Ek Kullanıcı (3. Üye — Bakıcı / Anneanne)</th>
@@ -15080,14 +15885,71 @@ def analytics_dashboard_page(
         }}
 
         function setBabyDirectoryFilter(filterKey) {{
-          if (filterKey !== 'multi' && filterKey !== 'vip' && filterKey !== 'active') filterKey = 'all';
+          var allowed = ['all', 'active', 'passive', 'passive_expired', 'passive_unpaid', 'expiring_7d'];
+          if (allowed.indexOf(filterKey) === -1) filterKey = 'all';
           currentBabyDirectoryFilter = filterKey;
-          var fKeys = ['all', 'multi', 'vip', 'active'];
-          for (var i = 0; i < fKeys.length; i++) {{
-            var btn = document.getElementById('bfdFilterBtn_' + fKeys[i]);
+          for (var i = 0; i < allowed.length; i++) {{
+            var btn = document.getElementById('bfdFilterBtn_' + allowed[i]);
             if (btn) {{
-              if (fKeys[i] === filterKey) btn.classList.add('active');
+              if (allowed[i] === filterKey) btn.classList.add('active');
               else btn.classList.remove('active');
+            }}
+          }}
+          filterBabyFamilyDirectory();
+        }}
+
+        function resetBabyDirectoryFilters() {{
+          var sIn = document.getElementById('babyDirectorySearchInput');
+          var fSel = document.getElementById('bfdFamilyTypeSelect');
+          var aSel = document.getElementById('bfdAgeBucketSelect');
+          var actSel = document.getElementById('bfdActivitySelect');
+          var srtSel = document.getElementById('bfdSortSelect');
+          if (sIn) sIn.value = '';
+          if (fSel) fSel.value = 'all';
+          if (aSel) aSel.value = 'all';
+          if (actSel) actSel.value = 'all';
+          if (srtSel) srtSel.value = 'last_active';
+          setBabyDirectoryFilter('all');
+          sortAndFilterBabyFamilyDirectory();
+        }}
+
+        function sortAndFilterBabyFamilyDirectory() {{
+          var tbody = document.getElementById('babyFamilyDirectoryTbody');
+          if (!tbody) return;
+          var srtSel = document.getElementById('bfdSortSelect');
+          var sortMode = (srtSel && srtSel.value) ? srtSel.value : 'last_active';
+          var nodeList = tbody.querySelectorAll('tr.baby-directory-row');
+          if (nodeList.length > 1) {{
+            var arr = [];
+            for (var i = 0; i < nodeList.length; i++) arr.push(nodeList[i]);
+            arr.sort(function(a, b) {{
+              if (sortMode === 'active_first') {{
+                var aVip = Number(a.getAttribute('data-vip') || 0);
+                var bVip = Number(b.getAttribute('data-vip') || 0);
+                if (bVip !== aVip) return bVip - aVip;
+              }} else if (sortMode === 'purge_soon') {{
+                var aDays = Number(a.getAttribute('data-days-until-purge') || 999);
+                var bDays = Number(b.getAttribute('data-days-until-purge') || 999);
+                if (aDays !== bDays) return aDays - bDays;
+              }} else if (sortMode === 'created_desc') {{
+                var aCr = Number(a.getAttribute('data-created-epoch') || 0);
+                var bCr = Number(b.getAttribute('data-created-epoch') || 0);
+                if (bCr !== aCr) return bCr - aCr;
+              }} else if (sortMode === 'activity_desc') {{
+                var aAct = Number(a.getAttribute('data-activity-count') || 0);
+                var bAct = Number(b.getAttribute('data-activity-count') || 0);
+                if (bAct !== aAct) return bAct - aAct;
+              }} else if (sortMode === 'age_asc') {{
+                var aAge = Number(a.getAttribute('data-age-days') || 0);
+                var bAge = Number(b.getAttribute('data-age-days') || 0);
+                if (aAge !== bAge) return aAge - bAge;
+              }}
+              var aLast = Number(a.getAttribute('data-last-epoch') || 0);
+              var bLast = Number(b.getAttribute('data-last-epoch') || 0);
+              return bLast - aLast;
+            }});
+            for (var j = 0; j < arr.length; j++) {{
+              tbody.appendChild(arr[j]);
             }}
           }}
           filterBabyFamilyDirectory();
@@ -15098,24 +15960,69 @@ def analytics_dashboard_page(
           if (!tbody) return;
           var inputEl = document.getElementById('babyDirectorySearchInput');
           var q = (inputEl && inputEl.value ? inputEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var fSel = document.getElementById('bfdFamilyTypeSelect');
+          var famFilter = (fSel && fSel.value) ? fSel.value : 'all';
+          var aSel = document.getElementById('bfdAgeBucketSelect');
+          var ageFilter = (aSel && aSel.value) ? aSel.value : 'all';
+          var actSel = document.getElementById('bfdActivitySelect');
+          var actFilter = (actSel && actSel.value) ? actSel.value : 'all';
+
           var rows = tbody.querySelectorAll('tr.baby-directory-row');
+          var visCnt = 0;
           for (var i = 0; i < rows.length; i++) {{
             var r = rows[i];
             var rPlat = r.getAttribute('data-platform') || 'all';
             var platOk = (currentPlatform === 'all' || rPlat === 'all' || rPlat === currentPlatform);
-            var catOk = true;
-            if (currentBabyDirectoryFilter === 'multi') catOk = (r.getAttribute('data-multi') === '1');
-            else if (currentBabyDirectoryFilter === 'vip') catOk = (r.getAttribute('data-vip') === '1');
-            else if (currentBabyDirectoryFilter === 'active') catOk = (r.getAttribute('data-active') === '1');
+            var accSt = r.getAttribute('data-account-status') || 'passive_unpaid';
+            var daysRem = Number(r.getAttribute('data-days-until-purge') || 999);
+
+            var statusOk = true;
+            if (currentBabyDirectoryFilter === 'active') statusOk = (accSt === 'active');
+            else if (currentBabyDirectoryFilter === 'passive') statusOk = (accSt !== 'active');
+            else if (currentBabyDirectoryFilter === 'passive_expired') statusOk = (accSt === 'passive_expired');
+            else if (currentBabyDirectoryFilter === 'passive_unpaid') statusOk = (accSt === 'passive_unpaid');
+            else if (currentBabyDirectoryFilter === 'expiring_7d') statusOk = (accSt !== 'active' && daysRem <= 7);
+
+            var famOk = true;
+            if (famFilter === 'multi') famOk = (r.getAttribute('data-multi') === '1');
+            else if (famFilter === 'single') famOk = (r.getAttribute('data-multi') !== '1');
+            else if (famFilter === 'slot1') famOk = (r.getAttribute('data-slot1') === '1');
+            else if (famFilter === 'slot2') famOk = (r.getAttribute('data-slot2') === '1');
+
+            var ageOk = (ageFilter === 'all' || (r.getAttribute('data-age-bucket') || '') === ageFilter);
+
+            var actOk = true;
+            if (actFilter === 'has_logs') actOk = (r.getAttribute('data-active') === '1');
+            else if (actFilter === 'sleeping_now') actOk = (r.getAttribute('data-sleeping') === '1');
+            else if (actFilter === 'no_logs') actOk = (r.getAttribute('data-active') !== '1');
+
             var txt = (r.textContent || '').toLocaleLowerCase('tr-TR');
             var queryOk = (!q || txt.indexOf(q) > -1);
-            r.style.display = (platOk && catOk && queryOk) ? '' : 'none';
+            var showRow = (platOk && statusOk && famOk && ageOk && actOk && queryOk);
+            r.style.display = showRow ? '' : 'none';
+            if (showRow) visCnt += 1;
+          }}
+
+          var visBadge = document.getElementById('bfdVisibleCountBadge');
+          if (visBadge) visBadge.textContent = 'Gösterilen: ' + visCnt + ' / ' + rows.length;
+
+          var csvBtn = document.getElementById('btnExportUsersCsv');
+          if (csvBtn) {{
+            var qs = 'status=' + encodeURIComponent(currentBabyDirectoryFilter) +
+                     '&family_type=' + encodeURIComponent(famFilter) +
+                     '&age_bucket=' + encodeURIComponent(ageFilter);
+            csvBtn.setAttribute('href', '/api/v1/analytics/export-users.csv?' + qs);
           }}
         }}
 
         function updateBabyFamilyDirectoryDom(bfd) {{
           if (!bfd) return;
           var totBabies = Number(bfd.total_babies_count || 0);
+          var actBabies = Number(bfd.active_babies_count || 0);
+          var pasBabies = Number(bfd.passive_babies_count || 0);
+          var totMothers = Number(bfd.total_mothers_count || 0);
+          var totFamilies = Number(bfd.total_families_count || 0);
+          var singleFamilies = Number(bfd.single_parent_families_count || 0);
           var totRows = Number(bfd.total_rows_count !== undefined ? bfd.total_rows_count : (Array.isArray(bfd.items) ? bfd.items.length : 0));
           var codeCnt = Number(bfd.families_with_code_count || 0);
           var multiCnt = Number(bfd.multi_member_families_count || 0);
@@ -15123,55 +16030,70 @@ def analytics_dashboard_page(
           var slot2Cnt = Number(bfd.connected_extra_slot2_count || 0);
           var totExtra = Number(bfd.total_extra_users_count !== undefined ? bfd.total_extra_users_count : (slot1Cnt + slot2Cnt));
           var totMembers = Number(bfd.total_connected_members_count || 0);
-          var vipCnt = Number(bfd.vip_babies_count || 0);
+          var actAccCnt = Number(bfd.active_accounts_count !== undefined ? bfd.active_accounts_count : (bfd.vip_babies_count || 0));
+          var pasAccCnt = Number(bfd.passive_accounts_count || 0);
+          var pasExpCnt = Number(bfd.passive_expired_count || 0);
+          var pasUnpCnt = Number(bfd.passive_unpaid_count || 0);
+          var exp7dCnt = Number(bfd.expiring_within_7d_count || 0);
+          var purged30dCnt = Number(bfd.purged_30d_total_count || 0);
           var actTrkCnt = Number(bfd.active_tracking_babies_count || 0);
-          var iosCnt = Number(bfd.ios_babies_count || 0);
-          var andCnt = Number(bfd.android_babies_count || 0);
 
           var sideB = document.getElementById('sideKpiBabies');
           if (sideB) sideB.textContent = totBabies + ' Bebek • +' + totExtra + ' Ek';
 
           var k1 = document.getElementById('bfdKpiTotalBabies');
-          var k1Rows = document.getElementById('bfdKpiTotalRowsChip');
-          var k1Code = document.getElementById('bfdKpiInviteCodesChip');
-          var k2 = document.getElementById('bfdKpiExtraUsers');
+          var k1Act = document.getElementById('bfdKpiActiveBabiesChip');
+          var k1Pas = document.getElementById('bfdKpiPassiveBabiesChip');
+          var k2 = document.getElementById('bfdKpiTotalMothers');
           var k2S1 = document.getElementById('bfdKpiSlot1Chip');
           var k2S2 = document.getElementById('bfdKpiSlot2Chip');
-          var k3 = document.getElementById('bfdKpiMultiFamilies');
-          var k3Mem = document.getElementById('bfdKpiTotalMembersChip');
-          var k3Act = document.getElementById('bfdKpiActiveTrackChip');
-          var k4 = document.getElementById('bfdKpiVipBabies');
-          var k4Ios = document.getElementById('bfdKpiIosBabiesChip');
-          var k4And = document.getElementById('bfdKpiAndroidBabiesChip');
+          var k2Mem = document.getElementById('bfdKpiTotalMembersChip');
+          var k3 = document.getElementById('bfdKpiTotalFamilies');
+          var k3Multi = document.getElementById('bfdKpiMultiFamiliesChip');
+          var k3Single = document.getElementById('bfdKpiSingleFamiliesChip');
+          var k3Code = document.getElementById('bfdKpiInviteCodesChip');
+          var k4 = document.getElementById('bfdKpiAccountStatus');
+          var k4Exp = document.getElementById('bfdKpiExpiredChip');
+          var k4Unp = document.getElementById('bfdKpiUnpaidChip');
+          var k4Pur = document.getElementById('bfdKpiPurged30dChip');
           var headSp = document.getElementById('babyFamilyDirectoryHeadSpan');
 
           if (k1) k1.textContent = totBabies + ' Bebek';
-          if (k1Rows) k1Rows.textContent = '📋 ' + totRows + ' Kayıt';
-          if (k1Code) k1Code.textContent = '🔑 ' + codeCnt + ' Aile Kodu';
-          if (k2) k2.textContent = '+' + totExtra + ' Ek Üye';
+          if (k1Act) k1Act.textContent = '🟢 Aktif: ' + actBabies + ' Bebek';
+          if (k1Pas) k1Pas.textContent = '🔴 Pasif: ' + pasBabies + ' Bebek';
+          if (k2) k2.textContent = totMothers + ' Anne';
           if (k2S1) k2S1.textContent = '👨‍🍼 1. Ek (Eş/Baba): ' + slot1Cnt;
           if (k2S2) k2S2.textContent = '👵 2. Ek (Bakıcı): ' + slot2Cnt;
-          if (k3) k3.textContent = multiCnt + ' Aile';
-          if (k3Mem) k3Mem.textContent = '👥 Toplam ' + totMembers + ' Ebeveyn';
-          if (k3Act) k3Act.textContent = '🌙 ' + actTrkCnt + ' Aktif Takip';
-          if (k4) k4.textContent = vipCnt + ' VIP Bebek';
-          if (k4Ios) k4Ios.textContent = '🍏 iOS: ' + iosCnt;
-          if (k4And) k4And.textContent = '🤖 Android: ' + andCnt;
-          if (headSp) headSp.textContent = '👨‍👩‍👧 Bebek Bazlı Kullanıcılar & Aile Üyeleri Rehberi (' + totRows + ' Kayıt • ' + totBabies + ' Bebek)';
+          if (k2Mem) k2Mem.textContent = '👥 Toplam: ' + totMembers + ' Ebeveyn';
+          if (k3) k3.textContent = totFamilies + ' Aile';
+          if (k3Multi) k3Multi.textContent = '👨‍👩‍👧 Ortak (2–3 Üyeli): ' + multiCnt + ' Aile';
+          if (k3Single) k3Single.textContent = '👤 Tek Ebeveyn: ' + singleFamilies + ' Aile';
+          if (k3Code) k3Code.textContent = '🔑 Kodlu: ' + codeCnt;
+          if (k4) k4.textContent = '🟢 ' + actAccCnt + ' Aktif / 🔴 ' + pasAccCnt + ' Pasif';
+          if (k4Exp) k4Exp.textContent = '⏳ Aboneliği Biten: ' + pasExpCnt;
+          if (k4Unp) k4Unp.textContent = '⚪ Ödeme Yapmayan: ' + pasUnpCnt;
+          if (k4Pur) k4Pur.textContent = '🗑️ 30G Dolup Silinen: ' + purged30dCnt;
+          if (headSp) headSp.textContent = '👨‍👩‍👧 Bebek Bazlı Kullanıcılar & Aile Üyeleri Rehberi (' + totBabies + ' Bebek • ' + totMothers + ' Anne • ' + totFamilies + ' Aile)';
 
           var fBtnAll = document.getElementById('bfdFilterBtn_all');
-          var fBtnMulti = document.getElementById('bfdFilterBtn_multi');
-          var fBtnVip = document.getElementById('bfdFilterBtn_vip');
           var fBtnAct = document.getElementById('bfdFilterBtn_active');
-          if (fBtnAll) fBtnAll.textContent = '🌐 Tüm Bebekler (' + totRows + ')';
-          if (fBtnMulti) fBtnMulti.textContent = '👨‍👩‍👧 1. / 2. Ek Kullanıcılı Aileler (' + multiCnt + ')';
-          if (fBtnVip) fBtnVip.textContent = '👑 VIP Bebek & Aileler (' + vipCnt + ')';
-          if (fBtnAct) fBtnAct.textContent = '🌙 Aktif Uyku / Rutin Kaydı Olanlar (' + actTrkCnt + ')';
+          var fBtnPas = document.getElementById('bfdFilterBtn_passive');
+          var fBtnExp = document.getElementById('bfdFilterBtn_passive_expired');
+          var fBtnUnp = document.getElementById('bfdFilterBtn_passive_unpaid');
+          var fBtn7d = document.getElementById('bfdFilterBtn_expiring_7d');
+          if (fBtnAll) fBtnAll.textContent = '🌐 Tümü (' + totRows + ')';
+          if (fBtnAct) fBtnAct.textContent = '🟢 Aktif Hesaplar (' + actAccCnt + ')';
+          if (fBtnPas) fBtnPas.textContent = '🔴 Tüm Pasif Hesaplar (' + pasAccCnt + ')';
+          if (fBtnExp) fBtnExp.textContent = '⏳ Pasif: Aboneliği Biten / İptal (' + pasExpCnt + ')';
+          if (fBtnUnp) fBtnUnp.textContent = '⚪ Pasif: Ödeme Yapmayan (' + pasUnpCnt + ')';
+          if (fBtn7d) fBtn7d.textContent = '⚠️ Silinmeye ≤7 Gün Kalan (' + exp7dCnt + ')';
 
           var tbody = document.getElementById('babyFamilyDirectoryTbody');
           if (!tbody || !Array.isArray(bfd.items)) return;
           if (bfd.items.length === 0) {{
             tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="8" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
+            var visBadge0 = document.getElementById('bfdVisibleCountBadge');
+            if (visBadge0) visBadge0.textContent = 'Gösterilen: 0 / 0';
             return;
           }}
 
@@ -15184,12 +16106,27 @@ def analytics_dashboard_page(
             if (rPlat === 'ios') platBadge = '<span class="badge badge-meta">🍏 iOS</span>';
             else if (rPlat === 'android') platBadge = '<span class="badge badge-gp">🤖 Android</span>';
 
-            var isVip = Boolean(r.vip_active);
+            var accSt = String(r.account_status || (r.vip_active ? 'active' : 'passive_unpaid'));
+            var isAccAct = Boolean(r.is_account_active !== undefined ? r.is_account_active : (accSt === 'active'));
             var isMulti = Boolean(r.is_multi_member);
             var totAct = Number(r.total_activity_count || 0);
-            var vipBadge = isVip
-              ? '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669;">👑 ' + escapeHtmlJs(r.vip_plan_label || 'VIP') + '</span>'
-              : '<span class="badge" style="background:rgba(148,163,184,0.15); color:var(--text-muted);">🆓 Ücretsiz</span>';
+            var daysRemInt = (r.days_until_purge !== null && r.days_until_purge !== undefined) ? Number(r.days_until_purge) : 999;
+            var purgeDateSafe = escapeHtmlJs(r.purge_deadline_str || '—');
+            var reasonSafe = escapeHtmlJs(r.account_reason_label || '');
+            var vipPlanSafe = escapeHtmlJs(r.vip_plan_label || 'Ücretsiz');
+
+            var statusBadge = '';
+            var retentionLine = '';
+            if (accSt === 'active') {{
+              statusBadge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;">🟢 Aktif Hesap</span>';
+              retentionLine = '<div style="font-size:10.5px; color:#059669; font-weight:700; margin-top:3px;">👑 ' + vipPlanSafe + ' • Veriler Koruma Altında</div>';
+            }} else if (accSt === 'passive_expired') {{
+              statusBadge = '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.15); color:var(--stage-5); font-weight:800;">🔴 Pasif (Aboneliği Biten)</span>';
+              retentionLine = '<div style="font-size:10.5px; color:var(--stage-5); font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>' + daysRemInt + ' Gün</strong> Kaldı (Silinme: ' + purgeDateSafe + ')</div>';
+            }} else {{
+              statusBadge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;">⚪ Pasif (Ödeme Yapmayan)</span>';
+              retentionLine = '<div style="font-size:10.5px; color:#D97706; font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>' + daysRemInt + ' Gün</strong> Kaldı (Silinme: ' + purgeDateSafe + ')</div>';
+            }}
 
             var premW = Number(r.premature_weeks || 0);
             var premChip = premW > 0 ? (' <span class="kpi-micro-chip">🌱 +' + premW + ' Hf Prematüre</span>') : '';
@@ -15224,7 +16161,22 @@ def analytics_dashboard_page(
               : '';
             var verChip = r.app_version ? (' • v' + escapeHtmlJs(r.app_version)) : '';
 
-            htmlOut += '<tr class="baby-directory-row" data-platform="' + escapeHtmlJs(rPlat) + '" data-multi="' + (isMulti ? '1' : '0') + '" data-vip="' + (isVip ? '1' : '0') + '" data-active="' + (totAct > 0 ? '1' : '0') + '" style="' + (isMulti ? 'background:rgba(16,185,129,0.05);' : '') + '">' +
+            htmlOut += '<tr class="baby-directory-row" ' +
+              'data-platform="' + escapeHtmlJs(rPlat) + '" ' +
+              'data-account-status="' + escapeHtmlJs(accSt) + '" ' +
+              'data-days-until-purge="' + daysRemInt + '" ' +
+              'data-multi="' + (isMulti ? '1' : '0') + '" ' +
+              'data-slot1="' + (e1U.connected ? '1' : '0') + '" ' +
+              'data-slot2="' + (e2U.connected ? '1' : '0') + '" ' +
+              'data-age-bucket="' + escapeHtmlJs(r.age_bucket || '') + '" ' +
+              'data-age-days="' + Number(r.age_days || 0) + '" ' +
+              'data-vip="' + (isAccAct ? '1' : '0') + '" ' +
+              'data-active="' + (totAct > 0 ? '1' : '0') + '" ' +
+              'data-sleeping="' + (r.active_sleep_actor ? '1' : '0') + '" ' +
+              'data-activity-count="' + totAct + '" ' +
+              'data-last-epoch="' + Number(r.last_active_epoch || 0) + '" ' +
+              'data-created-epoch="' + Number(r.created_epoch || 0) + '" ' +
+              'style="' + (isAccAct ? 'background:rgba(16,185,129,0.05);' : 'background:rgba(var(--stage-5-rgb),0.04);') + '">' +
               '<td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">#' + idx + '</td>' +
               '<td>' +
                 '<div style="font-weight:800; color:var(--text-primary); font-size:13px;">👶 ' + escapeHtmlJs(r.baby_name || 'Bebeğim') + '</div>' +
@@ -15235,11 +16187,12 @@ def analytics_dashboard_page(
                 '</div>' +
               '</td>' +
               '<td>' +
-                '<div style="font-family:monospace; font-weight:800; font-size:12.5px; color:#D97706; letter-spacing:0.6px;">🔑 ' + escapeHtmlJs(r.invite_code || '—') + '</div>' +
-                '<div style="margin-top:4px; display:flex; align-items:center; gap:4px; flex-wrap:wrap;">' +
-                  vipBadge +
+                '<div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
+                  statusBadge +
                   '<span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px;">👨‍👩‍👧 ' + escapeHtmlJs(r.seats_badge || '1/3 Üye') + '</span>' +
                 '</div>' +
+                retentionLine +
+                '<div style="font-family:monospace; font-weight:800; font-size:11.5px; color:#D97706; letter-spacing:0.5px; margin-top:3px;">🔑 Kod: ' + escapeHtmlJs(r.invite_code || '—') + ' <span style="font-family:inherit; font-weight:600; color:var(--text-muted);">(' + reasonSafe + ')</span></div>' +
               '</td>' +
               '<td>' + pCell + '</td>' +
               '<td>' + e1Cell + '</td>' +
@@ -15260,7 +16213,7 @@ def analytics_dashboard_page(
             '</tr>';
           }}
           tbody.innerHTML = htmlOut;
-          filterBabyFamilyDirectory();
+          sortAndFilterBabyFamilyDirectory();
         }}
 
         async function refreshBabyFamilyDirectoryNow() {{
@@ -15272,6 +16225,11 @@ def analytics_dashboard_page(
             btn.textContent = '⏳ Senkronlanıyor...';
           }}
           try {{
+            await fetch('/api/v1/analytics/purge-expired-passive', {{
+              method: 'POST',
+              headers: {{ 'Accept': 'application/json' }},
+              credentials: 'same-origin'
+            }});
             var res = await fetch('/api/v1/analytics/summary?period={clean_period}', {{
               headers: {{ 'Accept': 'application/json' }},
               credentials: 'same-origin'

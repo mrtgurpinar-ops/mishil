@@ -7013,11 +7013,14 @@
     <div id="sub-retention-body-text" style="font-size: 12px; color: var(--text-night); line-height: 18px; margin-bottom: 12px;">
       Bebeğiniz için kişiselleştirilmiş tüm Mışıl Baby VIP özellikleri şu anda hesabınızda aktif ve kullanıma açıktır:
     </div>
-    <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(232,168,85,0.28); border-radius: 11px; padding: 10px 12px; margin-bottom: 14px; font-size: 11px; line-height: 17px; color: var(--text-night);">
+    <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(232,168,85,0.28); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; font-size: 11px; line-height: 17px; color: var(--text-night);">
       <div>🌙 <strong>MışılSpot™ Saatleri:</strong> Günün tüm ideal uyku pencereleri</div>
       <div>🎙️ <strong>Akıllı Ağlama Rehberi:</strong> 5 saniyede açlık, gaz ve uyku tespiti</div>
       <div>🤖 <strong>Mışıl Dadı™ 7/24:</strong> Gece yarısı anında kişisel danışmanlık</div>
       <div>🎧 <strong>30 Stüdyo Sesi:</strong> Kilitli ekranda kesintisiz uyku sesleri</div>
+    </div>
+    <div id="sub-retention-data-purge-warning" style="background: rgba(244, 162, 97, 0.12); border: 1px solid rgba(244, 162, 97, 0.42); border-radius: 11px; padding: 9px 11px; margin-bottom: 14px; font-size: 11px; line-height: 16.5px; color: var(--text-night);">
+      ⚠️ <strong>30 Gün Veri Saklama &amp; Otomatik Silinme Kuralı:</strong> Aboneliğiniz sona erdikten sonra bebeğinizin uyku/rutin geçmişi, aşı/atak takvimi ve 3 kişilik ortak aile grubu verileriniz geri dönüşünüz için <strong>30 gün boyunca</strong> korunur. 30 gün sonunda yenilenmeyen pasif hesapların tüm bebek ve aile verileri otomatik olarak kalıcı silinir.
     </div>
     <button class="btn-primary" onclick="closeSubscriptionRetentionModal()">✨ VIP Özelliklerimi Kullanmaya Devam Et</button>
     <div style="text-align: center; margin-top: 10px;">
@@ -11877,6 +11880,18 @@
         `Alle personalisierten Mışıl Baby VIP-Funktionen für <strong>${escapeHtml(babyName)}</strong> sind auf Ihrem Konto aktiv und freigeschaltet:`
       );
     }
+    const purgeWarnEl = document.getElementById('sub-retention-data-purge-warning');
+    if (purgeWarnEl) {
+      const logsCnt = Array.isArray(activeRoutines) ? activeRoutines.length : 0;
+      const logsStrTr = logsCnt > 0 ? `${logsCnt} uyku/rutin kaydı, ` : 'uyku/rutin geçmişi, ';
+      const logsStrEn = logsCnt > 0 ? `${logsCnt} sleep/routine logs, ` : 'sleep/routine history, ';
+      const logsStrDe = logsCnt > 0 ? `${logsCnt} Schlaf-/Routineeinträge, ` : 'Schlaf-/Routineverlauf, ';
+      purgeWarnEl.innerHTML = trEnDe(
+        `⚠️ <strong>30 Gün Veri Saklama &amp; Otomatik Silinme Kuralı:</strong> Aboneliğiniz sona erdikten sonra <strong>${escapeHtml(babyName)}</strong> için kaydedilen ${logsStrTr}aşı/atak takvimi ve <strong>3 kişilik ortak aile grubu</strong> verileriniz geri dönüşünüz için <strong>30 gün boyunca</strong> korunur. 30 gün sonunda yenilenmeyen pasif hesapların tüm bebek ve aile verileri otomatik olarak kalıcı silinir.`,
+        `⚠️ <strong>30-Day Data Retention &amp; Auto-Deletion Policy:</strong> After your subscription ends, ${logsStrEn}vaccine/leap milestones, and <strong>3-member shared family group</strong> data saved for <strong>${escapeHtml(babyName)}</strong> are safely kept for <strong>30 days</strong> in case you return. After 30 days, all baby and family data of unrenewed passive accounts is permanently deleted.`,
+        `⚠️ <strong>30-Tage-Datenspeicherung &amp; Automatische Löschung:</strong> Nach Ablauf Ihres Abos werden ${logsStrDe}Impf-/Schubkalender und die <strong>3-Personen-Familiengruppe</strong> für <strong>${escapeHtml(babyName)}</strong> für <strong>30 Tage</strong> gespeichert. Nach 30 Tagen werden alle Baby- und Familiendaten passiver Konten automatisch dauerhaft gelöscht.`
+      );
+    }
     const modal = document.getElementById('modal-sub-retention');
     if (modal) modal.classList.add('active');
   }
@@ -13128,6 +13143,7 @@
       localStorage.removeItem('mishil_trial_start');
       localStorage.removeItem('mishil_limited_explore_mode');
       localStorage.setItem('mishil_subscription_plan', selectedPlan);
+      localStorage.removeItem('mishil_passive_retention_started_ms');
       localStorage.setItem('mishil_vip_welcome_started_at', new Date().toISOString());
       localStorage.setItem('mishil_onboarding_completed', 'true');
       localStorage.setItem('mishil_show_vip_welcome_card', 'true');
@@ -18152,7 +18168,27 @@
       closeBtnEl.style.display = mustHardLock ? 'none' : '';
     }
     if (safeNoteEl) {
-      safeNoteEl.style.display = (mustHardLock && hasSavedProfile) ? 'block' : 'none';
+      if (mustHardLock && hasSavedProfile) {
+        let passiveStartMs = Number(localStorage.getItem('mishil_passive_retention_started_ms') || 0);
+        if (!passiveStartMs || passiveStartMs <= 0) {
+          const expRaw = localStorage.getItem('mishil_subscription_expires_at');
+          const expParsed = expRaw ? Date.parse(expRaw) : NaN;
+          passiveStartMs = (!Number.isNaN(expParsed) && expParsed > 0 && expParsed <= Date.now()) ? expParsed : Date.now();
+          try { localStorage.setItem('mishil_passive_retention_started_ms', String(passiveStartMs)); } catch (_pse) {}
+        }
+        const elapsedDays = Math.floor(Math.max(0, Date.now() - passiveStartMs) / 86400000);
+        const daysLeft = Math.max(1, 30 - elapsedDays);
+        const bObj = typeof getBaby === 'function' ? getBaby() : null;
+        const bName = (bObj && bObj.name) ? bObj.name : getDefaultBabyName();
+        safeNoteEl.style.display = 'block';
+        safeNoteEl.innerHTML = trEnDe(
+          `⏳ <strong>${escapeHtml(bName)}</strong> için kaydedilen uyku, rutin ve aile grubu verileriniz pasif abonelik tarihinden itibaren <strong>30 gün</strong> boyunca korunur (bu cihazdaki tahmini kalan süre: <strong>~${daysLeft} gün</strong>; 30 gün sonunda sunucudaki pasif hesap verileri otomatik silinir). Kaldığınız yerden devam etmek için VIP planınızı seçin.`,
+          `⏳ Saved sleep, routine, and family group data for <strong>${escapeHtml(bName)}</strong> is retained for <strong>30 days</strong> after subscription expiry (estimated remaining on this device: <strong>~${daysLeft} days</strong>; passive account data on the server is automatically deleted after 30 days). Choose your VIP plan to continue where you left off.`,
+          `⏳ Gespeicherte Schlaf-, Routine- und Familiendaten für <strong>${escapeHtml(bName)}</strong> werden nach Ablauf des Abos <strong>30 Tage</strong> lang aufbewahrt (geschätzte Restzeit auf diesem Gerät: <strong>~${daysLeft} Tage</strong>; nach 30 Tagen werden Daten passiver Konten auf dem Server automatisch gelöscht). Wählen Sie Ihren VIP-Plan, um fortzufahren.`
+        );
+      } else {
+        safeNoteEl.style.display = 'none';
+      }
     }
     if (delWrapEl) {
       delWrapEl.style.display = (mustHardLock && hasSavedProfile) ? 'block' : 'none';

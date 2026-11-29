@@ -2012,6 +2012,270 @@ def test_baby_family_directory_tab_and_extra_users_dynamic_sync(client, db_sessi
     assert "#babyFamilyDirectoryCard" in shortcut_res.headers.get("location", "")
 
 
+def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, db_session, monkeypatch):
+    """
+    v4.58.19:
+    1) Hard-Paywall Hesap Durumu Sınıflandırması:
+       - Aktif ücretli aboneliği (SubscriberLedger status='paid_active') olan aile -> 'active' ('🟢 Aktif Hesap')
+       - Aboneliği iptal edilmiş ve vadesi 10 gün önce bitmiş (status='cancelled') bebek -> 'passive_expired' ('🔴 Pasif (Aboneliği Biten)', Silinmeye ~20 Gün)
+       - Hiç ödeme yapmamış 5 günlük bebek -> 'passive_unpaid' ('⚪ Pasif (Ödeme Yapmayan)', Silinmeye ~25 Gün)
+    2) Standart 30 Günlük Otomatik Veri Silme Motoru:
+       - Aboneliği 35 gün önce sona ermiş olan pasif bebeğin Baby, FamilyGroup, FamilyMember, SleepLog ve RoutineLog
+         kayıtlarının otomatik olarak silindiğini, canlı tablodan kaldırıldığını, 'purged_30d_total_count' sayacına
+         eklendiğini, ancak SubscriberLedger finansal kaydının %100 korunduğunu doğrular.
+    3) Üst 4 KPI kartında Kaç Bebek, Kaç Anne, Kaç Aile ve Kaç Aktif/Pasif Hesap sayılarının ve filtreli CSV
+       (/api/v1/analytics/export-users.csv?status=active / ?status=passive) çıktısının doğru çalıştığını doğrular.
+    """
+    from datetime import datetime, timedelta, timezone
+    from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+    from app.db.models import Baby, FamilyGroup, FamilyMember, RoutineLog, SleepLog, SubscriberLedger, User
+    from app.models.enums import RoutineType, SleepType
+
+    monkeypatch.setenv("MISIL_SKIP_LIVE_STORE_SYNC_IN_SUMMARY", "1")
+    monkeypatch.setattr("app.api.v1.endpoints.analytics._get_live_apple_itunes_rating", lambda: None)
+
+    now_utc = datetime.now(timezone.utc)
+
+    # 1) AKTİF HESAP: Kaan Bebek (3 Üyeli Aile + Aktif Yıllık VIP Abonelik)
+    r_act = client.post(
+        "/api/v1/family/create",
+        json={
+            "baby_name": "Kaan Aktif Bebek",
+            "birth_date": "2026-07-01",
+            "creator_name": "Selin Anne",
+            "role": "mother",
+            "device_uid": "dev_kaan_active_mom",
+        },
+    )
+    assert r_act.status_code == 200
+    kaan_code = r_act.json()["invite_code"]
+
+    future_mat = (now_utc + timedelta(days=300)).strftime("%Y-%m-%d")
+    db_session.add(
+        SubscriberLedger(
+            subscriber_id="SUB_KAAN_ACTIVE_01",
+            rc_app_user_id="RC_KAAN_ACTIVE_01",
+            device_uid="dev_kaan_active_mom",
+            platform="iOS",
+            product_id="misil_annual",
+            plan_label="Mışıl Baby Yıllık VIP",
+            status="paid_active",
+            offer_type="paid_standard",
+            started_date=now_utc.strftime("%Y-%m-%d"),
+            converted_or_renewed_date=now_utc.strftime("%Y-%m-%d"),
+            maturity_or_renewal_date=future_mat,
+            auto_renew_enabled=True,
+            customer_price_try=599.99,
+            developer_proceeds_try=509.99,
+            country="TR",
+        )
+    )
+
+    # 2) PASİF (ABONELİĞİ 10 GÜN ÖNCE BİTEN — 30G KORUMA SÜRESİNDE): Eren Bebek
+    r_exp = client.post(
+        "/api/v1/baby/profile",
+        json={
+            "name": "Eren Biten Bebek",
+            "birth_date": "2026-05-10",
+            "gender": "boy",
+            "device_uid": "dev_eren_expired_10d",
+        },
+    )
+    assert r_exp.status_code == 200
+    exp_10d_ago = (now_utc - timedelta(days=10)).strftime("%Y-%m-%d")
+    db_session.add(
+        SubscriberLedger(
+            subscriber_id="SUB_EREN_EXPIRED_10D",
+            device_uid="dev_eren_expired_10d",
+            platform="Android",
+            product_id="misilaylik",
+            plan_label="Mışıl Baby Aylık VIP",
+            status="cancelled",
+            offer_type="intro_1m_discounted",
+            started_date=(now_utc - timedelta(days=40)).strftime("%Y-%m-%d"),
+            converted_or_renewed_date=(now_utc - timedelta(days=40)).strftime("%Y-%m-%d"),
+            maturity_or_renewal_date=exp_10d_ago,
+            auto_renew_enabled=False,
+            customer_price_try=49.99,
+            developer_proceeds_try=42.49,
+            country="TR",
+        )
+    )
+
+    # 2B) PASİF (HİÇ ÖDEME YAPMAMIŞ — 30G KORUMA SÜRESİNDE): Defne Ödemesiz Bebek
+    r_unpaid = client.post(
+        "/api/v1/baby/profile",
+        json={
+            "name": "Defne Bebek",
+            "birth_date": "2026-08-10",
+            "gender": "girl",
+            "device_uid": "dev_defne_unpaid_09",
+        },
+    )
+    assert r_unpaid.status_code == 200
+
+    # 3) 30 GÜNÜ DOLMUŞ (35 GÜN ÖNCE ABONELİĞİ BİTMİŞ — OTOMATİK SİLİNMESİ GEREKEN): Eski Silinecek Bebek
+    u_old = User(email="old_purge_test@anon.mishil.local", hashed_password="x", full_name="Eski Anne")
+    db_session.add(u_old)
+    db_session.flush()
+    fg_old = FamilyGroup(
+        name="Eski Silinecek Aile",
+        invite_code="OLD35D",
+        room_key="rk_old_35d_purge_test",
+        max_members=3,
+        vip_active=False,
+        vip_plan="free",
+        vip_subscriber_id="SUB_OLD_PURGE_35D",
+        created_by_user_id=u_old.id,
+        created_at=now_utc - timedelta(days=65),
+        updated_at=now_utc - timedelta(days=35),
+    )
+    db_session.add(fg_old)
+    db_session.flush()
+    fm_old = FamilyMember(
+        family_id=fg_old.id,
+        user_id=u_old.id,
+        role="mother",
+        nickname="Eski Anne",
+        device_uid="dev_old_purge_35d",
+        is_active=True,
+        joined_at=now_utc - timedelta(days=65),
+        last_seen_at=now_utc - timedelta(days=35),
+    )
+    b_old = Baby(
+        user_id=u_old.id,
+        family_id=fg_old.id,
+        device_uid="dev_old_purge_35d",
+        name="Silinecek Eski Bebek",
+        birth_date=now_utc - timedelta(days=150),
+        created_at=now_utc - timedelta(days=65),
+    )
+    db_session.add_all([fm_old, b_old])
+    db_session.flush()
+    db_session.add(
+        SleepLog(
+            baby_id=b_old.id,
+            start_time=now_utc - timedelta(days=40),
+            end_time=now_utc - timedelta(days=40, hours=-1),
+            duration_minutes=60,
+            sleep_type=SleepType.NAP,
+        )
+    )
+    db_session.add(
+        RoutineLog(
+            baby_id=b_old.id,
+            routine_type=RoutineType.FEEDING,
+            start_time=now_utc - timedelta(days=40),
+        )
+    )
+    db_session.add(
+        SubscriberLedger(
+            subscriber_id="SUB_OLD_PURGE_35D",
+            device_uid="dev_old_purge_35d",
+            platform="iOS",
+            product_id="misil_monthly",
+            plan_label="Mışıl Baby Aylık VIP",
+            status="cancelled",
+            offer_type="intro_1m_discounted",
+            started_date=(now_utc - timedelta(days=65)).strftime("%Y-%m-%d"),
+            converted_or_renewed_date=(now_utc - timedelta(days=65)).strftime("%Y-%m-%d"),
+            maturity_or_renewal_date=(now_utc - timedelta(days=35)).strftime("%Y-%m-%d"),
+            auto_renew_enabled=False,
+            customer_price_try=49.99,
+            developer_proceeds_try=42.49,
+            country="TR",
+        )
+    )
+    db_session.commit()
+    old_baby_id = b_old.id
+    old_family_id = fg_old.id
+    old_user_id = u_old.id
+    invalidate_analytics_summary_cache(mark_reconcile=False)
+
+    # 4A) GET /api/v1/analytics/summary salt-okunur (read-only) çalışmalı: 35 günlük pasif bebeği canlı dizinden
+    # filtrelemeli ancak GET çağrısında veritabanından silme (side-effect) yapmamalıdır.
+    sum_res_ro = client.get("/api/v1/analytics/summary", params={"pin": "MISIL-REV-9842"})
+    assert sum_res_ro.status_code == 200
+    bfd_ro = sum_res_ro.json()["baby_family_directory"]
+    assert all(x["baby_name"] != "Silinecek Eski Bebek" for x in bfd_ro["items"])
+    assert db_session.query(Baby).filter(Baby.id == old_baby_id).first() is not None
+
+    # 4B) POST /api/v1/analytics/purge-expired-passive (veya arka plan sync) çalıştırıldığında 35 günlük pasif bebeğin
+    # Baby, FamilyGroup, FamilyMember, SleepLog, RoutineLog ve yetim User kayıtları kalıcı silinmeli; SubscriberLedger korunmalıdır.
+    purge_res = client.post("/api/v1/analytics/purge-expired-passive", params={"pin": "MISIL-REV-9842"})
+    assert purge_res.status_code == 200
+    assert purge_res.json()["purged_30d_total_count"] >= 1
+
+    sum_res = client.get("/api/v1/analytics/summary", params={"pin": "MISIL-REV-9842"})
+    assert sum_res.status_code == 200
+    bfd = sum_res.json()["baby_family_directory"]
+
+    assert db_session.query(Baby).filter(Baby.id == old_baby_id).first() is None
+    assert db_session.query(FamilyGroup).filter(FamilyGroup.id == old_family_id).first() is None
+    assert db_session.query(FamilyMember).filter(FamilyMember.family_id == old_family_id).count() == 0
+    assert db_session.query(SleepLog).filter(SleepLog.baby_id == old_baby_id).count() == 0
+    assert db_session.query(RoutineLog).filter(RoutineLog.baby_id == old_baby_id).count() == 0
+    assert db_session.query(User).filter(User.id == old_user_id).first() is None
+    # Finansal SubscriberLedger kaydı ASLA silinmemelidir!
+    assert (
+        db_session.query(SubscriberLedger)
+        .filter(SubscriberLedger.subscriber_id == "SUB_OLD_PURGE_35D")
+        .first()
+        is not None
+    )
+    assert bfd["purged_30d_total_count"] >= 1
+    assert all(x["baby_name"] != "Silinecek Eski Bebek" for x in bfd["items"])
+
+    # Aktif ve Pasif hesapların durumlarını doğrula
+    kaan_item = next(x for x in bfd["items"] if x["baby_name"] == "Kaan Aktif Bebek")
+    assert kaan_item["account_status"] == "active"
+    assert kaan_item["is_account_active"] is True
+    assert kaan_item["days_until_purge"] is None
+
+    eren_item = next(x for x in bfd["items"] if x["baby_name"] == "Eren Biten Bebek")
+    assert eren_item["account_status"] == "passive_expired"
+    assert eren_item["is_account_active"] is False
+    assert 18 <= int(eren_item["days_until_purge"]) <= 22
+
+    defne_item = next(x for x in bfd["items"] if x["baby_name"] == "Defne Bebek")
+    assert defne_item["account_status"] == "passive_unpaid"
+    assert defne_item["is_account_active"] is False
+    assert 28 <= int(defne_item["days_until_purge"]) <= 30
+
+    assert bfd["total_babies_count"] >= 3
+    assert bfd["total_mothers_count"] >= 3
+    assert bfd["total_families_count"] >= 3
+    assert bfd["active_accounts_count"] >= 1
+    assert bfd["passive_accounts_count"] >= 2
+    assert bfd["passive_expired_count"] >= 1
+    assert bfd["passive_unpaid_count"] >= 1
+
+    # 5) Filtreli CSV dışa aktarımını ve Kokpit HTML + inline JS sözdizimini doğrula
+    csv_act = client.get("/api/v1/analytics/export-users.csv", params={"pin": "MISIL-REV-9842", "status": "active"})
+    assert csv_act.status_code == 200
+    assert "Kaan Aktif Bebek" in csv_act.text
+    assert "Eren Biten Bebek" not in csv_act.text
+
+    csv_exp = client.get("/api/v1/analytics/export-users.csv", params={"pin": "MISIL-REV-9842", "status": "passive_expired"})
+    assert csv_exp.status_code == 200
+    assert "Eren Biten Bebek" in csv_exp.text
+    assert "Kaan Aktif Bebek" not in csv_exp.text
+
+    dash_html = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"}).text
+    assert "👶 KAÇ BEBEK VAR?" in dash_html
+    assert "👩‍🍼 KAÇ ANNE &amp; EK KULLANICI VAR?" in dash_html
+    assert "🏠 KAÇ AİLE VAR?" in dash_html
+    assert "🛡️ HESAP DURUMU (AKTİF vs PASİF • 30G KURALI)" in dash_html
+    assert 'id="bfdFilterBtn_active"' in dash_html
+    assert 'id="bfdFilterBtn_passive"' in dash_html
+    assert 'id="bfdFilterBtn_passive_expired"' in dash_html
+    assert 'id="bfdFilterBtn_passive_unpaid"' in dash_html
+    assert 'id="bfdFamilyTypeSelect"' in dash_html
+    assert 'id="bfdAgeBucketSelect"' in dash_html
+    assert 'id="bfdSortSelect"' in dash_html
+
+
+
 
 
 
