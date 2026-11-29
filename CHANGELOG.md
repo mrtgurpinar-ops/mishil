@@ -2,6 +2,15 @@
  
 Tüm önemli değişiklikler bu dosyada belgelenecektir.
 
+## [4.58.16-remove-lullaby-new12-badges] - 2026-11-29 (Yerel Doğrulama — Ana Ekran Ninniler Kartı Üzerindeki `✨ +12 YENİ` Rozetinin, Sesler Sekmesi Üst Karşılama Kartının (`#sounds-new30-banner`) ve Tekil Ses Kartlarındaki `✨ YENİ` Etiketlerinin Kaldırılması • 🟢 Yeni Native EAS Build Gerekmez)
+### 🎧✨ Ninniler & Sakinleştirici Sesler `+12 YENİ` Tanıtım Rozetlerinin Temizlenmesi (`public/app.html`, `mobile/features/webview/offlineHtml.generated.ts`)
+1. **3'lü Gerçek CLI Konsensüsü & Doğrulama (`AGENTS.md §5.1–§5.2`):**
+   - **Claude Code CLI (`task-53` — `VERDICT: PASS`)** ve **Codex CLI (`task-70` — `gpt-6-luna`: `VERDICT: PASS`)** gerçek terminal çıktılarıyla yetim referans, DOM bütünlüğü ve i18n dil değişimi açısından doğrulandı (`node --check` 0 hata, `tsc --noEmit` 0 hata ve `86/86 Jest PASS`).
+2. **Arayüz Sadeleştirmesi:**
+   - Ana ekran (`home`) Ninniler hızlı erişim kartının sağ üst köşesindeki `#home-lullaby-new30-badge` (`✨ +12 YENİ` / `✨ +12 NEW` / `✨ +12 NEU`) rozeti kaldırıldı.
+   - Sesler sekmesi (`sounds`) üst kısmındaki `#sounds-new30-banner` (`✨ +12 YENİ SES — Ses Kütüphanemiz 30 Parçaya Çıktı!`) karşılama kartı ve ilgili JS senkronizasyon fonksiyonları (`syncNew30SoundsAnnouncementUI`, `dismissNew30SoundsBanner`, `playNew30FeaturedTrack`) temizlendi.
+   - Ses kartları üzerindeki tekil `✨ YENİ` (`NEW_30_SOUND_IDS` / `newPillHtml`) etiketleri kaldırılarak tüm 30 stüdyo parçasının sade ve eşit görünmesi sağlandı; `offlineHtml.generated.ts` yenilendi.
+
 ## [4.58.15-cockpit-mobile-menu-js-escape-fix] - 2026-11-28 (Yerel Doğrulama — Kurucu Kokpitinde (`/admin/analytics`) `renderNotificationHistoryTable` İçindeki Python `f-string` Tek Tırnak Kaçışı (`\'`) Kaynaklı JS `SyntaxError` Hatasının `this.dataset.pulseId` İle Giderilmesi, Mobil & Masaüstü Menü Butonlarının (`switchTab`) Aktifleştirilmesi ve `node --check` Otomatik JS Sözdizimi Test Kilidi • 🟢 Yeni Native EAS Build Gerekmez)
 ### 🛠️📱 Mobil & Masaüstü Kokpit Menü Butonları JS Sözdizimi Onarımı (`app/api/v1/endpoints/analytics.py`, `tests/test_analytics_cockpit_resilience.py`)
 1. **İcra Modu & Doğrulama (`AGENTS.md §5.2`):**
