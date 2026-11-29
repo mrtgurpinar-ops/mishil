@@ -11431,17 +11431,17 @@ def analytics_dashboard_page(
         elif b_plat == "android":
             b_plat_badge = '<span class="badge badge-gp">🤖 Android</span>'
         else:
-            b_plat_badge = '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">📱 Mobil/Web</span>'
+            b_plat_badge = '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">📱 Web</span>'
 
         b_name_safe = html.escape(str(b_row.get("baby_name") or "Bebeğim"))
         b_bdate_safe = html.escape(str(b_row.get("birth_date_str") or "—"))
         b_age_safe = html.escape(str(b_row.get("age_label") or "—"))
         b_bucket_safe = html.escape(str(b_row.get("age_bucket") or ""))
+        b_gender_raw = str(b_row.get("gender") or "unknown").lower()
         b_gender_safe = html.escape(str(b_row.get("gender_label") or "👶 Bebek"))
-        b_prem = int(b_row.get("premature_weeks") or 0)
-        b_prem_chip = f' <span class="kpi-micro-chip">🌱 +{b_prem} Hf Prematüre</span>' if b_prem > 0 else ""
 
-        b_code_safe = html.escape(str(b_row.get("invite_code") or "—"))
+        b_code_raw = str(b_row.get("invite_code") or "—").strip()
+        b_code_safe = html.escape(b_code_raw if b_code_raw else "—")
         b_seats_safe = html.escape(str(b_row.get("seats_badge") or "1/3 Üye"))
         b_acc_status = str(b_row.get("account_status") or ("active" if b_row.get("vip_active") else "passive_unpaid"))
         b_is_acc_act = bool(b_row.get("is_account_active", b_acc_status == "active"))
@@ -11453,15 +11453,24 @@ def analytics_dashboard_page(
         b_reason_safe = html.escape(str(b_row.get("account_reason_label") or ""))
         b_vip_plan_safe = html.escape(str(b_row.get("vip_plan_label") or "Ücretsiz"))
 
+        # Sütun 6: Hesap Durumu (Tek Sütunda Yalnızca Aktif / Pasif)
+        # Sütun 7: Paket & Pasiflik Nedeni (Yıllık VIP / Aboneliği Biten / Ödeme Yapmayan)
+        # Sütun 8: 30G Kalan Süre (Koruma Altında veya ⏳ X Gün)
         if b_acc_status == "active":
-            b_status_badge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;">🟢 Aktif Hesap</span>'
-            b_retention_line = f'<div style="font-size:10.5px; color:#059669; font-weight:700; margin-top:3px;">👑 {b_vip_plan_safe} • Veriler Koruma Altında</div>'
+            b_status_rank = 1
+            b_status_badge = f'<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;" title="{b_reason_safe}">🟢 Aktif</span>'
+            b_plan_cell = f'<span style="color:#059669; font-weight:700;" title="{b_reason_safe}">👑 {b_vip_plan_safe}</span>'
+            b_retention_cell = '<span style="color:#059669; font-weight:600; font-size:11.5px;">🛡️ Silinmez</span>'
         elif b_acc_status == "passive_expired":
-            b_status_badge = '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.15); color:var(--stage-5); font-weight:800;">🔴 Pasif (Aboneliği Biten)</span>'
-            b_retention_line = f'<div style="font-size:10.5px; color:var(--stage-5); font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>{b_days_rem_int} Gün</strong> Kaldı (Silinme: {b_purge_date_safe})</div>'
+            b_status_rank = 2
+            b_status_badge = f'<span class="badge" style="background:rgba(var(--stage-5-rgb),0.15); color:var(--stage-5); font-weight:800;" title="{b_reason_safe}">🔴 Pasif</span>'
+            b_plan_cell = f'<span style="color:var(--stage-5); font-weight:700;" title="{b_reason_safe}">⏳ Aboneliği Biten</span>'
+            b_retention_cell = f'<span style="color:var(--stage-5); font-weight:700;" title="Silinme Tarihi: {b_purge_date_safe}">{b_days_rem_int} Gün ({b_purge_date_safe})</span>'
         else:
-            b_status_badge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;">⚪ Pasif (Ödeme Yapmayan)</span>'
-            b_retention_line = f'<div style="font-size:10.5px; color:#D97706; font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>{b_days_rem_int} Gün</strong> Kaldı (Silinme: {b_purge_date_safe})</div>'
+            b_status_rank = 3
+            b_status_badge = f'<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;" title="{b_reason_safe}">🔴 Pasif</span>'
+            b_plan_cell = f'<span style="color:#D97706; font-weight:700;" title="{b_reason_safe}">⚪ Ödeme Yapmayan</span>'
+            b_retention_cell = f'<span style="color:#D97706; font-weight:700;" title="Silinme Tarihi: {b_purge_date_safe}">{b_days_rem_int} Gün ({b_purge_date_safe})</span>'
 
         p_u = b_row.get("primary_user") or {}
         e1_u = b_row.get("extra_user_1") or {}
@@ -11469,111 +11478,101 @@ def analytics_dashboard_page(
         b_slot1_conn = "1" if e1_u.get("connected") else "0"
         b_slot2_conn = "1" if e2_u.get("connected") else "0"
 
-        p_cell = (
-            f'<div style="font-weight:800; color:var(--text-primary);">{html.escape(str(p_u.get("nickname") or "Ebeveyn"))}</div>'
-            f'<div style="font-size:11px; color:#7C3AED; font-weight:700;">{html.escape(str(p_u.get("role_label") or "👩‍🍼 Anne"))}</div>'
-            f'<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 {html.escape(str(p_u.get("device_uid_short") or "—"))} • 🕒 {html.escape(str(p_u.get("last_seen_tr") or "—"))}</div>'
-        )
+        p_name_safe = html.escape(str(p_u.get("nickname") or "Ebeveyn"))
+        p_role_safe = html.escape(str(p_u.get("role_label") or "👩‍🍼 Anne"))
+        p_tip_safe = html.escape(f"Cihaz: {p_u.get('device_uid_short') or '—'} • Son: {p_u.get('last_seen_tr') or '—'}")
+        p_cell = f'<span style="font-weight:700; color:var(--text-primary);" title="{p_tip_safe}">{p_name_safe} <span style="font-size:11px; color:#7C3AED; font-weight:600;">({p_role_safe})</span></span>'
 
         if e1_u.get("connected"):
-            e1_cell = (
-                f'<div><span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10px; padding:2px 7px;">🟢 1. Ek Bağlı</span></div>'
-                f'<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">{html.escape(str(e1_u.get("nickname") or "Eş / Baba"))}</div>'
-                f'<div style="font-size:11px; color:#2563EB; font-weight:700;">{html.escape(str(e1_u.get("role_label") or "👨‍🍼 Baba / Eş"))}</div>'
-                f'<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 {html.escape(str(e1_u.get("device_uid_short") or "—"))} • 🕒 {html.escape(str(e1_u.get("last_seen_tr") or "—"))}</div>'
-            )
+            e1_name_safe = html.escape(str(e1_u.get("nickname") or "Eş / Baba"))
+            e1_role_safe = html.escape(str(e1_u.get("role_label") or "👨‍🍼 Baba / Eş"))
+            e1_tip_safe = html.escape(f"1. Ek Bağlı • Cihaz: {e1_u.get('device_uid_short') or '—'} • Son: {e1_u.get('last_seen_tr') or '—'}")
+            e1_cell = f'<span style="font-weight:700; color:var(--text-primary);" title="{e1_tip_safe}">🟢 {e1_name_safe} <span style="font-size:11px; color:#2563EB; font-weight:600;">({e1_role_safe})</span></span>'
         else:
-            e1_cell = (
-                '<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (2. Üye)</span>'
-                '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz eş / baba katılmadı</div>'
-            )
+            e1_name_safe = ""
+            e1_cell = '<span style="color:var(--text-muted); font-size:11.5px;">⚪ Boş</span>'
 
         if e2_u.get("connected"):
-            e2_cell = (
-                f'<div><span class="badge" style="background:rgba(124,58,237,0.16); color:#7C3AED; font-size:10px; padding:2px 7px;">🟢 2. Ek Bağlı</span></div>'
-                f'<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">{html.escape(str(e2_u.get("nickname") or "Bakıcı / Anneanne"))}</div>'
-                f'<div style="font-size:11px; color:#D97706; font-weight:700;">{html.escape(str(e2_u.get("role_label") or "👵 Anneanne / Bakıcı"))}</div>'
-                f'<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 {html.escape(str(e2_u.get("device_uid_short") or "—"))} • 🕒 {html.escape(str(e2_u.get("last_seen_tr") or "—"))}</div>'
-            )
+            e2_name_safe = html.escape(str(e2_u.get("nickname") or "Bakıcı / Anneanne"))
+            e2_role_safe = html.escape(str(e2_u.get("role_label") or "👵 Bakıcı"))
+            e2_tip_safe = html.escape(f"2. Ek Bağlı • Cihaz: {e2_u.get('device_uid_short') or '—'} • Son: {e2_u.get('last_seen_tr') or '—'}")
+            e2_cell = f'<span style="font-weight:700; color:var(--text-primary);" title="{e2_tip_safe}">🟢 {e2_name_safe} <span style="font-size:11px; color:#D97706; font-weight:600;">({e2_role_safe})</span></span>'
         else:
-            e2_cell = (
-                '<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (3. Üye)</span>'
-                '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz 2. ek kullanıcı yok</div>'
-            )
+            e2_name_safe = ""
+            e2_cell = '<span style="color:var(--text-muted); font-size:11.5px;">⚪ Boş</span>'
 
         b_slp = int(b_row.get("sleep_logs_count") or 0)
         b_rtn = int(b_row.get("routine_logs_count") or 0)
         b_vax = int(b_row.get("vaccines_count") or 0)
         b_lps = int(b_row.get("leaps_count") or 0)
         b_act_slp = str(b_row.get("active_sleep_actor") or "").strip()
-        b_live_slp_chip = (
-            f'<div style="margin-top:3px;"><span class="badge" style="background:rgba(244,162,97,0.18); color:#D97706; font-size:10px;">🌙 Şu An Uyuyor ({html.escape(b_act_slp)})</span></div>'
-            if b_act_slp
-            else ""
-        )
-        b_ver = str(b_row.get("app_version") or "").strip()
-        b_ver_chip = f' • v{html.escape(b_ver)}' if b_ver else ""
+        b_slp_live_dot = f' <span title="Şu An Uyuyor ({html.escape(b_act_slp)})">💤</span>' if b_act_slp else ""
         b_age_days = int(b_row.get("age_days") or 0)
+        b_birth_sort = -b_age_days
+        b_is_active_num = 1 if b_is_acc_act else 0
         b_last_epoch = float(b_row.get("last_active_epoch") or 0.0)
         b_created_epoch = float(b_row.get("created_epoch") or 0.0)
+        b_last_tr_safe = html.escape(str(b_row.get("last_active_tr") or "—"))
+        b_created_tr_safe = html.escape(str(b_row.get("created_at_tr") or "—"))
+        b_code_cell = (
+            f'<span style="font-family:monospace; font-weight:800; color:#D97706;">{b_code_safe}</span> <span style="font-size:11px; color:var(--text-muted);">({b_seats_safe})</span>'
+            if b_code_raw and b_code_raw != "—"
+            else f'<span style="color:var(--text-muted);">— ({b_seats_safe})</span>'
+        )
 
         baby_directory_rows_html += f"""
         <tr class="baby-directory-row"
-            data-platform="{html.escape(b_plat)}"
+            data-row-num="{b_idx}"
+            data-baby-name="{b_name_safe}"
+            data-birth-date="{b_bdate_safe}"
+            data-birth-sort="{b_birth_sort}"
+            data-age-days="{b_age_days}"
+            data-age-bucket="{b_bucket_safe}"
+            data-gender="{html.escape(b_gender_raw)}"
             data-account-status="{html.escape(b_acc_status)}"
+            data-is-active="{b_is_active_num}"
+            data-status-rank="{b_status_rank}"
             data-days-until-purge="{b_days_rem_int}"
+            data-invite-code="{b_code_safe}"
+            data-primary-user="{p_name_safe}"
+            data-extra1-user="{e1_name_safe}"
+            data-extra2-user="{e2_name_safe}"
             data-multi="{'1' if b_is_multi else '0'}"
             data-slot1="{b_slot1_conn}"
             data-slot2="{b_slot2_conn}"
-            data-age-bucket="{b_bucket_safe}"
-            data-age-days="{b_age_days}"
+            data-sleep-count="{b_slp}"
+            data-routine-count="{b_rtn}"
             data-vip="{'1' if b_is_acc_act else '0'}"
             data-active="{'1' if b_tot_act > 0 else '0'}"
             data-sleeping="{'1' if b_act_slp else '0'}"
             data-activity-count="{b_tot_act}"
+            data-platform="{html.escape(b_plat)}"
             data-last-epoch="{b_last_epoch}"
             data-created-epoch="{b_created_epoch}"
-            style="{'background:rgba(16,185,129,0.05);' if b_is_acc_act else 'background:rgba(var(--stage-5-rgb),0.04);'}">
-          <td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">#{b_idx}</td>
-          <td>
-            <div style="font-weight:800; color:var(--text-primary); font-size:13px;">👶 {b_name_safe}</div>
-            <div style="font-size:11.5px; color:var(--text-secondary); font-weight:600; margin-top:2px;">🎂 {b_bdate_safe} • <strong>{b_age_safe}</strong></div>
-            <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-top:4px;">
-              <span class="kpi-micro-chip">{b_gender_safe}</span>
-              <span class="kpi-micro-chip">{b_bucket_safe}</span>{b_prem_chip}
-            </div>
-          </td>
-          <td>
-            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
-              {b_status_badge}
-              <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px;">👨‍👩‍👧 {b_seats_safe}</span>
-            </div>
-            {b_retention_line}
-            <div style="font-family:monospace; font-weight:800; font-size:11.5px; color:#D97706; letter-spacing:0.5px; margin-top:3px;">🔑 Kod: {b_code_safe} <span style="font-family:inherit; font-weight:600; color:var(--text-muted);">({b_reason_safe})</span></div>
-          </td>
+            style="{'background:rgba(16,185,129,0.04);' if b_is_acc_act else 'background:rgba(var(--stage-5-rgb),0.03);'}">
+          <td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">{b_idx}</td>
+          <td style="font-weight:800; color:var(--text-primary);">{b_name_safe}</td>
+          <td style="font-variant-numeric:tabular-nums; color:var(--text-secondary);">{b_bdate_safe}</td>
+          <td style="font-weight:700; color:var(--text-primary);" title="{b_bucket_safe}">{b_age_safe}</td>
+          <td>{b_gender_safe}</td>
+          <td>{b_status_badge}</td>
+          <td>{b_plan_cell}</td>
+          <td style="font-variant-numeric:tabular-nums;">{b_retention_cell}</td>
+          <td>{b_code_cell}</td>
           <td>{p_cell}</td>
           <td>{e1_cell}</td>
           <td>{e2_cell}</td>
-          <td style="font-variant-numeric:tabular-nums;">
-            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
-              <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">🌙 {b_slp} Uyku</span>
-              <span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">🍼 {b_rtn} Rutin</span>
-            </div>
-            <div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">💉 {b_vax} Aşı • ⚡ {b_lps} Atak</div>
-            {b_live_slp_chip}
-          </td>
-          <td style="font-variant-numeric:tabular-nums;">
-            <div>{b_plat_badge} <span style="font-size:11px; color:var(--text-muted); font-weight:700;">{html.escape(str(b_row.get('country') or 'TR'))}{b_ver_chip}</span></div>
-            <div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">⚡ Son: <strong>{html.escape(str(b_row.get('last_active_tr') or '—'))}</strong></div>
-            <div style="font-size:10.5px; color:var(--text-muted);">📅 Kayıt: {html.escape(str(b_row.get('created_at_tr') or '—'))}</div>
-          </td>
+          <td style="font-weight:800; color:#059669; font-variant-numeric:tabular-nums;" title="Aşı: {b_vax} • Atak: {b_lps}">{b_slp}{b_slp_live_dot}</td>
+          <td style="font-weight:800; color:#2563EB; font-variant-numeric:tabular-nums;">{b_rtn}</td>
+          <td>{b_plat_badge}</td>
+          <td style="font-variant-numeric:tabular-nums; color:var(--text-secondary); font-weight:600;" title="Kayıt Tarihi: {b_created_tr_safe}">{b_last_tr_safe}</td>
         </tr>
         """
 
     if not baby_directory_rows_html:
         baby_directory_rows_html = """
         <tr id="babyDirectoryEmptyRow">
-          <td colspan="8" style="text-align:center; color:var(--text-muted); padding:20px;">
+          <td colspan="16" style="text-align:center; color:var(--text-muted); padding:20px;">
             Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.
           </td>
         </tr>
@@ -14252,6 +14251,94 @@ def analytics_dashboard_page(
         .subcat-bar {{
           display: none !important;
         }}
+        #babyDirectoryFilterBar {{
+          display: flex !important;
+          padding: 7px 10px !important;
+          margin-bottom: 10px !important;
+          gap: 6px !important;
+        }}
+        #tabPane_tab7 .kpi-grid {{
+          display: grid !important;
+          grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+          gap: 12px !important;
+          margin-bottom: 14px !important;
+        }}
+        #tabPane_tab7 .kpi-grid .bento-card {{
+          padding: 13px 15px !important;
+          border-radius: 14px !important;
+        }}
+        #tabPane_tab7 .kpi-grid .card-label {{
+          font-size: 10.5px !important;
+          margin-bottom: 4px !important;
+          white-space: nowrap !important;
+          overflow: hidden !important;
+          text-overflow: ellipsis !important;
+        }}
+        #tabPane_tab7 .kpi-grid .big-num {{
+          font-size: clamp(17px, 1.45vw, 22px) !important;
+          white-space: normal !important;
+          line-height: 1.2 !important;
+        }}
+        #tabPane_tab7 .kpi-grid .kpi-micro-meta {{
+          margin-top: 5px !important;
+          gap: 6px !important;
+          font-size: 11px !important;
+        }}
+        @media (max-width: 1024px) {{
+          #tabPane_tab7 .kpi-grid {{
+            grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+          }}
+        }}
+        #babyFamilyDirectoryTable th,
+        #babyFamilyDirectoryTable td {{
+          white-space: nowrap !important;
+          padding: 7px 10px !important;
+          font-size: 12px !important;
+          vertical-align: middle !important;
+        }}
+        #babyFamilyDirectoryTable thead tr.bfd-th-sort-row th {{
+          cursor: pointer;
+          user-select: none;
+          position: sticky;
+          top: 0;
+          z-index: 5;
+          background: var(--bg-cell);
+          transition: color 0.15s ease, background 0.15s ease;
+        }}
+        #babyFamilyDirectoryTable thead tr.bfd-th-sort-row th:hover {{
+          color: var(--brand-indigo);
+          background: var(--bg-card);
+        }}
+        #babyFamilyDirectoryTable thead tr.bfd-th-filter-row th {{
+          position: sticky;
+          top: 33px;
+          z-index: 4;
+          background: var(--bg-cell);
+          padding: 4px 6px !important;
+          border-bottom: 2px solid var(--border-subtle);
+        }}
+        .bfd-col-filter {{
+          width: 100%;
+          min-width: 68px;
+          padding: 4px 7px;
+          border-radius: 6px;
+          border: 1px solid var(--border-subtle);
+          background: var(--bg-card);
+          color: var(--text-primary);
+          font-size: 11px;
+          font-weight: 600;
+          font-family: inherit;
+          outline: none;
+        }}
+        .bfd-col-filter:focus {{
+          border-color: var(--brand-indigo);
+        }}
+        .bfd-sort-arrow {{
+          font-size: 10px;
+          margin-left: 3px;
+          color: var(--brand-indigo);
+          font-weight: 800;
+        }}
         table th, table td {{
           white-space: normal !important;
           padding: 8px 10px !important;
@@ -15606,7 +15693,7 @@ def analytics_dashboard_page(
               </div>
             </div>
 
-            <!-- 1. SATIR: HESAP DURUMU FİLTRE HAPLARI (AKTİF / TÜM PASİFLER / ABONELİĞİ BİTEN / ÖDEME YAPMAYAN / SON 7 GÜNÜ KALAN) -->
+            <!-- 1. SATIR: HESAP DURUMU HIZLI FİLTRE HAPLARI (AKTİF / TÜM PASİFLER / ABONELİĞİ BİTEN / ÖDEME YAPMAYAN / SON 7 GÜNÜ KALAN) -->
             <div class="subcat-bar" id="babyDirectoryFilterBar" style="margin-bottom:8px;">
               <button type="button" class="subcat-pill active" id="bfdFilterBtn_all" onclick="setBabyDirectoryFilter('all')">🌐 Tümü ({bfd_tot_rows})</button>
               <button type="button" class="subcat-pill" id="bfdFilterBtn_active" onclick="setBabyDirectoryFilter('active')">🟢 Aktif Hesaplar ({bfd_act_acc_cnt})</button>
@@ -15616,9 +15703,9 @@ def analytics_dashboard_page(
               <button type="button" class="subcat-pill" id="bfdFilterBtn_expiring_7d" onclick="setBabyDirectoryFilter('expiring_7d')">⚠️ Silinmeye ≤7 Gün Kalan ({bfd_exp_7d_cnt})</button>
             </div>
 
-            <!-- 2. SATIR: AİLE YAPISI, YAŞ GRUBU, AKTİVİTE VE SIRALAMA SEÇİCİLERİ -->
-            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:8px; margin-bottom:12px;">
-              <select id="bfdFamilyTypeSelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+            <!-- 2. SATIR: HIZLI GENEL SEÇİCİLER (SÜTUN BAŞLIĞI FİLTRELERİYLE TAM SENKRON) -->
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:8px; margin-bottom:10px;">
+              <select id="bfdFamilyTypeSelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px; font-weight:700;">
                 <option value="all">👨‍👩‍👧 Tüm Aile Yapıları ({bfd_tot_families} Aile)</option>
                 <option value="multi">🏠 Ortak Bakım: 2–3 Üyeli Aileler ({bfd_multi_cnt})</option>
                 <option value="slot1">👨‍🍼 1. Ek Kullanıcısı Bağlı ({bfd_slot1_cnt})</option>
@@ -15626,7 +15713,7 @@ def analytics_dashboard_page(
                 <option value="single">👤 Tek Ebeveyn / Ek Kullanıcısız ({bfd_single_families})</option>
               </select>
 
-              <select id="bfdAgeBucketSelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+              <select id="bfdAgeBucketSelect" onchange="syncBfdColAgeFromTop(); filterBabyFamilyDirectory();" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px; font-weight:700;">
                 <option value="all">👶 Tüm Bebek Yaş Grupları</option>
                 <option value="0–3 Ay">👶 0–3 Ay (Yenidoğan)</option>
                 <option value="4–6 Ay">🍼 4–6 Ay (Uyku Gerilemesi)</option>
@@ -15634,14 +15721,14 @@ def analytics_dashboard_page(
                 <option value="12+ Ay">🧸 12+ Ay</option>
               </select>
 
-              <select id="bfdActivitySelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+              <select id="bfdActivitySelect" onchange="filterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px; font-weight:700;">
                 <option value="all">📊 Tüm Aktivite Düzeyleri</option>
                 <option value="has_logs">🌙 Uyku / Rutin Kaydı Olanlar ({bfd_active_trk_cnt})</option>
                 <option value="sleeping_now">💤 Şu An Uyuyan Bebekler</option>
                 <option value="no_logs">📭 Henüz Kayıt Tutmayanlar</option>
               </select>
 
-              <select id="bfdSortSelect" onchange="sortAndFilterBabyFamilyDirectory()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:7px 10px; font-size:11.5px; font-weight:700;">
+              <select id="bfdSortSelect" onchange="applyBfdQuickSortSelect()" style="width:100%; border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; font-size:11.5px; font-weight:700;">
                 <option value="last_active">⚡ Sırala: Son Etkileşim (Yeni ➔ Eski)</option>
                 <option value="active_first">🟢 Sırala: Önce Aktif Hesaplar</option>
                 <option value="purge_soon">⏳ Sırala: Silinmeye En Az Gün Kalan</option>
@@ -15651,18 +15738,113 @@ def analytics_dashboard_page(
               </select>
             </div>
 
-            <div class="table-wrap table-scroll-bounded">
-              <table>
+            <div class="table-wrap table-scroll-bounded" style="max-height:540px;">
+              <table id="babyFamilyDirectoryTable">
                 <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>👶 Bebek Bilgileri (Ad / Doğum / Yaş)</th>
-                    <th>🛡️ Hesap Durumu (Aktif / Pasif • 30G Silinme) &amp; Aile Kodu</th>
-                    <th>👩‍🍼 Ana Kullanıcı (1. Üye / Kurucu)</th>
-                    <th>👨‍🍼 1. Ek Kullanıcı (2. Üye — Eş / Baba)</th>
-                    <th>👵 2. Ek Kullanıcı (3. Üye — Bakıcı / Anneanne)</th>
-                    <th>📊 Aktivite (Uyku / Rutin / Aşı)</th>
-                    <th>📱 Platform &amp; Son Görülme</th>
+                  <!-- 1. BAŞLIK SATIRI: HER SÜTUN BAŞLIĞINA TIKLAYARAK SIRALAMA (▲ / ▼) -->
+                  <tr class="bfd-th-sort-row">
+                    <th onclick="toggleBfdColumnSort('data-row-num', 'num')" title="Sıra numarasına göre sırala"># <span class="bfd-sort-arrow" id="bfdSortArrow_data-row-num"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-baby-name', 'text')" title="Bebek adına göre A-Z / Z-A sırala">👶 Bebek Adı <span class="bfd-sort-arrow" id="bfdSortArrow_data-baby-name"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-birth-sort', 'num')" title="Doğum tarihine göre sırala">🎂 Doğum Tarihi <span class="bfd-sort-arrow" id="bfdSortArrow_data-birth-sort"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-age-days', 'num')" title="Bebek yaşına göre küçükten büyüğe sırala">⏳ Yaş <span class="bfd-sort-arrow" id="bfdSortArrow_data-age-days"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-gender', 'text')" title="Cinsiyete göre sırala">🚼 Cinsiyet <span class="bfd-sort-arrow" id="bfdSortArrow_data-gender"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-is-active', 'num')" title="Aktif / Pasif durumuna göre sırala">🛡️ Aktif / Pasif <span class="bfd-sort-arrow" id="bfdSortArrow_data-is-active"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-status-rank', 'num')" title="Abonelik paketine veya pasiflik nedenine göre sırala">👑 Paket / Neden <span class="bfd-sort-arrow" id="bfdSortArrow_data-status-rank"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-days-until-purge', 'num')" title="30 günlük silinmeye kalan süreye göre sırala">⏳ 30G Kalan Süre <span class="bfd-sort-arrow" id="bfdSortArrow_data-days-until-purge"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-invite-code', 'text')" title="Aile davet koduna göre sırala">🔑 Aile Kodu <span class="bfd-sort-arrow" id="bfdSortArrow_data-invite-code"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-primary-user', 'text')" title="Ana kullanıcı (Anne) adına göre sırala">👩‍🍼 Ana Kullanıcı (Anne) <span class="bfd-sort-arrow" id="bfdSortArrow_data-primary-user"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-extra1-user', 'text')" title="1. Ek kullanıcıya (Eş/Baba) göre sırala">👨‍🍼 1. Ek Kullanıcı <span class="bfd-sort-arrow" id="bfdSortArrow_data-extra1-user"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-extra2-user', 'text')" title="2. Ek kullanıcıya (Bakıcı/Anneanne) göre sırala">👵 2. Ek Kullanıcı <span class="bfd-sort-arrow" id="bfdSortArrow_data-extra2-user"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-sleep-count', 'num')" title="Uyku kaydı sayısına göre sırala">🌙 Uyku <span class="bfd-sort-arrow" id="bfdSortArrow_data-sleep-count"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-routine-count', 'num')" title="Rutin kaydı sayısına göre sırala">🍼 Rutin <span class="bfd-sort-arrow" id="bfdSortArrow_data-routine-count"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-platform', 'text')" title="Platforma (iOS / Android) göre sırala">📱 Platform <span class="bfd-sort-arrow" id="bfdSortArrow_data-platform"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-last-epoch', 'num')" title="Son görülme zamanına göre sırala">🕒 Son Görülme <span class="bfd-sort-arrow" id="bfdSortArrow_data-last-epoch">▼</span></th>
+                  </tr>
+                  <!-- 2. BAŞLIK SATIRI: HER SÜTUN BAŞLIĞININ ALTINDA DOĞRUDAN SÜTUN FİLTRESİ -->
+                  <tr class="bfd-th-filter-row">
+                    <th><button type="button" onclick="resetBabyDirectoryFilters()" title="Tüm sütun filtrelerini temizle" style="border:none; background:transparent; cursor:pointer; font-size:12px;">🧹</button></th>
+                    <th><input type="search" id="bfdColFilter_babyName" class="bfd-col-filter" placeholder="Bebek ara..." oninput="filterBabyFamilyDirectory()" /></th>
+                    <th><input type="search" id="bfdColFilter_birthDate" class="bfd-col-filter" placeholder="GG.AA.YYYY" oninput="filterBabyFamilyDirectory()" /></th>
+                    <th>
+                      <select id="bfdColFilter_ageBucket" class="bfd-col-filter" onchange="syncBfdTopAgeFromCol(); filterBabyFamilyDirectory();">
+                        <option value="all">Tümü</option>
+                        <option value="0–3 Ay">0–3 Ay</option>
+                        <option value="4–6 Ay">4–6 Ay</option>
+                        <option value="7–12 Ay">7–12 Ay</option>
+                        <option value="12+ Ay">12+ Ay</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_gender" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="boy">👦 Erkek</option>
+                        <option value="girl">👧 Kız</option>
+                        <option value="unknown">👶 Belirtilmedi</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_accountStatus" class="bfd-col-filter" onchange="setBabyDirectoryFilter(this.value)">
+                        <option value="all">Tümü</option>
+                        <option value="active">🟢 Aktif</option>
+                        <option value="passive">🔴 Pasif</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_planReason" class="bfd-col-filter" onchange="setBabyDirectoryFilter(this.value)">
+                        <option value="all">Tümü</option>
+                        <option value="active">👑 VIP Paket</option>
+                        <option value="passive_expired">⏳ Aboneliği Biten</option>
+                        <option value="passive_unpaid">⚪ Ödeme Yapmayan</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_retention" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="vip">🛡️ Silinmez</option>
+                        <option value="expiring_7d">⚠️ ≤7 Gün</option>
+                        <option value="expiring_30d">⏳ 8–30 Gün</option>
+                      </select>
+                    </th>
+                    <th><input type="search" id="bfdColFilter_inviteCode" class="bfd-col-filter" placeholder="Kod ara..." oninput="filterBabyFamilyDirectory()" /></th>
+                    <th><input type="search" id="bfdColFilter_primaryUser" class="bfd-col-filter" placeholder="Anne ara..." oninput="filterBabyFamilyDirectory()" /></th>
+                    <th>
+                      <select id="bfdColFilter_extra1" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="connected">🟢 Bağlı</option>
+                        <option value="empty">⚪ Boş</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_extra2" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="connected">🟢 Bağlı</option>
+                        <option value="empty">⚪ Boş</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_sleep" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="has">🌙 &gt;0</option>
+                        <option value="zero">0</option>
+                        <option value="sleeping">💤 Uyuyor</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_routine" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="has">🍼 &gt;0</option>
+                        <option value="zero">0</option>
+                      </select>
+                    </th>
+                    <th>
+                      <select id="bfdColFilter_platform" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="ios">🍏 iOS</option>
+                        <option value="android">🤖 Android</option>
+                        <option value="web">📱 Web</option>
+                      </select>
+                    </th>
+                    <th><input type="search" id="bfdColFilter_lastSeen" class="bfd-col-filter" placeholder="Tarih/Saat" oninput="filterBabyFamilyDirectory()" /></th>
                   </tr>
                 </thead>
                 <tbody id="babyFamilyDirectoryTbody">
@@ -15873,6 +16055,9 @@ def analytics_dashboard_page(
         }}
 
         var currentBabyDirectoryFilter = 'all';
+        var currentBfdSortCol = 'data-last-epoch';
+        var currentBfdSortType = 'num';
+        var currentBfdSortDir = 'desc';
 
         function jumpToBabyFamilyDirectory() {{
           switchTab('tab7');
@@ -15882,6 +16067,18 @@ def analytics_dashboard_page(
               try {{ el.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ el.scrollIntoView(); }}
             }}, 40);
           }}
+        }}
+
+        function syncBfdColAgeFromTop() {{
+          var topEl = document.getElementById('bfdAgeBucketSelect');
+          var colEl = document.getElementById('bfdColFilter_ageBucket');
+          if (topEl && colEl) colEl.value = topEl.value;
+        }}
+
+        function syncBfdTopAgeFromCol() {{
+          var topEl = document.getElementById('bfdAgeBucketSelect');
+          var colEl = document.getElementById('bfdColFilter_ageBucket');
+          if (topEl && colEl) topEl.value = colEl.value;
         }}
 
         function setBabyDirectoryFilter(filterKey) {{
@@ -15895,7 +16092,61 @@ def analytics_dashboard_page(
               else btn.classList.remove('active');
             }}
           }}
+          var colSt = document.getElementById('bfdColFilter_accountStatus');
+          if (colSt) {{
+            if (filterKey === 'active') colSt.value = 'active';
+            else if (['passive', 'passive_expired', 'passive_unpaid', 'expiring_7d'].indexOf(filterKey) !== -1) colSt.value = 'passive';
+            else colSt.value = 'all';
+          }}
+          var colPr = document.getElementById('bfdColFilter_planReason');
+          if (colPr) {{
+            if (['all', 'active', 'passive_expired', 'passive_unpaid'].indexOf(filterKey) !== -1) colPr.value = filterKey;
+            else colPr.value = 'all';
+          }}
+          var colRet = document.getElementById('bfdColFilter_retention');
+          if (colRet && filterKey === 'expiring_7d') {{
+            colRet.value = 'expiring_7d';
+          }}
           filterBabyFamilyDirectory();
+        }}
+
+        function updateBfdSortArrowsUI() {{
+          var arrows = document.querySelectorAll('.bfd-sort-arrow');
+          for (var i = 0; i < arrows.length; i++) arrows[i].textContent = '';
+          var activeEl = document.getElementById('bfdSortArrow_' + currentBfdSortCol);
+          if (activeEl) activeEl.textContent = (currentBfdSortDir === 'asc' ? '▲' : '▼');
+        }}
+
+        function toggleBfdColumnSort(colAttr, colType) {{
+          if (currentBfdSortCol === colAttr) {{
+            currentBfdSortDir = (currentBfdSortDir === 'asc') ? 'desc' : 'asc';
+          }} else {{
+            currentBfdSortCol = colAttr;
+            currentBfdSortType = colType || 'text';
+            currentBfdSortDir = (colType === 'num' && colAttr !== 'data-row-num' && colAttr !== 'data-age-days' && colAttr !== 'data-status-rank' && colAttr !== 'data-days-until-purge') ? 'desc' : 'asc';
+          }}
+          updateBfdSortArrowsUI();
+          sortAndFilterBabyFamilyDirectory();
+        }}
+
+        function applyBfdQuickSortSelect() {{
+          var srtSel = document.getElementById('bfdSortSelect');
+          var mode = (srtSel && srtSel.value) ? srtSel.value : 'last_active';
+          if (mode === 'active_first') {{
+            currentBfdSortCol = 'data-status-rank'; currentBfdSortType = 'num'; currentBfdSortDir = 'asc';
+          }} else if (mode === 'purge_soon') {{
+            currentBfdSortCol = 'data-days-until-purge'; currentBfdSortType = 'num'; currentBfdSortDir = 'asc';
+          }} else if (mode === 'created_desc') {{
+            currentBfdSortCol = 'data-created-epoch'; currentBfdSortType = 'num'; currentBfdSortDir = 'desc';
+          }} else if (mode === 'activity_desc') {{
+            currentBfdSortCol = 'data-activity-count'; currentBfdSortType = 'num'; currentBfdSortDir = 'desc';
+          }} else if (mode === 'age_asc') {{
+            currentBfdSortCol = 'data-age-days'; currentBfdSortType = 'num'; currentBfdSortDir = 'asc';
+          }} else {{
+            currentBfdSortCol = 'data-last-epoch'; currentBfdSortType = 'num'; currentBfdSortDir = 'desc';
+          }}
+          updateBfdSortArrowsUI();
+          sortAndFilterBabyFamilyDirectory();
         }}
 
         function resetBabyDirectoryFilters() {{
@@ -15909,6 +16160,22 @@ def analytics_dashboard_page(
           if (aSel) aSel.value = 'all';
           if (actSel) actSel.value = 'all';
           if (srtSel) srtSel.value = 'last_active';
+
+          var colTextIds = ['bfdColFilter_babyName', 'bfdColFilter_birthDate', 'bfdColFilter_inviteCode', 'bfdColFilter_primaryUser', 'bfdColFilter_lastSeen'];
+          for (var i = 0; i < colTextIds.length; i++) {{
+            var elT = document.getElementById(colTextIds[i]);
+            if (elT) elT.value = '';
+          }}
+          var colSelIds = ['bfdColFilter_ageBucket', 'bfdColFilter_gender', 'bfdColFilter_accountStatus', 'bfdColFilter_planReason', 'bfdColFilter_retention', 'bfdColFilter_extra1', 'bfdColFilter_extra2', 'bfdColFilter_sleep', 'bfdColFilter_routine', 'bfdColFilter_platform'];
+          for (var j = 0; j < colSelIds.length; j++) {{
+            var elS = document.getElementById(colSelIds[j]);
+            if (elS) elS.value = 'all';
+          }}
+
+          currentBfdSortCol = 'data-last-epoch';
+          currentBfdSortType = 'num';
+          currentBfdSortDir = 'desc';
+          updateBfdSortArrowsUI();
           setBabyDirectoryFilter('all');
           sortAndFilterBabyFamilyDirectory();
         }}
@@ -15916,33 +16183,21 @@ def analytics_dashboard_page(
         function sortAndFilterBabyFamilyDirectory() {{
           var tbody = document.getElementById('babyFamilyDirectoryTbody');
           if (!tbody) return;
-          var srtSel = document.getElementById('bfdSortSelect');
-          var sortMode = (srtSel && srtSel.value) ? srtSel.value : 'last_active';
           var nodeList = tbody.querySelectorAll('tr.baby-directory-row');
           if (nodeList.length > 1) {{
             var arr = [];
             for (var i = 0; i < nodeList.length; i++) arr.push(nodeList[i]);
+            var mult = (currentBfdSortDir === 'asc') ? 1 : -1;
             arr.sort(function(a, b) {{
-              if (sortMode === 'active_first') {{
-                var aVip = Number(a.getAttribute('data-vip') || 0);
-                var bVip = Number(b.getAttribute('data-vip') || 0);
-                if (bVip !== aVip) return bVip - aVip;
-              }} else if (sortMode === 'purge_soon') {{
-                var aDays = Number(a.getAttribute('data-days-until-purge') || 999);
-                var bDays = Number(b.getAttribute('data-days-until-purge') || 999);
-                if (aDays !== bDays) return aDays - bDays;
-              }} else if (sortMode === 'created_desc') {{
-                var aCr = Number(a.getAttribute('data-created-epoch') || 0);
-                var bCr = Number(b.getAttribute('data-created-epoch') || 0);
-                if (bCr !== aCr) return bCr - aCr;
-              }} else if (sortMode === 'activity_desc') {{
-                var aAct = Number(a.getAttribute('data-activity-count') || 0);
-                var bAct = Number(b.getAttribute('data-activity-count') || 0);
-                if (bAct !== aAct) return bAct - aAct;
-              }} else if (sortMode === 'age_asc') {{
-                var aAge = Number(a.getAttribute('data-age-days') || 0);
-                var bAge = Number(b.getAttribute('data-age-days') || 0);
-                if (aAge !== bAge) return aAge - bAge;
+              if (currentBfdSortType === 'num') {{
+                var aNum = Number(a.getAttribute(currentBfdSortCol) || 0);
+                var bNum = Number(b.getAttribute(currentBfdSortCol) || 0);
+                if (aNum !== bNum) return (aNum - bNum) * mult;
+              }} else {{
+                var aStr = String(a.getAttribute(currentBfdSortCol) || '').toLocaleLowerCase('tr-TR');
+                var bStr = String(b.getAttribute(currentBfdSortCol) || '').toLocaleLowerCase('tr-TR');
+                var cmp = aStr.localeCompare(bStr, 'tr-TR');
+                if (cmp !== 0) return cmp * mult;
               }}
               var aLast = Number(a.getAttribute('data-last-epoch') || 0);
               var bLast = Number(b.getAttribute('data-last-epoch') || 0);
@@ -15967,12 +16222,46 @@ def analytics_dashboard_page(
           var actSel = document.getElementById('bfdActivitySelect');
           var actFilter = (actSel && actSel.value) ? actSel.value : 'all';
 
+          var cfNameEl = document.getElementById('bfdColFilter_babyName');
+          var cfName = (cfNameEl && cfNameEl.value ? cfNameEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var cfBdateEl = document.getElementById('bfdColFilter_birthDate');
+          var cfBdate = (cfBdateEl && cfBdateEl.value ? cfBdateEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var cfAgeEl = document.getElementById('bfdColFilter_ageBucket');
+          var cfAge = (cfAgeEl && cfAgeEl.value) ? cfAgeEl.value : 'all';
+          var cfGenderEl = document.getElementById('bfdColFilter_gender');
+          var cfGender = (cfGenderEl && cfGenderEl.value) ? cfGenderEl.value : 'all';
+          var cfRetEl = document.getElementById('bfdColFilter_retention');
+          var cfRet = (cfRetEl && cfRetEl.value) ? cfRetEl.value : 'all';
+          var cfCodeEl = document.getElementById('bfdColFilter_inviteCode');
+          var cfCode = (cfCodeEl && cfCodeEl.value ? cfCodeEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var cfPrimEl = document.getElementById('bfdColFilter_primaryUser');
+          var cfPrim = (cfPrimEl && cfPrimEl.value ? cfPrimEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var cfEx1El = document.getElementById('bfdColFilter_extra1');
+          var cfEx1 = (cfEx1El && cfEx1El.value) ? cfEx1El.value : 'all';
+          var cfEx2El = document.getElementById('bfdColFilter_extra2');
+          var cfEx2 = (cfEx2El && cfEx2El.value) ? cfEx2El.value : 'all';
+          var cfSlpEl = document.getElementById('bfdColFilter_sleep');
+          var cfSlp = (cfSlpEl && cfSlpEl.value) ? cfSlpEl.value : 'all';
+          var cfRtnEl = document.getElementById('bfdColFilter_routine');
+          var cfRtn = (cfRtnEl && cfRtnEl.value) ? cfRtnEl.value : 'all';
+          var cfPlatEl = document.getElementById('bfdColFilter_platform');
+          var cfPlat = (cfPlatEl && cfPlatEl.value) ? cfPlatEl.value : 'all';
+          var cfLastEl = document.getElementById('bfdColFilter_lastSeen');
+          var cfLast = (cfLastEl && cfLastEl.value ? cfLastEl.value : '').toLocaleLowerCase('tr-TR').trim();
+
+          var effAgeFilter = (cfAge !== 'all') ? cfAge : ageFilter;
+
           var rows = tbody.querySelectorAll('tr.baby-directory-row');
           var visCnt = 0;
           for (var i = 0; i < rows.length; i++) {{
             var r = rows[i];
-            var rPlat = r.getAttribute('data-platform') || 'all';
+            var rPlat = (r.getAttribute('data-platform') || 'all').toLowerCase();
             var platOk = (currentPlatform === 'all' || rPlat === 'all' || rPlat === currentPlatform);
+            if (cfPlat !== 'all') {{
+              if (cfPlat === 'web') platOk = platOk && (rPlat !== 'ios' && rPlat !== 'android');
+              else platOk = platOk && (rPlat === cfPlat);
+            }}
+
             var accSt = r.getAttribute('data-account-status') || 'passive_unpaid';
             var daysRem = Number(r.getAttribute('data-days-until-purge') || 999);
 
@@ -15983,22 +16272,42 @@ def analytics_dashboard_page(
             else if (currentBabyDirectoryFilter === 'passive_unpaid') statusOk = (accSt === 'passive_unpaid');
             else if (currentBabyDirectoryFilter === 'expiring_7d') statusOk = (accSt !== 'active' && daysRem <= 7);
 
+            var retOk = true;
+            if (cfRet === 'vip') retOk = (accSt === 'active');
+            else if (cfRet === 'expiring_7d') retOk = (accSt !== 'active' && daysRem <= 7);
+            else if (cfRet === 'expiring_30d') retOk = (accSt !== 'active' && daysRem > 7 && daysRem <= 30);
+
             var famOk = true;
             if (famFilter === 'multi') famOk = (r.getAttribute('data-multi') === '1');
             else if (famFilter === 'single') famOk = (r.getAttribute('data-multi') !== '1');
             else if (famFilter === 'slot1') famOk = (r.getAttribute('data-slot1') === '1');
             else if (famFilter === 'slot2') famOk = (r.getAttribute('data-slot2') === '1');
 
-            var ageOk = (ageFilter === 'all' || (r.getAttribute('data-age-bucket') || '') === ageFilter);
+            var ex1Ok = (cfEx1 === 'all') || (cfEx1 === 'connected' && r.getAttribute('data-slot1') === '1') || (cfEx1 === 'empty' && r.getAttribute('data-slot1') !== '1');
+            var ex2Ok = (cfEx2 === 'all') || (cfEx2 === 'connected' && r.getAttribute('data-slot2') === '1') || (cfEx2 === 'empty' && r.getAttribute('data-slot2') !== '1');
+
+            var ageOk = (effAgeFilter === 'all' || (r.getAttribute('data-age-bucket') || '') === effAgeFilter);
+            var genderOk = (cfGender === 'all' || (r.getAttribute('data-gender') || 'unknown') === cfGender);
 
             var actOk = true;
             if (actFilter === 'has_logs') actOk = (r.getAttribute('data-active') === '1');
             else if (actFilter === 'sleeping_now') actOk = (r.getAttribute('data-sleeping') === '1');
             else if (actFilter === 'no_logs') actOk = (r.getAttribute('data-active') !== '1');
 
+            var slpCnt = Number(r.getAttribute('data-sleep-count') || 0);
+            var slpOk = (cfSlp === 'all') || (cfSlp === 'has' && slpCnt > 0) || (cfSlp === 'zero' && slpCnt === 0) || (cfSlp === 'sleeping' && r.getAttribute('data-sleeping') === '1');
+            var rtnCnt = Number(r.getAttribute('data-routine-count') || 0);
+            var rtnOk = (cfRtn === 'all') || (cfRtn === 'has' && rtnCnt > 0) || (cfRtn === 'zero' && rtnCnt === 0);
+
+            var nameOk = (!cfName || (r.getAttribute('data-baby-name') || '').toLocaleLowerCase('tr-TR').indexOf(cfName) > -1);
+            var bdateOk = (!cfBdate || (r.getAttribute('data-birth-date') || '').toLocaleLowerCase('tr-TR').indexOf(cfBdate) > -1);
+            var codeOk = (!cfCode || (r.getAttribute('data-invite-code') || '').toLocaleLowerCase('tr-TR').indexOf(cfCode) > -1);
+            var primOk = (!cfPrim || (r.getAttribute('data-primary-user') || '').toLocaleLowerCase('tr-TR').indexOf(cfPrim) > -1);
+
             var txt = (r.textContent || '').toLocaleLowerCase('tr-TR');
+            var lastOk = (!cfLast || txt.indexOf(cfLast) > -1);
             var queryOk = (!q || txt.indexOf(q) > -1);
-            var showRow = (platOk && statusOk && famOk && ageOk && actOk && queryOk);
+            var showRow = (platOk && statusOk && retOk && famOk && ex1Ok && ex2Ok && ageOk && genderOk && actOk && slpOk && rtnOk && nameOk && bdateOk && codeOk && primOk && lastOk && queryOk);
             r.style.display = showRow ? '' : 'none';
             if (showRow) visCnt += 1;
           }}
@@ -16010,7 +16319,7 @@ def analytics_dashboard_page(
           if (csvBtn) {{
             var qs = 'status=' + encodeURIComponent(currentBabyDirectoryFilter) +
                      '&family_type=' + encodeURIComponent(famFilter) +
-                     '&age_bucket=' + encodeURIComponent(ageFilter);
+                     '&age_bucket=' + encodeURIComponent(effAgeFilter);
             csvBtn.setAttribute('href', '/api/v1/analytics/export-users.csv?' + qs);
           }}
         }}
@@ -16036,7 +16345,6 @@ def analytics_dashboard_page(
           var pasUnpCnt = Number(bfd.passive_unpaid_count || 0);
           var exp7dCnt = Number(bfd.expiring_within_7d_count || 0);
           var purged30dCnt = Number(bfd.purged_30d_total_count || 0);
-          var actTrkCnt = Number(bfd.active_tracking_babies_count || 0);
 
           var sideB = document.getElementById('sideKpiBabies');
           if (sideB) sideB.textContent = totBabies + ' Bebek • +' + totExtra + ' Ek';
@@ -16091,7 +16399,7 @@ def analytics_dashboard_page(
           var tbody = document.getElementById('babyFamilyDirectoryTbody');
           if (!tbody || !Array.isArray(bfd.items)) return;
           if (bfd.items.length === 0) {{
-            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="8" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
+            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="16" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
             var visBadge0 = document.getElementById('bfdVisibleCountBadge');
             if (visBadge0) visBadge0.textContent = 'Gösterilen: 0 / 0';
             return;
@@ -16102,7 +16410,7 @@ def analytics_dashboard_page(
             var r = bfd.items[i];
             var idx = i + 1;
             var rPlat = String(r.platform || 'all').toLowerCase();
-            var platBadge = '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">📱 Mobil/Web</span>';
+            var platBadge = '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">📱 Web</span>';
             if (rPlat === 'ios') platBadge = '<span class="badge badge-meta">🍏 iOS</span>';
             else if (rPlat === 'android') platBadge = '<span class="badge badge-gp">🤖 Android</span>';
 
@@ -16115,101 +16423,109 @@ def analytics_dashboard_page(
             var reasonSafe = escapeHtmlJs(r.account_reason_label || '');
             var vipPlanSafe = escapeHtmlJs(r.vip_plan_label || 'Ücretsiz');
 
+            var statusRank = 3;
             var statusBadge = '';
-            var retentionLine = '';
+            var planCell = '';
+            var retentionCell = '';
             if (accSt === 'active') {{
-              statusBadge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;">🟢 Aktif Hesap</span>';
-              retentionLine = '<div style="font-size:10.5px; color:#059669; font-weight:700; margin-top:3px;">👑 ' + vipPlanSafe + ' • Veriler Koruma Altında</div>';
+              statusRank = 1;
+              statusBadge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;" title="' + reasonSafe + '">🟢 Aktif</span>';
+              planCell = '<span style="color:#059669; font-weight:700;" title="' + reasonSafe + '">👑 ' + vipPlanSafe + '</span>';
+              retentionCell = '<span style="color:#059669; font-weight:600; font-size:11.5px;">🛡️ Silinmez</span>';
             }} else if (accSt === 'passive_expired') {{
-              statusBadge = '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.15); color:var(--stage-5); font-weight:800;">🔴 Pasif (Aboneliği Biten)</span>';
-              retentionLine = '<div style="font-size:10.5px; color:var(--stage-5); font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>' + daysRemInt + ' Gün</strong> Kaldı (Silinme: ' + purgeDateSafe + ')</div>';
+              statusRank = 2;
+              statusBadge = '<span class="badge" style="background:rgba(var(--stage-5-rgb),0.15); color:var(--stage-5); font-weight:800;" title="' + reasonSafe + '">🔴 Pasif</span>';
+              planCell = '<span style="color:var(--stage-5); font-weight:700;" title="' + reasonSafe + '">⏳ Aboneliği Biten</span>';
+              retentionCell = '<span style="color:var(--stage-5); font-weight:700;" title="Silinme Tarihi: ' + purgeDateSafe + '">' + daysRemInt + ' Gün (' + purgeDateSafe + ')</span>';
             }} else {{
-              statusBadge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;">⚪ Pasif (Ödeme Yapmayan)</span>';
-              retentionLine = '<div style="font-size:10.5px; color:#D97706; font-weight:700; margin-top:3px;">⏳ Silinmeye <strong>' + daysRemInt + ' Gün</strong> Kaldı (Silinme: ' + purgeDateSafe + ')</div>';
+              statusRank = 3;
+              statusBadge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;" title="' + reasonSafe + '">🔴 Pasif</span>';
+              planCell = '<span style="color:#D97706; font-weight:700;" title="' + reasonSafe + '">⚪ Ödeme Yapmayan</span>';
+              retentionCell = '<span style="color:#D97706; font-weight:700;" title="Silinme Tarihi: ' + purgeDateSafe + '">' + daysRemInt + ' Gün (' + purgeDateSafe + ')</span>';
             }}
-
-            var premW = Number(r.premature_weeks || 0);
-            var premChip = premW > 0 ? (' <span class="kpi-micro-chip">🌱 +' + premW + ' Hf Prematüre</span>') : '';
 
             var pU = r.primary_user || {{}};
             var e1U = r.extra_user_1 || {{}};
             var e2U = r.extra_user_2 || {{}};
 
-            var pCell =
-              '<div style="font-weight:800; color:var(--text-primary);">' + escapeHtmlJs(pU.nickname || 'Ebeveyn') + '</div>' +
-              '<div style="font-size:11px; color:#7C3AED; font-weight:700;">' + escapeHtmlJs(pU.role_label || '👩‍🍼 Anne') + '</div>' +
-              '<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 ' + escapeHtmlJs(pU.device_uid_short || '—') + ' • 🕒 ' + escapeHtmlJs(pU.last_seen_tr || '—') + '</div>';
+            var pNameSafe = escapeHtmlJs(pU.nickname || 'Ebeveyn');
+            var pRoleSafe = escapeHtmlJs(pU.role_label || '👩‍🍼 Anne');
+            var pTipSafe = escapeHtmlJs('Cihaz: ' + (pU.device_uid_short || '—') + ' • Son: ' + (pU.last_seen_tr || '—'));
+            var pCell = '<span style="font-weight:700; color:var(--text-primary);" title="' + pTipSafe + '">' + pNameSafe + ' <span style="font-size:11px; color:#7C3AED; font-weight:600;">(' + pRoleSafe + ')</span></span>';
 
+            var e1NameSafe = e1U.connected ? escapeHtmlJs(e1U.nickname || 'Eş / Baba') : '';
             var e1Cell = e1U.connected
-              ? ('<div><span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10px; padding:2px 7px;">🟢 1. Ek Bağlı</span></div>' +
-                 '<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">' + escapeHtmlJs(e1U.nickname || 'Eş / Baba') + '</div>' +
-                 '<div style="font-size:11px; color:#2563EB; font-weight:700;">' + escapeHtmlJs(e1U.role_label || '👨‍🍼 Baba / Eş') + '</div>' +
-                 '<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 ' + escapeHtmlJs(e1U.device_uid_short || '—') + ' • 🕒 ' + escapeHtmlJs(e1U.last_seen_tr || '—') + '</div>')
-              : ('<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (2. Üye)</span>' +
-                 '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz eş / baba katılmadı</div>');
+              ? ('<span style="font-weight:700; color:var(--text-primary);" title="' + escapeHtmlJs('1. Ek Bağlı • Cihaz: ' + (e1U.device_uid_short || '—') + ' • Son: ' + (e1U.last_seen_tr || '—')) + '">🟢 ' + e1NameSafe + ' <span style="font-size:11px; color:#2563EB; font-weight:600;">(' + escapeHtmlJs(e1U.role_label || '👨‍🍼 Baba / Eş') + ')</span></span>')
+              : '<span style="color:var(--text-muted); font-size:11.5px;">⚪ Boş</span>';
 
+            var e2NameSafe = e2U.connected ? escapeHtmlJs(e2U.nickname || 'Bakıcı / Anneanne') : '';
             var e2Cell = e2U.connected
-              ? ('<div><span class="badge" style="background:rgba(124,58,237,0.16); color:#7C3AED; font-size:10px; padding:2px 7px;">🟢 2. Ek Bağlı</span></div>' +
-                 '<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">' + escapeHtmlJs(e2U.nickname || 'Bakıcı / Anneanne') + '</div>' +
-                 '<div style="font-size:11px; color:#D97706; font-weight:700;">' + escapeHtmlJs(e2U.role_label || '👵 Anneanne / Bakıcı') + '</div>' +
-                 '<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 ' + escapeHtmlJs(e2U.device_uid_short || '—') + ' • 🕒 ' + escapeHtmlJs(e2U.last_seen_tr || '—') + '</div>')
-              : ('<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (3. Üye)</span>' +
-                 '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz 2. ek kullanıcı yok</div>');
+              ? ('<span style="font-weight:700; color:var(--text-primary);" title="' + escapeHtmlJs('2. Ek Bağlı • Cihaz: ' + (e2U.device_uid_short || '—') + ' • Son: ' + (e2U.last_seen_tr || '—')) + '">🟢 ' + e2NameSafe + ' <span style="font-size:11px; color:#D97706; font-weight:600;">(' + escapeHtmlJs(e2U.role_label || '👵 Bakıcı') + ')</span></span>')
+              : '<span style="color:var(--text-muted); font-size:11.5px;">⚪ Boş</span>';
 
-            var liveSlp = r.active_sleep_actor
-              ? ('<div style="margin-top:3px;"><span class="badge" style="background:rgba(244,162,97,0.18); color:#D97706; font-size:10px;">🌙 Şu An Uyuyor (' + escapeHtmlJs(r.active_sleep_actor) + ')</span></div>')
-              : '';
-            var verChip = r.app_version ? (' • v' + escapeHtmlJs(r.app_version)) : '';
+            var bNameSafe = escapeHtmlJs(r.baby_name || 'Bebeğim');
+            var bBdateSafe = escapeHtmlJs(r.birth_date_str || '—');
+            var bAgeSafe = escapeHtmlJs(r.age_label || '—');
+            var bBucketSafe = escapeHtmlJs(r.age_bucket || '');
+            var bGenderRaw = escapeHtmlJs(String(r.gender || 'unknown').toLowerCase());
+            var bGenderSafe = escapeHtmlJs(r.gender_label || '👶 Bebek');
+            var rawCode = String(r.invite_code || '—').trim();
+            var bCodeSafe = escapeHtmlJs(rawCode || '—');
+            var bSeatsSafe = escapeHtmlJs(r.seats_badge || '1/3 Üye');
+            var codeCell = (rawCode && rawCode !== '—')
+              ? ('<span style="font-family:monospace; font-weight:800; color:#D97706;">' + bCodeSafe + '</span> <span style="font-size:11px; color:var(--text-muted);">(' + bSeatsSafe + ')</span>')
+              : ('<span style="color:var(--text-muted);">— (' + bSeatsSafe + ')</span>');
 
+            var slpCntVal = Number(r.sleep_logs_count || 0);
+            var rtnCntVal = Number(r.routine_logs_count || 0);
+            var liveSlpDot = r.active_sleep_actor ? (' <span title="Şu An Uyuyor (' + escapeHtmlJs(r.active_sleep_actor) + ')">💤</span>') : '';
+
+            var ageDaysVal = Number(r.age_days || 0);
             htmlOut += '<tr class="baby-directory-row" ' +
-              'data-platform="' + escapeHtmlJs(rPlat) + '" ' +
+              'data-row-num="' + idx + '" ' +
+              'data-baby-name="' + bNameSafe + '" ' +
+              'data-birth-date="' + bBdateSafe + '" ' +
+              'data-birth-sort="' + (-ageDaysVal) + '" ' +
+              'data-age-days="' + ageDaysVal + '" ' +
+              'data-age-bucket="' + bBucketSafe + '" ' +
+              'data-gender="' + bGenderRaw + '" ' +
               'data-account-status="' + escapeHtmlJs(accSt) + '" ' +
+              'data-is-active="' + (isAccAct ? '1' : '0') + '" ' +
+              'data-status-rank="' + statusRank + '" ' +
               'data-days-until-purge="' + daysRemInt + '" ' +
+              'data-invite-code="' + bCodeSafe + '" ' +
+              'data-primary-user="' + pNameSafe + '" ' +
+              'data-extra1-user="' + e1NameSafe + '" ' +
+              'data-extra2-user="' + e2NameSafe + '" ' +
               'data-multi="' + (isMulti ? '1' : '0') + '" ' +
               'data-slot1="' + (e1U.connected ? '1' : '0') + '" ' +
               'data-slot2="' + (e2U.connected ? '1' : '0') + '" ' +
-              'data-age-bucket="' + escapeHtmlJs(r.age_bucket || '') + '" ' +
-              'data-age-days="' + Number(r.age_days || 0) + '" ' +
+              'data-sleep-count="' + slpCntVal + '" ' +
+              'data-routine-count="' + rtnCntVal + '" ' +
               'data-vip="' + (isAccAct ? '1' : '0') + '" ' +
               'data-active="' + (totAct > 0 ? '1' : '0') + '" ' +
               'data-sleeping="' + (r.active_sleep_actor ? '1' : '0') + '" ' +
               'data-activity-count="' + totAct + '" ' +
+              'data-platform="' + escapeHtmlJs(rPlat) + '" ' +
               'data-last-epoch="' + Number(r.last_active_epoch || 0) + '" ' +
               'data-created-epoch="' + Number(r.created_epoch || 0) + '" ' +
-              'style="' + (isAccAct ? 'background:rgba(16,185,129,0.05);' : 'background:rgba(var(--stage-5-rgb),0.04);') + '">' +
-              '<td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">#' + idx + '</td>' +
-              '<td>' +
-                '<div style="font-weight:800; color:var(--text-primary); font-size:13px;">👶 ' + escapeHtmlJs(r.baby_name || 'Bebeğim') + '</div>' +
-                '<div style="font-size:11.5px; color:var(--text-secondary); font-weight:600; margin-top:2px;">🎂 ' + escapeHtmlJs(r.birth_date_str || '—') + ' • <strong>' + escapeHtmlJs(r.age_label || '—') + '</strong></div>' +
-                '<div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-top:4px;">' +
-                  '<span class="kpi-micro-chip">' + escapeHtmlJs(r.gender_label || '👶 Bebek') + '</span>' +
-                  '<span class="kpi-micro-chip">' + escapeHtmlJs(r.age_bucket || '') + '</span>' + premChip +
-                '</div>' +
-              '</td>' +
-              '<td>' +
-                '<div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
-                  statusBadge +
-                  '<span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px;">👨‍👩‍👧 ' + escapeHtmlJs(r.seats_badge || '1/3 Üye') + '</span>' +
-                '</div>' +
-                retentionLine +
-                '<div style="font-family:monospace; font-weight:800; font-size:11.5px; color:#D97706; letter-spacing:0.5px; margin-top:3px;">🔑 Kod: ' + escapeHtmlJs(r.invite_code || '—') + ' <span style="font-family:inherit; font-weight:600; color:var(--text-muted);">(' + reasonSafe + ')</span></div>' +
-              '</td>' +
+              'style="' + (isAccAct ? 'background:rgba(16,185,129,0.04);' : 'background:rgba(var(--stage-5-rgb),0.03);') + '">' +
+              '<td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">' + idx + '</td>' +
+              '<td style="font-weight:800; color:var(--text-primary);">' + bNameSafe + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums; color:var(--text-secondary);">' + bBdateSafe + '</td>' +
+              '<td style="font-weight:700; color:var(--text-primary);" title="' + bBucketSafe + '">' + bAgeSafe + '</td>' +
+              '<td>' + bGenderSafe + '</td>' +
+              '<td>' + statusBadge + '</td>' +
+              '<td>' + planCell + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums;">' + retentionCell + '</td>' +
+              '<td>' + codeCell + '</td>' +
               '<td>' + pCell + '</td>' +
               '<td>' + e1Cell + '</td>' +
               '<td>' + e2Cell + '</td>' +
-              '<td style="font-variant-numeric:tabular-nums;">' +
-                '<div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
-                  '<span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">🌙 ' + Number(r.sleep_logs_count || 0) + ' Uyku</span>' +
-                  '<span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">🍼 ' + Number(r.routine_logs_count || 0) + ' Rutin</span>' +
-                '</div>' +
-                '<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">💉 ' + Number(r.vaccines_count || 0) + ' Aşı • ⚡ ' + Number(r.leaps_count || 0) + ' Atak</div>' +
-                liveSlp +
-              '</td>' +
-              '<td style="font-variant-numeric:tabular-nums;">' +
-                '<div>' + platBadge + ' <span style="font-size:11px; color:var(--text-muted); font-weight:700;">' + escapeHtmlJs(r.country || 'TR') + verChip + '</span></div>' +
-                '<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">⚡ Son: <strong>' + escapeHtmlJs(r.last_active_tr || '—') + '</strong></div>' +
-                '<div style="font-size:10.5px; color:var(--text-muted);">📅 Kayıt: ' + escapeHtmlJs(r.created_at_tr || '—') + '</div>' +
-              '</td>' +
+              '<td style="font-weight:800; color:#059669; font-variant-numeric:tabular-nums;">' + slpCntVal + liveSlpDot + '</td>' +
+              '<td style="font-weight:800; color:#2563EB; font-variant-numeric:tabular-nums;">' + rtnCntVal + '</td>' +
+              '<td>' + platBadge + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums; color:var(--text-secondary); font-weight:600;" title="Kayıt Tarihi: ' + escapeHtmlJs(r.created_at_tr || '—') + '">' + escapeHtmlJs(r.last_active_tr || '—') + '</td>' +
             '</tr>';
           }}
           tbody.innerHTML = htmlOut;

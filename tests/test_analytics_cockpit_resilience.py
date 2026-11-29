@@ -2273,6 +2273,29 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdFamilyTypeSelect"' in dash_html
     assert 'id="bfdAgeBucketSelect"' in dash_html
     assert 'id="bfdSortSelect"' in dash_html
+    # v4.58.20: 16 atomik tekil sütun başlığı, sıralama (toggleBfdColumnSort) ve sütun altı filtre kontrolleri
+    assert "toggleBfdColumnSort('data-baby-name', 'text')" in dash_html
+    assert "toggleBfdColumnSort('data-birth-sort', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-is-active', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-status-rank', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-days-until-purge', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-platform', 'text')" in dash_html
+    assert "toggleBfdColumnSort('data-last-epoch', 'num')" in dash_html
+    assert 'id="bfdColFilter_babyName"' in dash_html
+    assert 'id="bfdColFilter_birthDate"' in dash_html
+    assert 'id="bfdColFilter_ageBucket"' in dash_html
+    assert 'id="bfdColFilter_gender"' in dash_html
+    assert 'id="bfdColFilter_accountStatus"' in dash_html
+    assert 'id="bfdColFilter_planReason"' in dash_html
+    assert 'id="bfdColFilter_retention"' in dash_html
+    assert 'id="bfdColFilter_inviteCode"' in dash_html
+    assert 'id="bfdColFilter_primaryUser"' in dash_html
+    assert 'id="bfdColFilter_extra1"' in dash_html
+    assert 'id="bfdColFilter_extra2"' in dash_html
+    assert 'id="bfdColFilter_sleep"' in dash_html
+    assert 'id="bfdColFilter_routine"' in dash_html
+    assert 'id="bfdColFilter_platform"' in dash_html
+    assert 'id="bfdColFilter_lastSeen"' in dash_html
 
 
 

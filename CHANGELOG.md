@@ -2,6 +2,16 @@
  
 Tüm önemli değişiklikler bu dosyada belgelenecektir.
 
+## [4.58.20-cockpit-users-16col-datagrid-and-compact-kpi] - 2026-11-29 (Railway Canlı Yayın — Kurucu Kokpiti `👨‍👩‍👧 6. Kullanıcılar & Aileler` (`#tabPane_tab7` / `/admin/users`) Sekmesinde Hücre İçi Kalabalığın Kaldırılarak Her Bilgi İçin Ayrı Tekil Sütun [`16 Atomik Sütun`: `#`, `Bebek Adı`, `Doğum Tarihi`, `Yaş`, `Cinsiyet`, `🛡️ Aktif / Pasif`, `👑 Paket / Neden`, `⏳ 30G Kalan Süre`, `Aile Kodu`, `Ana Kullanıcı (Anne)`, `1. Ek Kullanıcı`, `2. Ek Kullanıcı`, `Uyku`, `Rutin`, `Platform`, `Son Görülme`], Her Sütun Başlığı (`<th>`) Üzerinden Tıklayarak Sıralama (`▲/▼`) + Sütun Altı Doğrudan Filtreleme (`bfdColFilter_*`) ve Ekrana Tam Sığan 4'lü Kompakt Üst KPI Kartları • 🟢 Yeni Native EAS Build Gerekmez)
+### 📊👨‍👩‍👧 Kurucu Kokpiti 6. Sekme 16 Sütunlu DataGrid Mimarisi, Sütun Başlığı Sıralama/Filtreleme & 4'lü Kompakt KPI Kartları (`app/api/v1/endpoints/analytics.py`, `tests/test_analytics_cockpit_resilience.py`)
+1. **Konsensüs & Doğrulama (`AGENTS.md §5.1–§5.2`):**
+   - **Claude Code CLI (`task-1153` & şema doğrulaması — `VERDICT: PASS`)** gerçek terminal çıktısıyla doğrulandı (`18/18 pytest PASS`, `node --check` 0 hata).
+2. **Ekrana Tam Sığan 4'lü Kompakt Üst KPI Kartları & Görünür Durum Filtre Çubuğu:**
+   - `#tabPane_tab7 .kpi-grid` masaüstünde `repeat(4, minmax(0, 1fr))` (mobilde `2×2`) ve `.big-num` `clamp(17px, 1.45vw, 22px)` + `white-space: normal` yapılarak 4. karttaki `🟢 X Aktif / 🔴 Y Pasif` taşması giderildi; `#babyDirectoryFilterBar` (`display: flex !important`) görünür hale getirildi.
+3. **Her Bilgi İçin Ayrı Tekil Sütun (`16 Atomik Sütun`) + Sütun Başlığı Sıralama (`▲/▼`) & Sütun Altı Filtreleme:**
+   - Hücre içine birden fazla bilgi yığmak yerine tablo 16 tek-satırlık atomik sütuna ayrıldı; `🛡️ Aktif / Pasif` durumu kendi bağımsız sütununa (`🟢 Aktif` / `🔴 Pasif`) alındı.
+   - `<thead>` 2 satırlı DataGrid yapısına geçirildi: 1. satırda her sütun başlığına tıklayarak artan/azalan sıralama (`toggleBfdColumnSort` + `▲/▼`), 2. satırda her sütun başlığının altında o sütuna özel `input` / `select` filtreleri (`bfdColFilter_*`) eklendi.
+
 ## [4.58.19-cockpit-users-kpi-filters-and-30d-passive-data-purge] - 2026-11-29 (Railway Canlı Yayın — Kurucu Kokpiti `👨‍👩‍👧 6. Kullanıcılar & Aileler` (`#tabPane_tab7` / `/admin/users`) Sekmesinde Üstte 4 Ana Demografik & Hesap Durumu KPI Kartı [`👶 Kaç Bebek`, `👩‍🍼 Kaç Anne & Ek Kullanıcı`, `🏠 Kaç Aile`, `🛡️ Aktif vs Pasif • 30G Kuralı`], Hard-Paywall `Aktif / Pasif (Aboneliği Biten vs Ödeme Yapmayan)` Sınıflandırması, Çok Boyutlu Filtreleme & Sıralama Çubuğu, Filtreli `/api/v1/analytics/export-users.csv`, CQRS + Fail-Closed Korumalı Standart 30 Günlük Otomatik Pasif Veri Silme Motoru [`purge_expired_passive_baby_data` & `POST /api/v1/analytics/purge-expired-passive` — `SubscriberLedger` %100 Korunur] ve Uygulama İçi Abonelik İptal/Yenileme Ekranında `TR / EN / DE` 30 Gün Veri Silinme Uyarısı • 🟢 Yeni Native EAS Build Gerekmez)
 ### 👨‍👩‍👧🛡️ Kurucu Kokpiti 6. Sekme Üst KPI Kartları, Hard-Paywall Aktif/Pasif Sınıflandırması, Çok Boyutlu Filtreleme & 30 Günlük Otomatik Pasif Veri Silme Motoru (`app/api/v1/endpoints/analytics.py`, `public/app.html`, `mobile/features/webview/offlineHtml.generated.ts`, `tests/test_analytics_cockpit_resilience.py`)
 1. **Seviye 2 3'lü Gerçek CLI Konsensüsü (`AGENTS.md §5.1–§5.2`):**
