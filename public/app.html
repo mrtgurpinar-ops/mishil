@@ -18613,6 +18613,9 @@
       window.__MISHIL_STORE_PRICES__ = prices;
     }
     const dp = getDynamicPricingState(window.__MISHIL_STORE_PRICES__ || {});
+    if (typeof window.__flushPendingAbTelemetrySignals === 'function') {
+      window.__flushPendingAbTelemetrySignals();
+    }
     const paidVipNow = isPaidOrVerifiedVip();
     const introPct = dp.introDiscountPct || 67;
 
@@ -24815,6 +24818,38 @@
         devUid = 'msl_' + Math.random().toString(36).slice(2, 11) + '_' + Date.now().toString(36);
         localStorage.setItem('mishil_device_uid', devUid);
       }
+      window.__pendingAbTelemetryEvents = [];
+      function _isStoreAbCohortResolved() {
+        var _sp = window.__MISHIL_STORE_PRICES__;
+        if (!_sp || typeof _sp !== 'object') return !(window.ReactNativeWebView || window.__MISHIL_APP__);
+        return Boolean(_sp.abVariant || _sp.introOfferType || _sp.introMonthlyPrice !== undefined || _sp.monthlyIntroPrice !== undefined);
+      }
+      function _resolveAbEventPrefix() {
+        var _sp = window.__MISHIL_STORE_PRICES__ || {};
+        var _dp = (typeof getDynamicPricingState === 'function') ? getDynamicPricingState(_sp) : null;
+        if (_sp.abVariant === 'group_b' || (_dp && _dp.isFreeTrialIntro)) return 'ab_b_';
+        return 'ab_a_';
+      }
+      function _emitAbPrefixedSignal(rawEvt) {
+        var _duid = localStorage.getItem('mishil_device_uid') || devUid || 'msl_anon';
+        var _ua = (navigator.userAgent || '').toLowerCase();
+        var _os = _ua.indexOf('android') > -1 ? 'android' : (/iphone|ipad|ipod/.test(_ua) ? 'ios' : 'desktop');
+        var _plat = !!(window.ReactNativeWebView || window.__MISHIL_APP__) ? (_os + '_native') : 'web_pwa';
+        var _abPrefix = _resolveAbEventPrefix();
+        var _abEvt = _abPrefix + (rawEvt === 'paywall_cta_clicked' ? 'paywall_cta' : rawEvt);
+        fetch(apiBase + '/api/v1/analytics/app-open-signal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device_uid: _duid, event_type: _abEvt, os_family: _os, platform: _plat, app_version: _activeAppVer })
+        }).catch(function() {});
+      }
+      window.__flushPendingAbTelemetrySignals = function() {
+        if (!_isStoreAbCohortResolved()) return;
+        while (window.__pendingAbTelemetryEvents && window.__pendingAbTelemetryEvents.length > 0) {
+          var _queuedEvt = window.__pendingAbTelemetryEvents.shift();
+          _emitAbPrefixedSignal(_queuedEvt);
+        }
+      };
       window.sendMishilAnalyticsSignal = function(evtType) {
         try {
           var _duid = localStorage.getItem('mishil_device_uid') || devUid || 'msl_anon';
@@ -24827,19 +24862,14 @@
             body: JSON.stringify({ device_uid: _duid, event_type: evtType, os_family: _os, platform: _plat, app_version: _activeAppVer })
           }).catch(function() {});
           if (evtType === 'paywall_viewed' || evtType === 'paywall_cta_clicked' || evtType === 'purchase_cancelled' || evtType === 'vip_started') {
-            var _dp = (typeof getDynamicPricingState === 'function') ? getDynamicPricingState() : null;
-            var _abPrefix = (_dp && _dp.isFreeTrialIntro) ? 'ab_b_' : 'ab_a_';
-            var _abEvt = _abPrefix + (evtType === 'paywall_cta_clicked' ? 'paywall_cta' : evtType);
-            fetch(apiBase + '/api/v1/analytics/app-open-signal', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ device_uid: _duid, event_type: _abEvt, os_family: _os, platform: _plat, app_version: _activeAppVer })
-            }).catch(function() {});
+            if (_isStoreAbCohortResolved()) {
+              _emitAbPrefixedSignal(evtType);
+            } else {
+              window.__pendingAbTelemetryEvents.push(evtType);
+            }
           } else if (String(evtType || '').indexOf('onboarding_step_viewed_') === 0 && !window.__mishilAbOnbCohortTagged) {
-            var _sp = window.__MISHIL_STORE_PRICES__;
-            if (_sp && (_sp.introOfferType || _sp.monthlyIntroPrice !== undefined)) {
-              var _dpOnb = (typeof getDynamicPricingState === 'function') ? getDynamicPricingState() : null;
-              var _abOnbEvt = (_dpOnb && _dpOnb.isFreeTrialIntro) ? 'ab_b_onb_cohort' : 'ab_a_onb_cohort';
+            if (_isStoreAbCohortResolved()) {
+              var _abOnbEvt = (_resolveAbEventPrefix() === 'ab_b_') ? 'ab_b_onb_cohort' : 'ab_a_onb_cohort';
               window.__mishilAbOnbCohortTagged = true;
               fetch(apiBase + '/api/v1/analytics/app-open-signal', {
                 method: 'POST',
