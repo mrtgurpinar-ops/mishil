@@ -736,6 +736,190 @@ export async function cancelAllCareNotifications(): Promise<void> {
 }
 
 export const STORAGE_KEY_CAMPAIGN_PUSH_PREFIX = '@mishil_campaign_push_done_';
+export const STORAGE_KEY_CAMPAIGN_TAP_PREFIX = '@mishil_campaign_tap_handled_';
+export const CAMPAIGN_NOTIFICATION_CHANNEL_ID = 'mishil-campaign-alerts';
+
+export type CampaignCtaAction = 'family_invite' | 'satisfaction_vote' | 'dismiss_only';
+
+let isNotificationHandlerConfigured = false;
+let isAndroidCampaignChannelConfigured = false;
+let inFlightAndroidChannelPromise: Promise<boolean> | null = null;
+const inFlightCampaignPushIds = new Set<string>();
+const inMemoryHandledCampaignTapKeys = new Set<string>();
+const inFlightCampaignTapKeys = new Set<string>();
+
+export function normalizeCampaignCtaAction(raw?: string | null): CampaignCtaAction {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'family_invite' || clean === 'dismiss_only' || clean === 'satisfaction_vote') {
+    return clean;
+  }
+  return 'satisfaction_vote';
+}
+
+export function extractCampaignTapFromResponse(response: any): {
+  dedupKey: string;
+  pulseId: string;
+  ctaAction: CampaignCtaAction;
+} | null {
+  try {
+    const req = response?.notification?.request;
+    const data = req?.content?.data;
+    if (!data || data.isMishilCampaignNotification !== true) return null;
+    const pulseId = String(data.pulseId || '').trim();
+    if (!pulseId) return null;
+    const notifId = String(req?.identifier || '').trim();
+    const actionId = String(response?.actionIdentifier || 'default').trim();
+    const dedupKey = notifId ? `${pulseId}_${notifId}_${actionId}` : pulseId;
+    return {
+      dedupKey,
+      pulseId,
+      ctaAction: normalizeCampaignCtaAction(data.ctaAction || data.cta_action),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Kampanya bildirimi tıklamasının daha önce işlenip işlenmediğini senkron in-flight kilidi +
+ * AsyncStorage kontrolüyle doğrular. Not: Kalıcı AsyncStorage kaydını hemen YAZMAZ;
+ * yalnızca WebView ACK (`CAMPAIGN_TAP_ACK`) döndüğünde `markCampaignNotificationTapAcked` ile yazılır.
+ */
+export async function claimCampaignNotificationTapIfUnhandled(response: any): Promise<{
+  shouldHandle: boolean;
+  dedupKey?: string;
+  pulseId?: string;
+  ctaAction?: CampaignCtaAction;
+  reason?: string;
+}> {
+  const parsed = extractCampaignTapFromResponse(response);
+  if (!parsed) {
+    return { shouldHandle: false, reason: 'not_campaign_notification' };
+  }
+  const { dedupKey, pulseId, ctaAction } = parsed;
+  if (
+    inMemoryHandledCampaignTapKeys.has(dedupKey) ||
+    inMemoryHandledCampaignTapKeys.has(pulseId) ||
+    inFlightCampaignTapKeys.has(dedupKey) ||
+    inFlightCampaignTapKeys.has(pulseId)
+  ) {
+    return { shouldHandle: false, dedupKey, pulseId, ctaAction, reason: 'duplicate_in_memory' };
+  }
+  inFlightCampaignTapKeys.add(dedupKey);
+  inFlightCampaignTapKeys.add(pulseId);
+  try {
+    const [byKey, byPulse] = await Promise.all([
+      AsyncStorage.getItem(`${STORAGE_KEY_CAMPAIGN_TAP_PREFIX}${dedupKey}`),
+      AsyncStorage.getItem(`${STORAGE_KEY_CAMPAIGN_TAP_PREFIX}${pulseId}`),
+    ]);
+    if (byKey === '1' || byPulse === '1') {
+      inMemoryHandledCampaignTapKeys.add(dedupKey);
+      inMemoryHandledCampaignTapKeys.add(pulseId);
+      return { shouldHandle: false, dedupKey, pulseId, ctaAction, reason: 'already_persisted' };
+    }
+    inMemoryHandledCampaignTapKeys.add(dedupKey);
+    inMemoryHandledCampaignTapKeys.add(pulseId);
+    return { shouldHandle: true, dedupKey, pulseId, ctaAction };
+  } catch {
+    inMemoryHandledCampaignTapKeys.add(dedupKey);
+    inMemoryHandledCampaignTapKeys.add(pulseId);
+    return { shouldHandle: true, dedupKey, pulseId, ctaAction };
+  } finally {
+    inFlightCampaignTapKeys.delete(dedupKey);
+    inFlightCampaignTapKeys.delete(pulseId);
+  }
+}
+
+export async function markCampaignNotificationTapAcked(
+  pulseId: string,
+  dedupKey?: string
+): Promise<void> {
+  const cleanPulse = String(pulseId || '').trim();
+  const cleanKey = String(dedupKey || cleanPulse).trim();
+  if (!cleanPulse) return;
+  inMemoryHandledCampaignTapKeys.add(cleanPulse);
+  if (cleanKey) inMemoryHandledCampaignTapKeys.add(cleanKey);
+  try {
+    await AsyncStorage.setItem(`${STORAGE_KEY_CAMPAIGN_TAP_PREFIX}${cleanPulse}`, '1');
+    if (cleanKey && cleanKey !== cleanPulse) {
+      await AsyncStorage.setItem(`${STORAGE_KEY_CAMPAIGN_TAP_PREFIX}${cleanKey}`, '1');
+    }
+  } catch {}
+  try {
+    if (typeof (Notifications as any).clearLastNotificationResponseAsync === 'function') {
+      await (Notifications as any).clearLastNotificationResponseAsync();
+    }
+  } catch {}
+}
+
+/**
+ * Uygulama ön plandayken (foreground) gelen bildirimlerin iOS ve Android'de
+ * üstten sesli heads-up banner olarak düşmesini sağlar.
+ * Not: Birim testlerde expo-notifications mock'u `{}` olabildiği için typeof guard kullanılır.
+ */
+export function ensureCampaignNotificationHandlerConfigured(): boolean {
+  if (Platform.OS === 'web') return false;
+  if (isNotificationHandlerConfigured) return true;
+  try {
+    if (typeof Notifications.setNotificationHandler === 'function') {
+      Notifications.setNotificationHandler({
+        handleNotification: async () => ({
+          shouldShowAlert: true,
+          shouldShowBanner: true,
+          shouldShowList: true,
+          shouldPlaySound: true,
+          shouldSetBadge: false,
+        }),
+      });
+      isNotificationHandlerConfigured = true;
+      return true;
+    }
+  } catch (err) {
+    console.warn('[CareNotification] setNotificationHandler hatası:', err);
+  }
+  return false;
+}
+
+/**
+ * Android 8+ (API 26–36) için yüksek öncelikli (heads-up banner) kampanya bildirim kanalını oluşturur.
+ */
+export async function ensureAndroidCampaignChannelConfigured(): Promise<boolean> {
+  if (Platform.OS !== 'android') return false;
+  if (isAndroidCampaignChannelConfigured) return true;
+  if (inFlightAndroidChannelPromise) return inFlightAndroidChannelPromise;
+  inFlightAndroidChannelPromise = (async () => {
+    try {
+      if (typeof Notifications.setNotificationChannelAsync === 'function') {
+        const maxImp = (Notifications as any).AndroidImportance?.MAX ?? 5;
+        const pubVis = (Notifications as any).AndroidNotificationVisibility?.PUBLIC ?? 1;
+        await Notifications.setNotificationChannelAsync(CAMPAIGN_NOTIFICATION_CHANNEL_ID, {
+          name: 'Mışıl Duyuru & Kampanyalar',
+          importance: maxImp,
+          vibrationPattern: [0, 250, 250, 250],
+          sound: 'default',
+          lockscreenVisibility: pubVis,
+        });
+        isAndroidCampaignChannelConfigured = true;
+        return true;
+      }
+    } catch (err) {
+      console.warn('[CareNotification] setNotificationChannelAsync hatası:', err);
+    } finally {
+      inFlightAndroidChannelPromise = null;
+    }
+    return false;
+  })();
+  return inFlightAndroidChannelPromise;
+}
+
+export function __resetCampaignNotificationEngineForTests(): void {
+  isNotificationHandlerConfigured = false;
+  isAndroidCampaignChannelConfigured = false;
+  inFlightAndroidChannelPromise = null;
+  inFlightCampaignPushIds.clear();
+  inMemoryHandledCampaignTapKeys.clear();
+  inFlightCampaignTapKeys.clear();
+}
 
 /**
  * Kurucu Kokpitinden ('push' veya 'popup_and_push' kategorisiyle) gönderilen
@@ -745,6 +929,7 @@ export async function triggerImmediateCampaignNotification(params: {
   pulseId: string;
   title: string;
   body: string;
+  ctaAction?: CampaignCtaAction | string;
 }): Promise<{ triggered: boolean; reason?: string }> {
   if (Platform.OS === 'web') {
     return { triggered: false, reason: 'web_platform' };
@@ -752,11 +937,17 @@ export async function triggerImmediateCampaignNotification(params: {
   const cleanId = String(params?.pulseId || '').trim();
   const cleanTitle = String(params?.title || 'Mışıl Baby').trim();
   const cleanBody = String(params?.body || '').trim();
+  const cleanCta = normalizeCampaignCtaAction(params?.ctaAction);
   if (!cleanId) {
     return { triggered: false, reason: 'missing_pulse_id' };
   }
+  if (inFlightCampaignPushIds.has(cleanId)) {
+    return { triggered: false, reason: 'already_triggered' };
+  }
+  inFlightCampaignPushIds.add(cleanId);
   const dedupKey = `${STORAGE_KEY_CAMPAIGN_PUSH_PREFIX}${cleanId}`;
   try {
+    ensureCampaignNotificationHandlerConfigured();
     const alreadyDone = await AsyncStorage.getItem(dedupKey);
     if (alreadyDone === '1') {
       return { triggered: false, reason: 'already_triggered' };
@@ -770,16 +961,24 @@ export async function triggerImmediateCampaignNotification(params: {
     if (finalStatus !== 'granted') {
       return { triggered: false, reason: 'permission_denied' };
     }
-    await Notifications.scheduleNotificationAsync({
-      content: {
-        title: cleanTitle,
-        body: cleanBody,
-        sound: true,
-        data: {
-          isMishilCampaignNotification: true,
-          pulseId: cleanId,
-        },
+    if (Platform.OS === 'android') {
+      await ensureAndroidCampaignChannelConfigured();
+    }
+    const contentPayload: Record<string, any> = {
+      title: cleanTitle,
+      body: cleanBody,
+      sound: true,
+      data: {
+        isMishilCampaignNotification: true,
+        pulseId: cleanId,
+        ctaAction: cleanCta,
       },
+    };
+    if (Platform.OS === 'android') {
+      contentPayload.channelId = CAMPAIGN_NOTIFICATION_CHANNEL_ID;
+    }
+    await Notifications.scheduleNotificationAsync({
+      content: contentPayload as any,
       trigger: null,
     });
     await AsyncStorage.setItem(dedupKey, '1');
@@ -787,6 +986,8 @@ export async function triggerImmediateCampaignNotification(params: {
   } catch (err) {
     console.warn('[CareNotification] triggerImmediateCampaignNotification hatası:', err);
     return { triggered: false, reason: 'schedule_error' };
+  } finally {
+    inFlightCampaignPushIds.delete(cleanId);
   }
 }
 

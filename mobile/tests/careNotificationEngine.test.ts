@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const ts = require('typescript');
 
-function loadCareNotificationEngine() {
+function loadCareNotificationEngine(overrides = {}) {
   const filePath = path.resolve(__dirname, '../features/notifications/careNotificationEngine.ts');
   const source = fs.readFileSync(filePath, 'utf8');
   const transpiled = ts.transpileModule(source, {
@@ -14,9 +14,12 @@ function loadCareNotificationEngine() {
   });
   const mod = { exports: {} };
   const customRequire = (id) => {
-    if (id === 'expo-notifications') return {};
-    if (id === 'react-native') return { Platform: { OS: 'ios' } };
-    if (id === '@react-native-async-storage/async-storage') return { getItem: async () => null, setItem: async () => {} };
+    if (id === 'expo-notifications') return overrides.notifications || {};
+    if (id === 'react-native') return { Platform: { OS: overrides.platformOS || 'ios' } };
+    if (id === '@react-native-async-storage/async-storage') {
+      const storageImpl = overrides.asyncStorage || { getItem: async () => null, setItem: async () => {} };
+      return { __esModule: true, default: storageImpl, ...storageImpl };
+    }
     return require(id);
   };
   const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', transpiled.outputText);
@@ -264,5 +267,169 @@ describe('CareNotificationEngine Unit Tests', () => {
     expect(planWithSuppression.some((i) => i.type === 'VACCINE' && i.id.includes('2m'))).toBe(false);
     // 3) smart_4d modunda 14 günde maksimum 10 bildirim planlanmalı (her 3. gün dinlenme)
     expect(planWithSuppression.length).toBeLessThanOrEqual(10);
+  });
+
+  it('should configure foreground handler, Android high-importance channel, and deduplicate campaign push notifications', async () => {
+    const store = new Map();
+    const scheduledCalls = [];
+    const channelCalls = [];
+    let handlerConfig = null;
+
+    const engineAndroid = loadCareNotificationEngine({
+      platformOS: 'android',
+      asyncStorage: {
+        getItem: async (k) => (store.has(k) ? store.get(k) : null),
+        setItem: async (k, v) => { store.set(k, v); },
+      },
+      notifications: {
+        AndroidImportance: { MAX: 5, HIGH: 4 },
+        AndroidNotificationVisibility: { PUBLIC: 1 },
+        setNotificationHandler: (cfg) => { handlerConfig = cfg; },
+        setNotificationChannelAsync: async (id, opts) => { channelCalls.push({ id, opts }); },
+        getPermissionsAsync: async () => ({ status: 'granted' }),
+        requestPermissionsAsync: async () => ({ status: 'granted' }),
+        scheduleNotificationAsync: async (req) => { scheduledCalls.push(req); return 'notif_1'; },
+      },
+    });
+
+    const res1 = await engineAndroid.triggerImmediateCampaignNotification({
+      pulseId: 'pulse_test_77',
+      title: '👑 Kurucu VIP Aile Hediyesi',
+      body: '2 kişilik ortak aile takip hakkınız tanımlandı.',
+      ctaAction: 'family_invite',
+    });
+
+    expect(res1.triggered).toBe(true);
+    expect(handlerConfig).not.toBeNull();
+    const fgBehavior = await handlerConfig.handleNotification();
+    expect(fgBehavior.shouldShowBanner).toBe(true);
+    expect(fgBehavior.shouldShowList).toBe(true);
+    expect(fgBehavior.shouldPlaySound).toBe(true);
+    expect(fgBehavior.shouldSetBadge).toBe(false);
+
+    expect(channelCalls.length).toBe(1);
+    expect(channelCalls[0].id).toBe('mishil-campaign-alerts');
+    expect(channelCalls[0].opts.importance).toBe(5);
+
+    expect(scheduledCalls.length).toBe(1);
+    expect(scheduledCalls[0].trigger).toBeNull();
+    expect(scheduledCalls[0].content.channelId).toBe('mishil-campaign-alerts');
+    expect(scheduledCalls[0].content.data).toEqual({
+      isMishilCampaignNotification: true,
+      pulseId: 'pulse_test_77',
+      ctaAction: 'family_invite',
+    });
+
+    // Aynı pulseId ile ikinci çağrı tekilleştirilmeli (already_triggered)
+    const res2 = await engineAndroid.triggerImmediateCampaignNotification({
+      pulseId: 'pulse_test_77',
+      title: '👑 Kurucu VIP Aile Hediyesi',
+      body: '2 kişilik ortak aile takip hakkınız tanımlandı.',
+      ctaAction: 'family_invite',
+    });
+    expect(res2.triggered).toBe(false);
+    expect(res2.reason).toBe('already_triggered');
+    expect(scheduledCalls.length).toBe(1);
+
+    // Eşzamanlı (concurrent) iki çağrı geldiğinde inFlightCampaignPushIds kilidi ikincisini await öncesinde elemeli
+    const [conc1, conc2] = await Promise.all([
+      engineAndroid.triggerImmediateCampaignNotification({
+        pulseId: 'pulse_concurrent_99',
+        title: 'Eşzamanlı Test',
+        body: 'Gövde',
+        ctaAction: 'dismiss_only',
+      }),
+      engineAndroid.triggerImmediateCampaignNotification({
+        pulseId: 'pulse_concurrent_99',
+        title: 'Eşzamanlı Test',
+        body: 'Gövde',
+        ctaAction: 'dismiss_only',
+      }),
+    ]);
+    expect(conc1.triggered).toBe(true);
+    expect(conc2.triggered).toBe(false);
+    expect(conc2.reason).toBe('already_triggered');
+    expect(scheduledCalls.length).toBe(2);
+  });
+
+  it('should deduplicate concurrent cold-start + listener notification taps and persist only upon CAMPAIGN_TAP_ACK', async () => {
+    const store = new Map();
+    let clearLastCalled = 0;
+    const engineTap = loadCareNotificationEngine({
+      platformOS: 'ios',
+      asyncStorage: {
+        getItem: async (k) => (store.has(k) ? store.get(k) : null),
+        setItem: async (k, v) => { store.set(k, v); },
+      },
+      notifications: {
+        clearLastNotificationResponseAsync: async () => { clearLastCalled += 1; },
+      },
+    });
+
+    const mockResponse = {
+      actionIdentifier: 'expo.modules.notifications.actions.DEFAULT',
+      notification: {
+        request: {
+          identifier: 'notif_id_42',
+          content: {
+            data: {
+              isMishilCampaignNotification: true,
+              pulseId: 'pulse_tap_42',
+              ctaAction: 'family_invite',
+            },
+          },
+        },
+      },
+    };
+
+    // Cold-start getLastNotificationResponseAsync ve listener aynı anda çağrıldığında yalnız biri shouldHandle=true dönmeli
+    const [claimA, claimB] = await Promise.all([
+      engineTap.claimCampaignNotificationTapIfUnhandled(mockResponse),
+      engineTap.claimCampaignNotificationTapIfUnhandled(mockResponse),
+    ]);
+    expect(claimA.shouldHandle).toBe(true);
+    expect(claimA.pulseId).toBe('pulse_tap_42');
+    expect(claimA.ctaAction).toBe('family_invite');
+    expect(claimB.shouldHandle).toBe(false);
+    expect(claimB.reason).toBe('duplicate_in_memory');
+
+    // WebView ACK gelmeden önce AsyncStorage'a henüz yazılmamış olmalı
+    expect(store.has(`@mishil_campaign_tap_handled_${claimA.dedupKey}`)).toBe(false);
+
+    // WebView CAMPAIGN_TAP_ACK gönderdiğinde kalıcı AsyncStorage ve clearLastNotificationResponseAsync çalışmalı
+    await engineTap.markCampaignNotificationTapAcked(claimA.pulseId, claimA.dedupKey);
+    expect(store.get(`@mishil_campaign_tap_handled_${claimA.dedupKey}`)).toBe('1');
+    expect(clearLastCalled).toBe(1);
+
+    // Uygulama yeniden başlatıldığında (bellek sıfırlansa bile) AsyncStorage'dan already_persisted dönmeli
+    engineTap.__resetCampaignNotificationEngineForTests();
+    const claimAfterRestart = await engineTap.claimCampaignNotificationTapIfUnhandled(mockResponse);
+    expect(claimAfterRestart.shouldHandle).toBe(false);
+    expect(claimAfterRestart.reason).toBe('already_persisted');
+  });
+
+  it('should not set Android channel on iOS and should handle permission_denied gracefully', async () => {
+    const channelCallsIos = [];
+    const scheduledCallsIos = [];
+    const engineIosDenied = loadCareNotificationEngine({
+      platformOS: 'ios',
+      notifications: {
+        setNotificationHandler: () => {},
+        setNotificationChannelAsync: async (id) => { channelCallsIos.push(id); },
+        getPermissionsAsync: async () => ({ status: 'denied' }),
+        requestPermissionsAsync: async () => ({ status: 'denied' }),
+        scheduleNotificationAsync: async (req) => { scheduledCallsIos.push(req); },
+      },
+    });
+
+    const deniedRes = await engineIosDenied.triggerImmediateCampaignNotification({
+      pulseId: 'pulse_ios_denied',
+      title: 'Başlık',
+      body: 'Mesaj',
+    });
+    expect(deniedRes.triggered).toBe(false);
+    expect(deniedRes.reason).toBe('permission_denied');
+    expect(channelCallsIos.length).toBe(0);
+    expect(scheduledCallsIos.length).toBe(0);
   });
 });

@@ -1156,6 +1156,11 @@ def create_family(
 
     db.commit()
     db.refresh(family)
+    try:
+        from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+    except Exception:
+        pass
 
     effective_token = issued_member_token or raw_token_in
     rt_token = make_realtime_token(_ensure_family_room_key(family), role=role, name=creator_name)
@@ -1266,6 +1271,11 @@ def join_family(
 
     db.commit()
     db.refresh(family)
+    try:
+        from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+    except Exception:
+        pass
 
     rt_token = make_realtime_token(family.room_key, role=role, name=member_name)
     snap = build_family_snapshot(db, family, viewer_device_uid=effective_uid)
@@ -1401,6 +1411,11 @@ def sync_family_bidirectional(
     room_key = _ensure_family_room_key(family)
     db.commit()
     db.refresh(family)
+    try:
+        from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+    except Exception:
+        pass
 
     if payload.routines or payload.checked_vaccines is not None or payload.active_sleep_start_iso != "__UNCHANGED__":
         _notify_relay_best_effort(
@@ -1671,6 +1686,11 @@ def delete_family_membership(
             db.delete(b)
         db.delete(family)
         db.commit()
+        try:
+            from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+            invalidate_analytics_summary_cache(mark_reconcile=False)
+        except Exception:
+            pass
         return {"success": True, "status": "family_and_baby_purged"}
 
     # Transfer VIP / ownership cleanly if needed, otherwise remove only this member's record & whispers
@@ -1687,4 +1707,9 @@ def delete_family_membership(
 
     db.delete(member)
     db.commit()
+    try:
+        from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+    except Exception:
+        pass
     return {"success": True, "status": "member_removed", "remaining_members": len(remaining_others)}

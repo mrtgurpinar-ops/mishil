@@ -16,6 +16,7 @@ import {
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
 import * as Haptics from 'expo-haptics';
 import * as ExpoLinking from 'expo-linking';
+import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { initRevenueCat, purchasePackage, restorePurchases, getOfferings, getCachedOrFetchOfferings, invalidateOfferingsCache, hasActiveEntitlement, PRO_ENTITLEMENT_ID } from '../features/subscription/revenuecat';
@@ -29,6 +30,12 @@ import {
   getStoredNotificationSettings,
   saveStoredNotificationSettings,
   triggerImmediateCampaignNotification,
+  ensureCampaignNotificationHandlerConfigured,
+  ensureAndroidCampaignChannelConfigured,
+  claimCampaignNotificationTapIfUnhandled,
+  markCampaignNotificationTapAcked,
+  normalizeCampaignCtaAction,
+  CampaignCtaAction,
   normalizeCareLang,
   CareLang,
 } from '../features/notifications/careNotificationEngine';
@@ -89,6 +96,7 @@ const INJECT_APP_META = `
   window.MishilNative.liveSleepBridge = true;
   window.MishilNative.nursingLockScreenV2 = true;
   window.MishilNative.introEligibilityBridge = true;
+  window.MishilNative.campaignPushBridge = true;
   true;
 `;
 
@@ -132,6 +140,7 @@ export default function MishilUnifiedWebView() {
   const statusRef = useRef<Status>('loading');
   const pendingSleepDeepLinkRef = useRef(false);
   const pendingInviteCodeRef = useRef<string | null>(null);
+  const pendingCampaignTapQueueRef = useRef<Array<{ pulseId: string; ctaAction: CampaignCtaAction; dedupKey: string }>>([]);
 
   const isPurchaseLockActive = useCallback(() => {
     if (!isPurchaseInProgressRef.current) return false;
@@ -174,8 +183,12 @@ export default function MishilUnifiedWebView() {
     if (reconnectTimer.current) { clearInterval(reconnectTimer.current); reconnectTimer.current = null; }
   };
 
-  // RevenueCat başlatma + native ses motoru temizliği
+  // RevenueCat başlatma + kampanya bildirim işleyicisi + native ses motoru temizliği
   useEffect(() => {
+    ensureCampaignNotificationHandlerConfigured();
+    if (Platform.OS === 'android') {
+      void ensureAndroidCampaignChannelConfigured();
+    }
     initRevenueCat().catch(() => {});
     void nativeLiveSleep.reconcileNativeLiveSleepOnLaunch();
     return () => {
@@ -300,6 +313,80 @@ export default function MishilUnifiedWebView() {
       rnSub.remove();
     };
   }, [focusSleepViewInWebView]);
+
+  const dispatchCampaignTapToWebView = useCallback((pulseId: string, ctaAction: CampaignCtaAction | string, dedupKey?: string) => {
+    const cleanPulseId = String(pulseId || '').trim();
+    if (!cleanPulseId) return;
+    const cleanCta = normalizeCampaignCtaAction(ctaAction);
+    const cleanDedupKey = String(dedupKey || cleanPulseId).trim();
+    webviewRef.current?.injectJavaScript(`
+      (function(){
+        try {
+          if (typeof window.handleNativeCampaignNotificationTap === 'function') {
+            window.handleNativeCampaignNotificationTap(${JSON.stringify(cleanPulseId)}, ${JSON.stringify(cleanCta)}, ${JSON.stringify(cleanDedupKey)});
+          } else if (${JSON.stringify(cleanCta)} === 'family_invite' && typeof window.openFamilyQuickHub === 'function') {
+            window.openFamilyQuickHub();
+            if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+              window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'CAMPAIGN_TAP_ACK',
+                payload: { pulseId: ${JSON.stringify(cleanPulseId)}, dedupKey: ${JSON.stringify(cleanDedupKey)} }
+              }));
+            }
+          }
+        } catch (e) {}
+        true;
+      })();
+    `);
+  }, []);
+
+  // Kurucu Kokpiti kampanya push bildirimi tıklama dinleyicisi (canlı + soğuk başlangıç)
+  useEffect(() => {
+    const handleNotificationResponse = async (response: any) => {
+      try {
+        const claim = await claimCampaignNotificationTapIfUnhandled(response);
+        if (!claim.shouldHandle || !claim.pulseId || !claim.ctaAction) return;
+        const tapItem = {
+          pulseId: claim.pulseId,
+          ctaAction: claim.ctaAction,
+          dedupKey: claim.dedupKey || claim.pulseId,
+        };
+        if (statusRef.current === 'ready') {
+          dispatchCampaignTapToWebView(tapItem.pulseId, tapItem.ctaAction, tapItem.dedupKey);
+        } else {
+          if (
+            !pendingCampaignTapQueueRef.current.some(
+              (x) => x.dedupKey === tapItem.dedupKey || x.pulseId === tapItem.pulseId
+            )
+          ) {
+            pendingCampaignTapQueueRef.current.push(tapItem);
+          }
+        }
+      } catch {}
+    };
+
+    if (typeof Notifications.getLastNotificationResponseAsync === 'function') {
+      Notifications.getLastNotificationResponseAsync()
+        .then((lastResp) => {
+          if (lastResp) {
+            void handleNotificationResponse(lastResp);
+          }
+        })
+        .catch(() => {});
+    }
+
+    let sub: { remove: () => void } | null = null;
+    if (typeof Notifications.addNotificationResponseReceivedListener === 'function') {
+      sub = Notifications.addNotificationResponseReceivedListener((resp) => {
+        void handleNotificationResponse(resp);
+      });
+    }
+
+    return () => {
+      if (sub && typeof sub.remove === 'function') {
+        sub.remove();
+      }
+    };
+  }, [dispatchCampaignTapToWebView]);
 
   // Android geri tuşu — WebView geçmişinde geri git
   useEffect(() => {
@@ -664,6 +751,12 @@ export default function MishilUnifiedWebView() {
         pendingSleepDeepLinkRef.current = false;
         pendingInviteCodeRef.current = null;
         focusSleepViewInWebView(codeToApply);
+      }
+      if (pendingCampaignTapQueueRef.current.length > 0) {
+        const tapsToApply = pendingCampaignTapQueueRef.current.splice(0, pendingCampaignTapQueueRef.current.length);
+        for (const tap of tapsToApply) {
+          dispatchCampaignTapToWebView(tap.pulseId, tap.ctaAction, tap.dedupKey);
+        }
       }
     });
     webviewRef.current?.injectJavaScript(`
@@ -1059,7 +1152,17 @@ export default function MishilUnifiedWebView() {
               pulseId: String(msg.payload.pulseId || ''),
               title: String(msg.payload.title || 'Mışıl Baby'),
               body: String(msg.payload.body || ''),
+              ctaAction: msg.payload.ctaAction ? String(msg.payload.ctaAction) : undefined,
             });
+          }
+          break;
+
+        case 'CAMPAIGN_TAP_ACK':
+          if (msg.payload && typeof msg.payload === 'object') {
+            void markCampaignNotificationTapAcked(
+              String(msg.payload.pulseId || ''),
+              msg.payload.dedupKey ? String(msg.payload.dedupKey) : undefined
+            );
           }
           break;
 

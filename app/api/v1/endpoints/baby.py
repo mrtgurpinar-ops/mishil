@@ -168,6 +168,11 @@ def save_or_update_baby_profile(
 
         db.commit()
         db.refresh(baby)
+        try:
+            from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+            invalidate_analytics_summary_cache(mark_reconcile=False)
+        except Exception:
+            pass
         logger.info(f"Baby profile saved for ID={baby.id} in live database.")
 
         return BabyProfileResponse(

@@ -1895,6 +1895,124 @@ def test_notification_center_delivery_categories_and_date_sorted_history(client,
                 pass
 
 
+def test_baby_family_directory_tab_and_extra_users_dynamic_sync(client, db_session, monkeypatch):
+    """
+    v4.58.18:
+    1) Kurucu Kokpitinde Bebek Bazlı Kullanıcılar & Aile Üyeleri ('tabPane_tab7', '👨‍👩‍👧 6. Kullanıcılar & Aileler')
+       sekmesinin yer aldığını doğrular.
+    2) Bir aile grubu (/api/v1/family/create) oluşturulduğunda Ana Kullanıcı (1. Üye), ardından /api/v1/family/join
+       ile 1. Ek Kullanıcı (2. Üye — Baba) ve 2. Ek Kullanıcı (3. Üye — Anneanne) katıldığında önbellek gecikmesi
+       olmadan (anında senkronize) summary, dashboard HTML ve /api/v1/analytics/export-users.csv çıktılarında
+       bebek bazında listelendiğini doğrular.
+    """
+    monkeypatch.setenv("MISIL_SKIP_LIVE_STORE_SYNC_IN_SUMMARY", "1")
+    monkeypatch.setattr("app.api.v1.endpoints.analytics._get_live_apple_itunes_rating", lambda: None)
+
+    # 1) Kurucu Anne aile grubu ve bebek profili oluşturur
+    r_create = client.post(
+        "/api/v1/family/create",
+        json={
+            "baby_name": "Atlas Bebek",
+            "birth_date": "2026-06-15",
+            "creator_name": "Zeynep Anne",
+            "role": "mother",
+            "device_uid": "dev_atlas_mom_01",
+            "checked_vaccines": ["hep_b_1", "bcg"],
+            "checked_leaps": ["leap_1"],
+        },
+    )
+    assert r_create.status_code == 200
+    invite_code = r_create.json()["invite_code"]
+
+    # 2) 1. Ek Kullanıcı (2. Koltuk: Baba) aileye katılır
+    r_join1 = client.post(
+        "/api/v1/family/join",
+        json={
+            "invite_code": invite_code,
+            "name": "Mert Baba",
+            "role": "father",
+            "device_uid": "dev_atlas_dad_02",
+        },
+    )
+    assert r_join1.status_code == 200
+
+    # 3) 2. Ek Kullanıcı (3. Koltuk: Anneanne) aileye katılır
+    r_join2 = client.post(
+        "/api/v1/family/join",
+        json={
+            "invite_code": invite_code,
+            "name": "Ayşe Anneanne",
+            "role": "grandparent",
+            "device_uid": "dev_atlas_gran_03",
+        },
+    )
+    assert r_join2.status_code == 200
+
+    # 4) Bireysel (ek kullanıcısız) ikinci bir bebek profili kaydedilir
+    r_solo = client.post(
+        "/api/v1/baby/profile",
+        json={
+            "name": "Defne Bebek",
+            "birth_date": "2026-08-10",
+            "gender": "girl",
+            "device_uid": "dev_defne_solo_09",
+        },
+    )
+    assert r_solo.status_code == 200
+
+    # 5) /api/v1/analytics/summary üzerinde anında senkronize olduğunu doğrula
+    sum_res = client.get("/api/v1/analytics/summary", params={"pin": "MISIL-REV-9842"})
+    assert sum_res.status_code == 200
+    bfd = sum_res.json().get("baby_family_directory")
+    assert bfd is not None
+    assert bfd["total_babies_count"] >= 2
+    assert bfd["multi_member_families_count"] >= 1
+    assert bfd["connected_extra_slot1_count"] >= 1
+    assert bfd["connected_extra_slot2_count"] >= 1
+
+    atlas_row = next((x for x in bfd["items"] if x["baby_name"] == "Atlas Bebek"), None)
+    assert atlas_row is not None
+    assert atlas_row["invite_code"] == invite_code
+    assert atlas_row["member_count"] == 3
+    assert atlas_row["primary_user"]["nickname"] == "Zeynep Anne"
+    assert atlas_row["extra_user_1"]["connected"] is True
+    assert atlas_row["extra_user_1"]["nickname"] == "Mert Baba"
+    assert atlas_row["extra_user_2"]["connected"] is True
+    assert atlas_row["extra_user_2"]["nickname"] == "Ayşe Anneanne"
+    assert atlas_row["vaccines_count"] == 2
+    assert atlas_row["leaps_count"] == 1
+
+    defne_row = next((x for x in bfd["items"] if x["baby_name"] == "Defne Bebek"), None)
+    assert defne_row is not None
+    assert defne_row["extra_user_1"]["connected"] is False
+    assert defne_row["extra_user_2"]["connected"] is False
+
+    # 6) Kokpit HTML ve CSV dışa aktarım uç noktasını doğrula
+    dash_html = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"}).text
+    assert 'id="tabBtn_tab7"' in dash_html
+    assert 'id="tabPane_tab7"' in dash_html
+    assert 'id="mobDockBtn_tab7"' in dash_html
+    assert 'id="babyFamilyDirectoryCard"' in dash_html
+    assert 'id="babyFamilyDirectoryTbody"' in dash_html
+    assert "👨‍👩‍👧 6. Kullanıcılar & Aileler" in dash_html
+    assert "Atlas Bebek" in dash_html
+    assert "Zeynep Anne" in dash_html
+    assert "Mert Baba" in dash_html
+    assert "Ayşe Anneanne" in dash_html
+    assert "Defne Bebek" in dash_html
+
+    csv_res = client.get("/api/v1/analytics/export-users.csv", params={"pin": "MISIL-REV-9842"})
+    assert csv_res.status_code == 200
+    assert "Atlas Bebek" in csv_res.text
+    assert "Mert Baba" in csv_res.text
+    assert "Ayşe Anneanne" in csv_res.text
+
+    shortcut_res = client.get("/admin/users", follow_redirects=False)
+    assert shortcut_res.status_code in (302, 307)
+    assert "#babyFamilyDirectoryCard" in shortcut_res.headers.get("location", "")
+
+
+
 
 
 

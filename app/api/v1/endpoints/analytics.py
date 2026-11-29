@@ -28,7 +28,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, func, inspect, select, text
+from sqlalchemy import desc, func, inspect, or_, select, text
 
 try:
     import jwt
@@ -49,6 +49,8 @@ from app.db.models import (
     StoreSyncState,
     User,
     Baby,
+    FamilyGroup,
+    FamilyMember,
     CryEvent,
     SleepLog,
     RoutineLog,
@@ -4500,6 +4502,503 @@ _TR_MONTHS = {
     7: "Tem", 8: "Ağu", 9: "Eyl", 10: "Eki", 11: "Kas", 12: "Ara",
 }
 
+_ROLE_LABELS_TR = {
+    "mother": "👩‍🍼 Anne",
+    "father": "👨‍🍼 Baba / Eş",
+    "grandparent": "👵 Anneanne / Dede",
+    "nanny": "🧑‍🍼 Bakıcı",
+}
+
+
+def _format_role_tr(raw_role: Optional[str], fallback: str = "👩‍🍼 Ebeveyn") -> str:
+    low = (raw_role or "").strip().lower()
+    return _ROLE_LABELS_TR.get(low, fallback)
+
+
+def _format_dt_tr_short(dt_val: Optional[datetime], tz_tr: timezone) -> str:
+    if not dt_val:
+        return "—"
+    try:
+        d_utc = dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val.astimezone(timezone.utc)
+        return d_utc.astimezone(tz_tr).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return "—"
+
+
+def _short_device_uid(raw_uid: Optional[str]) -> str:
+    val = (raw_uid or "").strip()
+    if not val:
+        return "—"
+    if len(val) <= 14:
+        return val
+    return f"{val[:8]}…{val[-4:]}"
+
+
+def _build_baby_family_directory(
+    db: Session,
+    subscriber_ledger_list: List[Dict[str, Any]],
+    signals: List[Any],
+    tz_tr: timezone,
+) -> Dict[str, Any]:
+    """
+    Bebek Bazlı Kullanıcılar & Aile Üyeleri (Ana Kullanıcı + 1. ve 2. Ek Kullanıcılar) Rehberi:
+    - Sıfır N+1 sorgu: Baby, FamilyGroup, FamilyMember, User ve SleepLog/RoutineLog (GROUP BY baby_id)
+      kayıtlarını tek seferde toplu (batch) çeker.
+    - Hem aile grubuna bağlı bebekleri hem bireysel (kodsuz) bebekleri hem de henüz bebek profili
+      eklenmemiş aktif aile gruplarını ('Bebek Profili Bekleniyor') kapsar.
+    """
+    empty_res: Dict[str, Any] = {
+        "total_babies_count": 0,
+        "total_rows_count": 0,
+        "families_with_code_count": 0,
+        "multi_member_families_count": 0,
+        "connected_extra_slot1_count": 0,
+        "connected_extra_slot2_count": 0,
+        "total_extra_users_count": 0,
+        "total_connected_members_count": 0,
+        "vip_babies_count": 0,
+        "active_tracking_babies_count": 0,
+        "ios_babies_count": 0,
+        "android_babies_count": 0,
+        "items": [],
+    }
+    if db is None:
+        return empty_res
+
+    try:
+        babies_rows: List[Baby] = (
+            db.query(Baby)
+            .order_by(desc(Baby.created_at), desc(Baby.id))
+            .all()
+        )
+        family_rows: List[FamilyGroup] = (
+            db.query(FamilyGroup)
+            .order_by(desc(FamilyGroup.updated_at), desc(FamilyGroup.id))
+            .all()
+        )
+        member_rows: List[FamilyMember] = (
+            db.query(FamilyMember)
+            .filter(or_(FamilyMember.is_active.is_(True), FamilyMember.is_active.is_(None)))
+            .order_by(FamilyMember.joined_at.asc(), FamilyMember.id.asc())
+            .all()
+        )
+        referenced_user_ids = {
+            int(uid)
+            for uid in (
+                [b.user_id for b in babies_rows if b.user_id is not None]
+                + [fg.created_by_user_id for fg in family_rows if fg.created_by_user_id is not None]
+                + [fm.user_id for fm in member_rows if fm.user_id is not None]
+            )
+        }
+        user_rows: List[User] = []
+        if referenced_user_ids:
+            ref_uid_list = list(referenced_user_ids)
+            for chunk_start in range(0, len(ref_uid_list), 500):
+                chunk_ids = ref_uid_list[chunk_start : chunk_start + 500]
+                user_rows.extend(db.query(User).filter(User.id.in_(chunk_ids)).all())
+        sleep_cnt_rows = (
+            db.query(SleepLog.baby_id, func.count(SleepLog.id))
+            .filter(or_(SleepLog.is_deleted.is_(False), SleepLog.is_deleted.is_(None)))
+            .group_by(SleepLog.baby_id)
+            .all()
+        )
+        routine_cnt_rows = (
+            db.query(RoutineLog.baby_id, func.count(RoutineLog.id))
+            .filter(or_(RoutineLog.is_deleted.is_(False), RoutineLog.is_deleted.is_(None)))
+            .group_by(RoutineLog.baby_id)
+            .all()
+        )
+    except Exception as exc:
+        logger.warning("Baby/family directory query fallback triggered: %s", exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return empty_res
+
+    families_by_id: Dict[int, FamilyGroup] = {int(fg.id): fg for fg in family_rows if fg.id is not None}
+    users_by_id: Dict[int, User] = {int(u.id): u for u in user_rows if u.id is not None}
+    members_by_family: Dict[int, List[FamilyMember]] = {}
+    for fm in member_rows:
+        if fm.family_id is not None:
+            members_by_family.setdefault(int(fm.family_id), []).append(fm)
+
+    sleep_counts_by_baby: Dict[int, int] = {
+        int(b_id): int(cnt or 0) for b_id, cnt in sleep_cnt_rows if b_id is not None
+    }
+    routine_counts_by_baby: Dict[int, int] = {
+        int(b_id): int(cnt or 0) for b_id, cnt in routine_cnt_rows if b_id is not None
+    }
+
+    # Device UID -> (os_family, country, app_version, last_signal_dt)
+    device_meta_map: Dict[str, Dict[str, Any]] = {}
+    for sig in signals:
+        d_uid = (getattr(sig, "device_uid", None) or "").strip()
+        if not d_uid:
+            continue
+        meta = device_meta_map.get(d_uid)
+        s_os = (getattr(sig, "os_family", None) or "").strip().lower()
+        s_country = (getattr(sig, "country", None) or "").strip().upper()
+        s_ver = (getattr(sig, "app_version", None) or "").strip()
+        s_dt = getattr(sig, "created_at", None)
+        if meta is None:
+            device_meta_map[d_uid] = {
+                "os_family": s_os if s_os in ("ios", "android") else "",
+                "country": s_country or "TR",
+                "app_version": s_ver,
+                "last_seen": s_dt,
+            }
+        else:
+            if not meta["os_family"] and s_os in ("ios", "android"):
+                meta["os_family"] = s_os
+            if (not meta["country"] or meta["country"] == "TR") and s_country:
+                meta["country"] = s_country
+            if not meta["app_version"] and s_ver:
+                meta["app_version"] = s_ver
+
+    # Aktif SubscriberLedger eşleştirmesi (subscriber_id & device_uid)
+    active_Statuses = {"paid_active", "intro_free_trial", "offer_code_trial"}
+    ledger_by_sub_id: Dict[str, Dict[str, Any]] = {}
+    ledger_by_dev_uid: Dict[str, Dict[str, Any]] = {}
+    for l_row in subscriber_ledger_list or []:
+        sid = str(l_row.get("subscriber_id") or "").strip()
+        d_uid = str(l_row.get("device_uid") or "").strip()
+        is_act = str(l_row.get("status") or "") in active_Statuses
+        if sid and (sid not in ledger_by_sub_id or is_act):
+            ledger_by_sub_id[sid] = l_row
+        if d_uid and (d_uid not in ledger_by_dev_uid or is_act):
+            ledger_by_dev_uid[d_uid] = l_row
+
+    now_utc_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    covered_family_ids: set = set()
+    items: List[Dict[str, Any]] = []
+
+    def _order_family_seats(
+        f_members: List[FamilyMember],
+        creator_user_id: Optional[int],
+        baby_user_id: Optional[int],
+    ) -> List[FamilyMember]:
+        if not f_members:
+            return []
+        primary_idx = 0
+        for idx, m in enumerate(f_members):
+            if creator_user_id and m.user_id == creator_user_id:
+                primary_idx = idx
+                break
+            if baby_user_id and m.user_id == baby_user_id:
+                primary_idx = idx
+                break
+        primary_m = f_members[primary_idx]
+        rest = [m for i, m in enumerate(f_members) if i != primary_idx]
+        return [primary_m] + rest
+
+    def _serialize_member_seat(m: Optional[FamilyMember], fallback_name: str = "", fallback_uid: str = "", fallback_dt: Optional[datetime] = None) -> Dict[str, Any]:
+        if m is not None:
+            u_obj = users_by_id.get(int(m.user_id)) if m.user_id is not None else None
+            raw_nick = (m.nickname or (u_obj.full_name if u_obj else "") or "Ebeveyn").strip()
+            d_uid = (m.device_uid or fallback_uid or "").strip()
+            d_meta = device_meta_map.get(d_uid) or {}
+            seen_dt = m.last_seen_at or m.joined_at or d_meta.get("last_seen")
+            return {
+                "connected": True,
+                "member_id": int(m.id) if m.id is not None else 0,
+                "nickname": raw_nick,
+                "role": (m.role or "mother").strip().lower(),
+                "role_label": _format_role_tr(m.role),
+                "device_uid": d_uid,
+                "device_uid_short": _short_device_uid(d_uid),
+                "platform": d_meta.get("os_family") or "",
+                "last_seen_tr": _format_dt_tr_short(seen_dt, tz_tr),
+                "joined_at_tr": _format_dt_tr_short(m.joined_at, tz_tr),
+                "_last_dt": seen_dt,
+            }
+        if fallback_name or fallback_uid:
+            d_meta = device_meta_map.get(fallback_uid) or {}
+            seen_dt = d_meta.get("last_seen") or fallback_dt
+            return {
+                "connected": True,
+                "member_id": 0,
+                "nickname": fallback_name or "Kurucu Ebeveyn",
+                "role": "mother",
+                "role_label": "👩‍🍼 Kurucu Ebeveyn",
+                "device_uid": fallback_uid,
+                "device_uid_short": _short_device_uid(fallback_uid),
+                "platform": d_meta.get("os_family") or "",
+                "last_seen_tr": _format_dt_tr_short(seen_dt, tz_tr),
+                "joined_at_tr": _format_dt_tr_short(fallback_dt, tz_tr),
+                "_last_dt": seen_dt,
+            }
+        return {
+            "connected": False,
+            "member_id": 0,
+            "nickname": "— (Boş Koltuk)",
+            "role": "",
+            "role_label": "⚪ Davet Bekliyor",
+            "device_uid": "",
+            "device_uid_short": "—",
+            "platform": "",
+            "last_seen_tr": "—",
+            "joined_at_tr": "—",
+            "_last_dt": None,
+        }
+
+    def _build_row_entry(baby_obj: Optional[Baby], fam_obj: Optional[FamilyGroup]) -> Dict[str, Any]:
+        fam_id = int(fam_obj.id) if fam_obj and fam_obj.id is not None else (int(baby_obj.family_id) if baby_obj and baby_obj.family_id is not None else None)
+        f_members_raw = members_by_family.get(fam_id, []) if fam_id is not None else []
+        ordered_members = _order_family_seats(
+            f_members_raw,
+            fam_obj.created_by_user_id if fam_obj else None,
+            baby_obj.user_id if baby_obj else None,
+        )
+
+        b_user = users_by_id.get(int(baby_obj.user_id)) if (baby_obj and baby_obj.user_id is not None) else (
+            users_by_id.get(int(fam_obj.created_by_user_id)) if (fam_obj and fam_obj.created_by_user_id is not None) else None
+        )
+        fallback_primary_name = (b_user.full_name if b_user and b_user.full_name else "Ebeveyn")
+        fallback_primary_uid = (baby_obj.device_uid if baby_obj and baby_obj.device_uid else "") or ""
+        fallback_dt = (baby_obj.created_at if baby_obj else (fam_obj.created_at if fam_obj else None))
+
+        seat_primary = _serialize_member_seat(
+            ordered_members[0] if len(ordered_members) >= 1 else None,
+            fallback_name=fallback_primary_name,
+            fallback_uid=fallback_primary_uid,
+            fallback_dt=fallback_dt,
+        )
+        seat_extra_1 = _serialize_member_seat(ordered_members[1] if len(ordered_members) >= 2 else None)
+        seat_extra_2 = _serialize_member_seat(ordered_members[2] if len(ordered_members) >= 3 else None)
+
+        member_count = max(len(ordered_members), 1 if seat_primary["connected"] else 0)
+        max_members = int((fam_obj.max_members if fam_obj and fam_obj.max_members else 3) or 3)
+        invite_code = (fam_obj.invite_code if fam_obj and fam_obj.invite_code else "") or ""
+
+        # Bebek yaş ve profil bilgileri
+        if baby_obj is not None:
+            b_id = int(baby_obj.id)
+            b_name = (baby_obj.name or "Bebeğim").strip()
+            b_dt = baby_obj.birth_date
+            if b_dt is not None:
+                b_naive = b_dt.astimezone(timezone.utc).replace(tzinfo=None) if getattr(b_dt, "tzinfo", None) else b_dt
+                birth_date_str = b_naive.strftime("%d.%m.%Y")
+                birth_date_iso = b_naive.strftime("%Y-%m-%d")
+                age_days = max(0, (now_utc_naive - b_naive).days)
+                age_months = round(age_days / 30.4375, 1)
+                age_weeks = max(1, age_days // 7)
+                age_label = f"{age_months} Ay ({age_weeks} Hf)"
+            else:
+                birth_date_str = "—"
+                birth_date_iso = ""
+                age_days = 0
+                age_months = 0.0
+                age_weeks = 0
+                age_label = "—"
+
+            if age_months <= 3.5:
+                age_bucket = "0–3 Ay"
+            elif age_months <= 6.5:
+                age_bucket = "4–6 Ay"
+            elif age_months <= 12.5:
+                age_bucket = "7–12 Ay"
+            else:
+                age_bucket = "12+ Ay"
+
+            g_low = (baby_obj.gender or "").strip().lower()
+            if g_low in ("boy", "male", "erkek"):
+                gender_label = "👦 Erkek"
+            elif g_low in ("girl", "female", "kiz", "kız"):
+                gender_label = "👧 Kız"
+            else:
+                gender_label = "👶 Bebek"
+            prem_weeks = int(baby_obj.premature_weeks or 0)
+            dev_score = int(baby_obj.development_score or 84)
+            sleep_cnt = sleep_counts_by_baby.get(b_id, 0)
+            routine_cnt = routine_counts_by_baby.get(b_id, 0)
+            has_baby_profile = True
+        else:
+            b_id = 0
+            b_name = f"{(fam_obj.name if fam_obj and fam_obj.name else 'Aile Grubu')} (Kurulum Bekliyor)"
+            birth_date_str = "—"
+            birth_date_iso = ""
+            age_days = 0
+            age_months = 0.0
+            age_weeks = 0
+            age_label = "Profil Bekleniyor"
+            age_bucket = "Belirsiz"
+            gender_label = "🍼 Bekleniyor"
+            prem_weeks = 0
+            dev_score = 0
+            sleep_cnt = 0
+            routine_cnt = 0
+            has_baby_profile = False
+
+        vax_list = (fam_obj.checked_vaccines_json if fam_obj and isinstance(fam_obj.checked_vaccines_json, list) else []) or []
+        leap_list = (fam_obj.checked_leaps_json if fam_obj and isinstance(fam_obj.checked_leaps_json, list) else []) or []
+        vax_cnt = len(vax_list)
+        leap_cnt = len(leap_list)
+        active_sleep_actor = (fam_obj.active_sleep_actor if fam_obj and fam_obj.active_sleep_start_iso else "") or ""
+
+        # VIP ve Platform çözümlemesi
+        all_uids = [
+            u for u in [
+                seat_primary.get("device_uid") or "",
+                seat_extra_1.get("device_uid") or "",
+                seat_extra_2.get("device_uid") or "",
+                (baby_obj.device_uid if baby_obj else "") or "",
+            ] if u
+        ]
+        matched_ledger = None
+        if fam_obj and fam_obj.vip_subscriber_id:
+            matched_ledger = ledger_by_sub_id.get(fam_obj.vip_subscriber_id.strip())
+        if not matched_ledger:
+            for cand_uid in all_uids:
+                if cand_uid in ledger_by_dev_uid:
+                    matched_ledger = ledger_by_dev_uid[cand_uid]
+                    break
+
+        ledger_is_active = bool(matched_ledger and str(matched_ledger.get("status") or "") in active_Statuses)
+        vip_active = bool((fam_obj and fam_obj.vip_active) or ledger_is_active)
+        if matched_ledger and matched_ledger.get("plan_label"):
+            vip_plan_label = str(matched_ledger.get("plan_label"))
+        elif fam_obj and fam_obj.vip_plan and fam_obj.vip_plan != "free":
+            vip_plan_label = "Yıllık VIP" if "year" in fam_obj.vip_plan.lower() or "annual" in fam_obj.vip_plan.lower() else "Aylık VIP"
+        elif vip_active:
+            vip_plan_label = "Kurucu VIP Aile"
+        else:
+            vip_plan_label = "Ücretsiz"
+
+        vip_sub_id = (
+            (fam_obj.vip_subscriber_id if fam_obj and fam_obj.vip_subscriber_id else "")
+            or (str(matched_ledger.get("subscriber_id") or "") if matched_ledger else "")
+        )
+
+        resolved_plat = ""
+        resolved_country = "TR"
+        resolved_ver = ""
+        if matched_ledger:
+            l_plat = str(matched_ledger.get("platform") or "").lower()
+            if "ios" in l_plat or "apple" in l_plat:
+                resolved_plat = "ios"
+            elif "android" in l_plat or "google" in l_plat:
+                resolved_plat = "android"
+            if matched_ledger.get("country"):
+                resolved_country = str(matched_ledger.get("country"))
+        for cand_uid in all_uids:
+            dm = device_meta_map.get(cand_uid)
+            if dm:
+                if not resolved_plat and dm.get("os_family") in ("ios", "android"):
+                    resolved_plat = dm["os_family"]
+                if resolved_country == "TR" and dm.get("country"):
+                    resolved_country = dm["country"]
+                if not resolved_ver and dm.get("app_version"):
+                    resolved_ver = dm["app_version"]
+
+        if not resolved_plat:
+            resolved_plat = "all"
+
+        created_dt = (baby_obj.created_at if baby_obj and baby_obj.created_at else (fam_obj.created_at if fam_obj else None))
+        candidate_dts = [
+            dt for dt in [
+                created_dt,
+                fam_obj.updated_at if fam_obj else None,
+                seat_primary.get("_last_dt"),
+                seat_extra_1.get("_last_dt"),
+                seat_extra_2.get("_last_dt"),
+            ] if dt is not None
+        ]
+        norm_dts: List[datetime] = []
+        for dt_item in candidate_dts:
+            try:
+                norm_dts.append(dt_item.replace(tzinfo=timezone.utc) if dt_item.tzinfo is None else dt_item.astimezone(timezone.utc))
+            except Exception:
+                pass
+        latest_dt = max(norm_dts) if norm_dts else None
+        sort_epoch = latest_dt.timestamp() if latest_dt else 0.0
+
+        for s_dict in (seat_primary, seat_extra_1, seat_extra_2):
+            s_dict.pop("_last_dt", None)
+
+        return {
+            "baby_id": b_id,
+            "has_baby_profile": has_baby_profile,
+            "baby_name": b_name,
+            "birth_date_str": birth_date_str,
+            "birth_date_iso": birth_date_iso,
+            "age_days": age_days,
+            "age_months": age_months,
+            "age_weeks": age_weeks,
+            "age_label": age_label,
+            "age_bucket": age_bucket,
+            "gender_label": gender_label,
+            "premature_weeks": prem_weeks,
+            "development_score": dev_score,
+            "family_id": fam_id or 0,
+            "invite_code": invite_code or "—",
+            "has_invite_code": bool(invite_code),
+            "member_count": member_count,
+            "max_members": max_members,
+            "seats_badge": f"{member_count}/{max_members} Üye",
+            "is_multi_member": member_count >= 2,
+            "vip_active": vip_active,
+            "vip_plan_label": vip_plan_label,
+            "vip_subscriber_id": vip_sub_id,
+            "primary_user": seat_primary,
+            "extra_user_1": seat_extra_1,
+            "extra_user_2": seat_extra_2,
+            "sleep_logs_count": sleep_cnt,
+            "routine_logs_count": routine_cnt,
+            "vaccines_count": vax_cnt,
+            "leaps_count": leap_cnt,
+            "total_activity_count": sleep_cnt + routine_cnt + vax_cnt + leap_cnt,
+            "active_sleep_actor": active_sleep_actor,
+            "platform": resolved_plat,
+            "country": resolved_country,
+            "app_version": resolved_ver,
+            "created_at_tr": _format_dt_tr_short(created_dt, tz_tr),
+            "last_active_tr": _format_dt_tr_short(latest_dt, tz_tr),
+            "_sort_epoch": sort_epoch,
+        }
+
+    for b_row in babies_rows:
+        f_obj = families_by_id.get(int(b_row.family_id)) if b_row.family_id is not None else None
+        if b_row.family_id is not None:
+            covered_family_ids.add(int(b_row.family_id))
+        items.append(_build_row_entry(b_row, f_obj))
+
+    # Henüz Baby satırı açılmamış ancak FamilyGroup olarak oluşturulmuş yetim aile gruplarını da ekle
+    for f_id, f_obj in families_by_id.items():
+        if f_id not in covered_family_ids:
+            items.append(_build_row_entry(None, f_obj))
+
+    items.sort(key=lambda x: (x.get("_sort_epoch", 0.0), x.get("baby_id", 0)), reverse=True)
+    for idx, it in enumerate(items, start=1):
+        it["row_num"] = idx
+        it.pop("_sort_epoch", None)
+
+    slot1_cnt = sum(1 for x in items if x["extra_user_1"]["connected"])
+    slot2_cnt = sum(1 for x in items if x["extra_user_2"]["connected"])
+    multi_cnt = sum(1 for x in items if x["is_multi_member"])
+    vip_cnt = sum(1 for x in items if x["vip_active"])
+    active_trk_cnt = sum(1 for x in items if x["total_activity_count"] > 0)
+    fam_code_cnt = sum(1 for x in items if x["has_invite_code"])
+    tot_members_cnt = sum(int(x["member_count"] or 1) for x in items)
+    ios_cnt = sum(1 for x in items if x["platform"] == "ios")
+    android_cnt = sum(1 for x in items if x["platform"] == "android")
+
+    return {
+        "total_babies_count": len(babies_rows),
+        "total_rows_count": len(items),
+        "families_with_code_count": fam_code_cnt,
+        "multi_member_families_count": multi_cnt,
+        "connected_extra_slot1_count": slot1_cnt,
+        "connected_extra_slot2_count": slot2_cnt,
+        "total_extra_users_count": slot1_cnt + slot2_cnt,
+        "total_connected_members_count": tot_members_cnt,
+        "vip_babies_count": vip_cnt,
+        "active_tracking_babies_count": active_trk_cnt,
+        "ios_babies_count": ios_cnt,
+        "android_babies_count": android_cnt,
+        "items": items,
+    }
+
 
 def _build_analytics_summary(
     db: Session,
@@ -8028,6 +8527,7 @@ def _build_analytics_summary(
             "subscriptions_count": apple_vip,
             "unmatched_organic_opens": unmatched_organic_opens,
         },
+        "baby_family_directory": _build_baby_family_directory(db, subscriber_ledger_list, signals, tz_tr),
         "golden_hours": golden_hours,
         "os_breakdown": dict(os_counts),
         "webview_breakdown": dict(webview_counts),
@@ -9497,6 +9997,80 @@ def export_onboarding_funnel_csv(
     )
 
 
+@router.get("/export-users.csv")
+def export_baby_family_directory_csv(
+    request: Request,
+    pin: Optional[str] = Query(None),
+    x_admin_pin: Optional[str] = Header(None),
+    period: str = Query("all"),
+    db: Session = Depends(get_db),
+):
+    """Bebek Bazlı Kullanıcılar & Aile Üyeleri (Ana Kullanıcı + 1. ve 2. Ek Kullanıcılar) rehberini Excel uyumlu CSV olarak indirir."""
+    if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz Yönetici PIN kodu.")
+
+    clean_period = period if period in ALLOWED_PERIODS else "all"
+    s = get_resilient_analytics_summary(db, period=clean_period)
+    bfd = s.get("baby_family_directory") or {}
+    rows = bfd.get("items") or []
+
+    output = io.StringIO()
+    writer = csv.writer(output, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+    writer.writerow([
+        "Sıra", "Bebek ID", "Bebek Adı", "Doğum Tarihi", "Yaş (Ay / Hafta)", "Yaş Grubu", "Cinsiyet",
+        "Aile Kodu", "VIP Durumu", "VIP Paketi", "Koltuk Doluluğu",
+        "Ana Kullanıcı (1. Üye) Adı", "Ana Kullanıcı Rolü", "Ana Kullanıcı Cihaz", "Ana Kullanıcı Son Görülme",
+        "1. Ek Kullanıcı (2. Üye) Durumu", "1. Ek Kullanıcı Adı", "1. Ek Kullanıcı Rolü", "1. Ek Kullanıcı Cihaz", "1. Ek Kullanıcı Son Görülme",
+        "2. Ek Kullanıcı (3. Üye) Durumu", "2. Ek Kullanıcı Adı", "2. Ek Kullanıcı Rolü", "2. Ek Kullanıcı Cihaz", "2. Ek Kullanıcı Son Görülme",
+        "Uyku Kaydı", "Rutin Kaydı", "İşaretli Aşı", "İşaretli Atak", "Platform", "Ülke", "Kayıt Tarihi", "Son Etkileşim"
+    ])
+    for idx, r in enumerate(rows, start=1):
+        p_u = r.get("primary_user") or {}
+        e1_u = r.get("extra_user_1") or {}
+        e2_u = r.get("extra_user_2") or {}
+        writer.writerow([
+            sanitize_csv_cell(idx),
+            sanitize_csv_cell(r.get("baby_id", 0)),
+            sanitize_csv_cell(r.get("baby_name", "")),
+            sanitize_csv_cell(r.get("birth_date_str", "")),
+            sanitize_csv_cell(r.get("age_label", "")),
+            sanitize_csv_cell(r.get("age_bucket", "")),
+            sanitize_csv_cell(r.get("gender_label", "")),
+            sanitize_csv_cell(r.get("invite_code", "—")),
+            "VIP AKTIF" if r.get("vip_active") else "UCRETSIZ",
+            sanitize_csv_cell(r.get("vip_plan_label", "")),
+            sanitize_csv_cell(r.get("seats_badge", "1/3 Üye")),
+            sanitize_csv_cell(p_u.get("nickname", "")),
+            sanitize_csv_cell(p_u.get("role_label", "")),
+            sanitize_csv_cell(p_u.get("device_uid_short", "")),
+            sanitize_csv_cell(p_u.get("last_seen_tr", "")),
+            "BAGLI" if e1_u.get("connected") else "BOS KOLTUK",
+            sanitize_csv_cell(e1_u.get("nickname", "")),
+            sanitize_csv_cell(e1_u.get("role_label", "")),
+            sanitize_csv_cell(e1_u.get("device_uid_short", "")),
+            sanitize_csv_cell(e1_u.get("last_seen_tr", "")),
+            "BAGLI" if e2_u.get("connected") else "BOS KOLTUK",
+            sanitize_csv_cell(e2_u.get("nickname", "")),
+            sanitize_csv_cell(e2_u.get("role_label", "")),
+            sanitize_csv_cell(e2_u.get("device_uid_short", "")),
+            sanitize_csv_cell(e2_u.get("last_seen_tr", "")),
+            sanitize_csv_cell(r.get("sleep_logs_count", 0)),
+            sanitize_csv_cell(r.get("routine_logs_count", 0)),
+            sanitize_csv_cell(r.get("vaccines_count", 0)),
+            sanitize_csv_cell(r.get("leaps_count", 0)),
+            sanitize_csv_cell(r.get("platform", "all")),
+            sanitize_csv_cell(r.get("country", "TR")),
+            sanitize_csv_cell(r.get("created_at_tr", "")),
+            sanitize_csv_cell(r.get("last_active_tr", "")),
+        ])
+    output.seek(0)
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=misil_baby_bebek_ve_aile_kullanicilari_rehberi.csv"},
+    )
+
+
 def _render_login_html(
     show_error: bool = False,
     status_code: int = status.HTTP_200_OK,
@@ -10097,6 +10671,148 @@ def analytics_dashboard_page(
         <tr id="notificationHistoryEmptyRow">
           <td colspan="7" style="text-align:center; color:var(--text-muted); padding:18px;">
             Henüz gönderilmiş bir Pop-up veya Push bildirimi bulunmuyor. Yukarıdan kategori seçip <strong>🔔 Bildirimi Gönder</strong> butonuna bastığınızda tarih bazlı olarak burada listelenir.
+          </td>
+        </tr>
+        """
+
+    bfd_obj = s.get("baby_family_directory") or {}
+    bfd_items = bfd_obj.get("items") or []
+    bfd_tot_babies = int(bfd_obj.get("total_babies_count", 0) or 0)
+    bfd_tot_rows = int(bfd_obj.get("total_rows_count", len(bfd_items)) or 0)
+    bfd_multi_cnt = int(bfd_obj.get("multi_member_families_count", 0) or 0)
+    bfd_slot1_cnt = int(bfd_obj.get("connected_extra_slot1_count", 0) or 0)
+    bfd_slot2_cnt = int(bfd_obj.get("connected_extra_slot2_count", 0) or 0)
+    bfd_tot_extra_cnt = int(bfd_obj.get("total_extra_users_count", bfd_slot1_cnt + bfd_slot2_cnt) or 0)
+    bfd_tot_members_cnt = int(bfd_obj.get("total_connected_members_count", 0) or 0)
+    bfd_vip_cnt = int(bfd_obj.get("vip_babies_count", 0) or 0)
+    bfd_active_trk_cnt = int(bfd_obj.get("active_tracking_babies_count", 0) or 0)
+    bfd_code_cnt = int(bfd_obj.get("families_with_code_count", 0) or 0)
+
+    baby_directory_rows_html = ""
+    for b_idx, b_row in enumerate(bfd_items, start=1):
+        b_plat = str(b_row.get("platform") or "all").lower()
+        if b_plat == "ios":
+            b_plat_badge = '<span class="badge badge-meta">🍏 iOS</span>'
+        elif b_plat == "android":
+            b_plat_badge = '<span class="badge badge-gp">🤖 Android</span>'
+        else:
+            b_plat_badge = '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">📱 Mobil/Web</span>'
+
+        b_name_safe = html.escape(str(b_row.get("baby_name") or "Bebeğim"))
+        b_bdate_safe = html.escape(str(b_row.get("birth_date_str") or "—"))
+        b_age_safe = html.escape(str(b_row.get("age_label") or "—"))
+        b_bucket_safe = html.escape(str(b_row.get("age_bucket") or ""))
+        b_gender_safe = html.escape(str(b_row.get("gender_label") or "👶 Bebek"))
+        b_prem = int(b_row.get("premature_weeks") or 0)
+        b_prem_chip = f' <span class="kpi-micro-chip">🌱 +{b_prem} Hf Prematüre</span>' if b_prem > 0 else ""
+
+        b_code_safe = html.escape(str(b_row.get("invite_code") or "—"))
+        b_seats_safe = html.escape(str(b_row.get("seats_badge") or "1/3 Üye"))
+        b_is_vip = bool(b_row.get("vip_active"))
+        b_is_multi = bool(b_row.get("is_multi_member"))
+        b_tot_act = int(b_row.get("total_activity_count") or 0)
+        b_vip_plan_safe = html.escape(str(b_row.get("vip_plan_label") or "Ücretsiz"))
+        if b_is_vip:
+            b_vip_badge = f'<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669;">👑 {b_vip_plan_safe}</span>'
+        else:
+            b_vip_badge = '<span class="badge" style="background:rgba(148,163,184,0.15); color:var(--text-muted);">🆓 Ücretsiz</span>'
+
+        p_u = b_row.get("primary_user") or {}
+        e1_u = b_row.get("extra_user_1") or {}
+        e2_u = b_row.get("extra_user_2") or {}
+
+        p_cell = (
+            f'<div style="font-weight:800; color:var(--text-primary);">{html.escape(str(p_u.get("nickname") or "Ebeveyn"))}</div>'
+            f'<div style="font-size:11px; color:#7C3AED; font-weight:700;">{html.escape(str(p_u.get("role_label") or "👩‍🍼 Anne"))}</div>'
+            f'<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 {html.escape(str(p_u.get("device_uid_short") or "—"))} • 🕒 {html.escape(str(p_u.get("last_seen_tr") or "—"))}</div>'
+        )
+
+        if e1_u.get("connected"):
+            e1_cell = (
+                f'<div><span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10px; padding:2px 7px;">🟢 1. Ek Bağlı</span></div>'
+                f'<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">{html.escape(str(e1_u.get("nickname") or "Eş / Baba"))}</div>'
+                f'<div style="font-size:11px; color:#2563EB; font-weight:700;">{html.escape(str(e1_u.get("role_label") or "👨‍🍼 Baba / Eş"))}</div>'
+                f'<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 {html.escape(str(e1_u.get("device_uid_short") or "—"))} • 🕒 {html.escape(str(e1_u.get("last_seen_tr") or "—"))}</div>'
+            )
+        else:
+            e1_cell = (
+                '<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (2. Üye)</span>'
+                '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz eş / baba katılmadı</div>'
+            )
+
+        if e2_u.get("connected"):
+            e2_cell = (
+                f'<div><span class="badge" style="background:rgba(124,58,237,0.16); color:#7C3AED; font-size:10px; padding:2px 7px;">🟢 2. Ek Bağlı</span></div>'
+                f'<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">{html.escape(str(e2_u.get("nickname") or "Bakıcı / Anneanne"))}</div>'
+                f'<div style="font-size:11px; color:#D97706; font-weight:700;">{html.escape(str(e2_u.get("role_label") or "👵 Anneanne / Bakıcı"))}</div>'
+                f'<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 {html.escape(str(e2_u.get("device_uid_short") or "—"))} • 🕒 {html.escape(str(e2_u.get("last_seen_tr") or "—"))}</div>'
+            )
+        else:
+            e2_cell = (
+                '<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (3. Üye)</span>'
+                '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz 2. ek kullanıcı yok</div>'
+            )
+
+        b_slp = int(b_row.get("sleep_logs_count") or 0)
+        b_rtn = int(b_row.get("routine_logs_count") or 0)
+        b_vax = int(b_row.get("vaccines_count") or 0)
+        b_lps = int(b_row.get("leaps_count") or 0)
+        b_act_slp = str(b_row.get("active_sleep_actor") or "").strip()
+        b_live_slp_chip = (
+            f'<div style="margin-top:3px;"><span class="badge" style="background:rgba(244,162,97,0.18); color:#D97706; font-size:10px;">🌙 Şu An Uyuyor ({html.escape(b_act_slp)})</span></div>'
+            if b_act_slp
+            else ""
+        )
+        b_ver = str(b_row.get("app_version") or "").strip()
+        b_ver_chip = f' • v{html.escape(b_ver)}' if b_ver else ""
+
+        baby_directory_rows_html += f"""
+        <tr class="baby-directory-row"
+            data-platform="{html.escape(b_plat)}"
+            data-multi="{'1' if b_is_multi else '0'}"
+            data-vip="{'1' if b_is_vip else '0'}"
+            data-active="{'1' if b_tot_act > 0 else '0'}"
+            style="{'background:rgba(16,185,129,0.05);' if b_is_multi else ''}">
+          <td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">#{b_idx}</td>
+          <td>
+            <div style="font-weight:800; color:var(--text-primary); font-size:13px;">👶 {b_name_safe}</div>
+            <div style="font-size:11.5px; color:var(--text-secondary); font-weight:600; margin-top:2px;">🎂 {b_bdate_safe} • <strong>{b_age_safe}</strong></div>
+            <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-top:4px;">
+              <span class="kpi-micro-chip">{b_gender_safe}</span>
+              <span class="kpi-micro-chip">{b_bucket_safe}</span>{b_prem_chip}
+            </div>
+          </td>
+          <td>
+            <div style="font-family:monospace; font-weight:800; font-size:12.5px; color:#D97706; letter-spacing:0.6px;">🔑 {b_code_safe}</div>
+            <div style="margin-top:4px; display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
+              {b_vip_badge}
+              <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px;">👨‍👩‍👧 {b_seats_safe}</span>
+            </div>
+          </td>
+          <td>{p_cell}</td>
+          <td>{e1_cell}</td>
+          <td>{e2_cell}</td>
+          <td style="font-variant-numeric:tabular-nums;">
+            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+              <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">🌙 {b_slp} Uyku</span>
+              <span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">🍼 {b_rtn} Rutin</span>
+            </div>
+            <div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">💉 {b_vax} Aşı • ⚡ {b_lps} Atak</div>
+            {b_live_slp_chip}
+          </td>
+          <td style="font-variant-numeric:tabular-nums;">
+            <div>{b_plat_badge} <span style="font-size:11px; color:var(--text-muted); font-weight:700;">{html.escape(str(b_row.get('country') or 'TR'))}{b_ver_chip}</span></div>
+            <div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">⚡ Son: <strong>{html.escape(str(b_row.get('last_active_tr') or '—'))}</strong></div>
+            <div style="font-size:10.5px; color:var(--text-muted);">📅 Kayıt: {html.escape(str(b_row.get('created_at_tr') or '—'))}</div>
+          </td>
+        </tr>
+        """
+
+    if not baby_directory_rows_html:
+        baby_directory_rows_html = """
+        <tr id="babyDirectoryEmptyRow">
+          <td colspan="8" style="text-align:center; color:var(--text-muted); padding:20px;">
+            Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.
           </td>
         </tr>
         """
@@ -12457,14 +13173,14 @@ def analytics_dashboard_page(
           /* Mobilde sabit başparmak dostu alt navigasyon dock'u (app.html tasarım standardı) */
           .cockpit-mobile-bottom-dock {{
             display: grid !important;
-            grid-template-columns: repeat(6, minmax(0, 1fr));
-            gap: 3px;
+            grid-template-columns: repeat(7, minmax(0, 1fr));
+            gap: 2px;
             position: fixed;
-            left: 10px;
-            right: 10px;
+            left: 8px;
+            right: 8px;
             bottom: calc(10px + env(safe-area-inset-bottom, 0px));
             z-index: 140;
-            padding: 6px;
+            padding: 5px;
             border-radius: 20px;
             background: rgba(19, 16, 28, 0.94);
             backdrop-filter: blur(20px);
@@ -13030,7 +13746,8 @@ def analytics_dashboard_page(
                 <button class="tab-btn" id="tabBtn_tab3" onclick="switchTab('tab3')">🧭 3. Onboarding & Ürün<span class="sr-only">🍼 3. Ürün & Sadakat</span></button>
                 <button class="tab-btn" id="tabBtn_tab4" onclick="switchTab('tab4')">⭐ 4. Yorum, Mesaj & Trafik<span class="sr-only">⭐ 4. Yorum & Trafik</span></button>
                 <button class="tab-btn" id="tabBtn_tab6" onclick="switchTab('tab6')">🔔 5. Bildirim Merkezi</button>
-                <button class="tab-btn" id="tabBtn_tab5" onclick="switchTab('tab5')">🏛️ 6. Veri Mimarisi<span class="sr-only">🏛️ 5. Referanslar & Veri Mimarisi</span></button>
+                <button class="tab-btn" id="tabBtn_tab7" onclick="switchTab('tab7')">👨‍👩‍👧 6. Kullanıcılar & Aileler</button>
+                <button class="tab-btn" id="tabBtn_tab5" onclick="switchTab('tab5')">🏛️ 7. Veri Mimarisi<span class="sr-only">🏛️ 6. Veri Mimarisi • 🏛️ 5. Referanslar & Veri Mimarisi</span></button>
               </div>
             </div>
 
@@ -13064,6 +13781,10 @@ def analytics_dashboard_page(
                 <div class="sidebar-kpi-row clickable-kpi-row" onclick="jumpToInAppFeedbacks()" title="Uygulama İçi Anne Mesajları & Geri Bildirimler Kutusu">
                   <span>💌 Anne Mesajı</span>
                   <strong style="color:#74C69D;" id="sideKpiFeedbacks">{fb_total_cnt} Mesaj</strong>
+                </div>
+                <div class="sidebar-kpi-row clickable-kpi-row" onclick="jumpToBabyFamilyDirectory()" title="Bebek Bazlı Kullanıcılar & Aile Üyeleri (Ana Kullanıcı + 1. ve 2. Ek Kullanıcılar) Rehberine Git">
+                  <span>👨‍👩‍👧 Bebek & Aile</span>
+                  <strong style="color:#D8B4FE;" id="sideKpiBabies">{bfd_tot_babies} Bebek • +{bfd_tot_extra_cnt} Ek</strong>
                 </div>
               </div>
 
@@ -14053,6 +14774,100 @@ def analytics_dashboard_page(
           </div>
         </div>
 
+        <!-- SEKME 7 (MODÜL 6): BEBEK BAZLI KULLANICILAR & AİLE ÜYELERİ (ANA + 1. VE 2. EK KULLANICILAR) REHBERİ -->
+        <div id="tabPane_tab7" class="tab-pane">
+          <div class="kpi-grid">
+            <div class="bento-card">
+              <div class="card-label">👶 TOPLAM BEBEK &amp; AİLE KAYDI</div>
+              <div class="big-num" style="color:#7C3AED;" id="bfdKpiTotalBabies">{bfd_tot_babies} Bebek</div>
+              <div class="kpi-micro-meta">
+                <span class="kpi-micro-chip" id="bfdKpiTotalRowsChip">📋 {bfd_tot_rows} Kayıt</span>
+                <span class="kpi-micro-chip" id="bfdKpiInviteCodesChip">🔑 {bfd_code_cnt} Aile Kodu</span>
+              </div>
+              <div class="card-desc">
+                Veritabanında aktif profili bulunan <strong>{bfd_tot_babies} bebek</strong> ve aile paylaşım kodu üretilmiş <strong>{bfd_code_cnt} aile grubu</strong>.
+              </div>
+            </div>
+
+            <div class="bento-card">
+              <div class="card-label">👨‍👩‍👧 ORTAK BAKIM &amp; EK KULLANICILAR</div>
+              <div class="big-num" style="color:#059669;" id="bfdKpiExtraUsers">+{bfd_tot_extra_cnt} Ek Üye</div>
+              <div class="kpi-micro-meta">
+                <span class="kpi-micro-chip" id="bfdKpiSlot1Chip">👨‍🍼 1. Ek (Eş/Baba): {bfd_slot1_cnt}</span>
+                <span class="kpi-micro-chip" id="bfdKpiSlot2Chip">👵 2. Ek (Bakıcı): {bfd_slot2_cnt}</span>
+              </div>
+              <div class="card-desc">
+                Davet koduyla katılan <strong>{bfd_slot1_cnt} adet 1. Ek Kullanıcı</strong> (2. Koltuk) ve <strong>{bfd_slot2_cnt} adet 2. Ek Kullanıcı</strong> (3. Koltuk).
+              </div>
+            </div>
+
+            <div class="bento-card">
+              <div class="card-label">🏠 ÇOK ÜYELİ AİLELER (2–3 KİŞİ)</div>
+              <div class="big-num" style="color:#2563EB;" id="bfdKpiMultiFamilies">{bfd_multi_cnt} Aile</div>
+              <div class="kpi-micro-meta">
+                <span class="kpi-micro-chip" id="bfdKpiTotalMembersChip">👥 Toplam {bfd_tot_members_cnt} Ebeveyn</span>
+                <span class="kpi-micro-chip" id="bfdKpiActiveTrackChip">🌙 {bfd_active_trk_cnt} Aktif Takip</span>
+              </div>
+              <div class="card-desc">
+                En az 1 ek kullanıcısı (Eş/Baba veya Anneanne/Bakıcı) bağlı olan <strong>{bfd_multi_cnt} ortak bakım ailesi</strong>.
+              </div>
+            </div>
+
+            <div class="bento-card">
+              <div class="card-label">👑 VIP BEBEK &amp; AİLE PAKETİ</div>
+              <div class="big-num" style="color:#D97706;" id="bfdKpiVipBabies">{bfd_vip_cnt} VIP Bebek</div>
+              <div class="kpi-micro-meta">
+                <span class="kpi-micro-chip" id="bfdKpiIosBabiesChip">🍏 iOS: {int(bfd_obj.get('ios_babies_count', 0) or 0)}</span>
+                <span class="kpi-micro-chip" id="bfdKpiAndroidBabiesChip">🤖 Android: {int(bfd_obj.get('android_babies_count', 0) or 0)}</span>
+              </div>
+              <div class="card-desc">
+                Kurucu veya aile aboneliğiyle VIP yetkisi aktif olan <strong>{bfd_vip_cnt} bebek ve aile grubu</strong>.
+              </div>
+            </div>
+          </div>
+
+          <div class="bento-card" id="babyFamilyDirectoryCard" style="border-left:4px solid #7C3AED;">
+            <div class="section-head">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="babyFamilyDirectoryHeadSpan">👨‍👩‍👧 Bebek Bazlı Kullanıcılar &amp; Aile Üyeleri Rehberi ({bfd_tot_rows} Kayıt • {bfd_tot_babies} Bebek)</span>
+                <span class="badge" id="bfdLiveSyncStatusBadge" style="background:rgba(16,185,129,0.15); color:#059669;">🟢 Canlı Senkron (15s)</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <input type="search" id="babyDirectorySearchInput" class="table-search-input" placeholder="🔍 Bebek adı, aile kodu, anne/baba/bakıcı, cihaz ara..." oninput="filterBabyFamilyDirectory()" />
+                <button type="button" class="btn" id="btnRefreshBabyDirectory" onclick="refreshBabyFamilyDirectoryNow()" style="padding:5px 10px; font-size:11.5px;">🔄 Şimdi Senkronla</button>
+                <a href="/api/v1/analytics/export-users.csv" class="btn" id="btnExportUsersCsv" style="padding:5px 10px; font-size:11.5px;">📥 CSV İndir</a>
+              </div>
+            </div>
+
+            <div class="subcat-bar" id="babyDirectoryFilterBar" style="margin-bottom:12px;">
+              <button type="button" class="subcat-pill active" id="bfdFilterBtn_all" onclick="setBabyDirectoryFilter('all')">🌐 Tüm Bebekler ({bfd_tot_rows})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_multi" onclick="setBabyDirectoryFilter('multi')">👨‍👩‍👧 1. / 2. Ek Kullanıcılı Aileler ({bfd_multi_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_vip" onclick="setBabyDirectoryFilter('vip')">👑 VIP Bebek &amp; Aileler ({bfd_vip_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_active" onclick="setBabyDirectoryFilter('active')">🌙 Aktif Uyku / Rutin Kaydı Olanlar ({bfd_active_trk_cnt})</button>
+            </div>
+
+            <div class="table-wrap table-scroll-bounded">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>👶 Bebek Bilgileri (Ad / Doğum / Yaş)</th>
+                    <th>🔑 Aile Kodu &amp; VIP Durumu</th>
+                    <th>👩‍🍼 Ana Kullanıcı (1. Üye / Kurucu)</th>
+                    <th>👨‍🍼 1. Ek Kullanıcı (2. Üye — Eş / Baba)</th>
+                    <th>👵 2. Ek Kullanıcı (3. Üye — Bakıcı / Anneanne)</th>
+                    <th>📊 Aktivite (Uyku / Rutin / Aşı)</th>
+                    <th>📱 Platform &amp; Son Görülme</th>
+                  </tr>
+                </thead>
+                <tbody id="babyFamilyDirectoryTbody">
+                  {baby_directory_rows_html}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <!-- SEKME 5: REFERANSLAR & VERİ MİMARİSİ (2 SÜTUNLU BENTO MİMARİSİ) -->
         <div id="tabPane_tab5" class="tab-pane">
           <div class="bento-card" id="dataGovernanceMatrixCard">
@@ -14139,6 +14954,10 @@ def analytics_dashboard_page(
           <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab6" onclick="switchTab('tab6')">
             <span class="dock-ico">🔔</span>
             <span>Bildirim</span>
+          </button>
+          <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab7" onclick="switchTab('tab7')">
+            <span class="dock-ico">👨‍👩‍👧</span>
+            <span>Aileler</span>
           </button>
           <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab5" onclick="switchTab('tab5')">
             <span class="dock-ico">🏛️</span>
@@ -14248,6 +15067,234 @@ def analytics_dashboard_page(
           }}
         }}
 
+        var currentBabyDirectoryFilter = 'all';
+
+        function jumpToBabyFamilyDirectory() {{
+          switchTab('tab7');
+          var el = document.getElementById('babyFamilyDirectoryCard');
+          if (el && el.scrollIntoView) {{
+            setTimeout(function() {{
+              try {{ el.scrollIntoView({{ behavior: 'smooth', block: 'start' }}); }} catch (_se) {{ el.scrollIntoView(); }}
+            }}, 40);
+          }}
+        }}
+
+        function setBabyDirectoryFilter(filterKey) {{
+          if (filterKey !== 'multi' && filterKey !== 'vip' && filterKey !== 'active') filterKey = 'all';
+          currentBabyDirectoryFilter = filterKey;
+          var fKeys = ['all', 'multi', 'vip', 'active'];
+          for (var i = 0; i < fKeys.length; i++) {{
+            var btn = document.getElementById('bfdFilterBtn_' + fKeys[i]);
+            if (btn) {{
+              if (fKeys[i] === filterKey) btn.classList.add('active');
+              else btn.classList.remove('active');
+            }}
+          }}
+          filterBabyFamilyDirectory();
+        }}
+
+        function filterBabyFamilyDirectory() {{
+          var tbody = document.getElementById('babyFamilyDirectoryTbody');
+          if (!tbody) return;
+          var inputEl = document.getElementById('babyDirectorySearchInput');
+          var q = (inputEl && inputEl.value ? inputEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var rows = tbody.querySelectorAll('tr.baby-directory-row');
+          for (var i = 0; i < rows.length; i++) {{
+            var r = rows[i];
+            var rPlat = r.getAttribute('data-platform') || 'all';
+            var platOk = (currentPlatform === 'all' || rPlat === 'all' || rPlat === currentPlatform);
+            var catOk = true;
+            if (currentBabyDirectoryFilter === 'multi') catOk = (r.getAttribute('data-multi') === '1');
+            else if (currentBabyDirectoryFilter === 'vip') catOk = (r.getAttribute('data-vip') === '1');
+            else if (currentBabyDirectoryFilter === 'active') catOk = (r.getAttribute('data-active') === '1');
+            var txt = (r.textContent || '').toLocaleLowerCase('tr-TR');
+            var queryOk = (!q || txt.indexOf(q) > -1);
+            r.style.display = (platOk && catOk && queryOk) ? '' : 'none';
+          }}
+        }}
+
+        function updateBabyFamilyDirectoryDom(bfd) {{
+          if (!bfd) return;
+          var totBabies = Number(bfd.total_babies_count || 0);
+          var totRows = Number(bfd.total_rows_count !== undefined ? bfd.total_rows_count : (Array.isArray(bfd.items) ? bfd.items.length : 0));
+          var codeCnt = Number(bfd.families_with_code_count || 0);
+          var multiCnt = Number(bfd.multi_member_families_count || 0);
+          var slot1Cnt = Number(bfd.connected_extra_slot1_count || 0);
+          var slot2Cnt = Number(bfd.connected_extra_slot2_count || 0);
+          var totExtra = Number(bfd.total_extra_users_count !== undefined ? bfd.total_extra_users_count : (slot1Cnt + slot2Cnt));
+          var totMembers = Number(bfd.total_connected_members_count || 0);
+          var vipCnt = Number(bfd.vip_babies_count || 0);
+          var actTrkCnt = Number(bfd.active_tracking_babies_count || 0);
+          var iosCnt = Number(bfd.ios_babies_count || 0);
+          var andCnt = Number(bfd.android_babies_count || 0);
+
+          var sideB = document.getElementById('sideKpiBabies');
+          if (sideB) sideB.textContent = totBabies + ' Bebek • +' + totExtra + ' Ek';
+
+          var k1 = document.getElementById('bfdKpiTotalBabies');
+          var k1Rows = document.getElementById('bfdKpiTotalRowsChip');
+          var k1Code = document.getElementById('bfdKpiInviteCodesChip');
+          var k2 = document.getElementById('bfdKpiExtraUsers');
+          var k2S1 = document.getElementById('bfdKpiSlot1Chip');
+          var k2S2 = document.getElementById('bfdKpiSlot2Chip');
+          var k3 = document.getElementById('bfdKpiMultiFamilies');
+          var k3Mem = document.getElementById('bfdKpiTotalMembersChip');
+          var k3Act = document.getElementById('bfdKpiActiveTrackChip');
+          var k4 = document.getElementById('bfdKpiVipBabies');
+          var k4Ios = document.getElementById('bfdKpiIosBabiesChip');
+          var k4And = document.getElementById('bfdKpiAndroidBabiesChip');
+          var headSp = document.getElementById('babyFamilyDirectoryHeadSpan');
+
+          if (k1) k1.textContent = totBabies + ' Bebek';
+          if (k1Rows) k1Rows.textContent = '📋 ' + totRows + ' Kayıt';
+          if (k1Code) k1Code.textContent = '🔑 ' + codeCnt + ' Aile Kodu';
+          if (k2) k2.textContent = '+' + totExtra + ' Ek Üye';
+          if (k2S1) k2S1.textContent = '👨‍🍼 1. Ek (Eş/Baba): ' + slot1Cnt;
+          if (k2S2) k2S2.textContent = '👵 2. Ek (Bakıcı): ' + slot2Cnt;
+          if (k3) k3.textContent = multiCnt + ' Aile';
+          if (k3Mem) k3Mem.textContent = '👥 Toplam ' + totMembers + ' Ebeveyn';
+          if (k3Act) k3Act.textContent = '🌙 ' + actTrkCnt + ' Aktif Takip';
+          if (k4) k4.textContent = vipCnt + ' VIP Bebek';
+          if (k4Ios) k4Ios.textContent = '🍏 iOS: ' + iosCnt;
+          if (k4And) k4And.textContent = '🤖 Android: ' + andCnt;
+          if (headSp) headSp.textContent = '👨‍👩‍👧 Bebek Bazlı Kullanıcılar & Aile Üyeleri Rehberi (' + totRows + ' Kayıt • ' + totBabies + ' Bebek)';
+
+          var fBtnAll = document.getElementById('bfdFilterBtn_all');
+          var fBtnMulti = document.getElementById('bfdFilterBtn_multi');
+          var fBtnVip = document.getElementById('bfdFilterBtn_vip');
+          var fBtnAct = document.getElementById('bfdFilterBtn_active');
+          if (fBtnAll) fBtnAll.textContent = '🌐 Tüm Bebekler (' + totRows + ')';
+          if (fBtnMulti) fBtnMulti.textContent = '👨‍👩‍👧 1. / 2. Ek Kullanıcılı Aileler (' + multiCnt + ')';
+          if (fBtnVip) fBtnVip.textContent = '👑 VIP Bebek & Aileler (' + vipCnt + ')';
+          if (fBtnAct) fBtnAct.textContent = '🌙 Aktif Uyku / Rutin Kaydı Olanlar (' + actTrkCnt + ')';
+
+          var tbody = document.getElementById('babyFamilyDirectoryTbody');
+          if (!tbody || !Array.isArray(bfd.items)) return;
+          if (bfd.items.length === 0) {{
+            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="8" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
+            return;
+          }}
+
+          var htmlOut = '';
+          for (var i = 0; i < bfd.items.length; i++) {{
+            var r = bfd.items[i];
+            var idx = i + 1;
+            var rPlat = String(r.platform || 'all').toLowerCase();
+            var platBadge = '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">📱 Mobil/Web</span>';
+            if (rPlat === 'ios') platBadge = '<span class="badge badge-meta">🍏 iOS</span>';
+            else if (rPlat === 'android') platBadge = '<span class="badge badge-gp">🤖 Android</span>';
+
+            var isVip = Boolean(r.vip_active);
+            var isMulti = Boolean(r.is_multi_member);
+            var totAct = Number(r.total_activity_count || 0);
+            var vipBadge = isVip
+              ? '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669;">👑 ' + escapeHtmlJs(r.vip_plan_label || 'VIP') + '</span>'
+              : '<span class="badge" style="background:rgba(148,163,184,0.15); color:var(--text-muted);">🆓 Ücretsiz</span>';
+
+            var premW = Number(r.premature_weeks || 0);
+            var premChip = premW > 0 ? (' <span class="kpi-micro-chip">🌱 +' + premW + ' Hf Prematüre</span>') : '';
+
+            var pU = r.primary_user || {{}};
+            var e1U = r.extra_user_1 || {{}};
+            var e2U = r.extra_user_2 || {{}};
+
+            var pCell =
+              '<div style="font-weight:800; color:var(--text-primary);">' + escapeHtmlJs(pU.nickname || 'Ebeveyn') + '</div>' +
+              '<div style="font-size:11px; color:#7C3AED; font-weight:700;">' + escapeHtmlJs(pU.role_label || '👩‍🍼 Anne') + '</div>' +
+              '<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 ' + escapeHtmlJs(pU.device_uid_short || '—') + ' • 🕒 ' + escapeHtmlJs(pU.last_seen_tr || '—') + '</div>';
+
+            var e1Cell = e1U.connected
+              ? ('<div><span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10px; padding:2px 7px;">🟢 1. Ek Bağlı</span></div>' +
+                 '<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">' + escapeHtmlJs(e1U.nickname || 'Eş / Baba') + '</div>' +
+                 '<div style="font-size:11px; color:#2563EB; font-weight:700;">' + escapeHtmlJs(e1U.role_label || '👨‍🍼 Baba / Eş') + '</div>' +
+                 '<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 ' + escapeHtmlJs(e1U.device_uid_short || '—') + ' • 🕒 ' + escapeHtmlJs(e1U.last_seen_tr || '—') + '</div>')
+              : ('<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (2. Üye)</span>' +
+                 '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz eş / baba katılmadı</div>');
+
+            var e2Cell = e2U.connected
+              ? ('<div><span class="badge" style="background:rgba(124,58,237,0.16); color:#7C3AED; font-size:10px; padding:2px 7px;">🟢 2. Ek Bağlı</span></div>' +
+                 '<div style="font-weight:800; color:var(--text-primary); margin-top:2px;">' + escapeHtmlJs(e2U.nickname || 'Bakıcı / Anneanne') + '</div>' +
+                 '<div style="font-size:11px; color:#D97706; font-weight:700;">' + escapeHtmlJs(e2U.role_label || '👵 Anneanne / Bakıcı') + '</div>' +
+                 '<div style="font-size:10.5px; color:var(--text-muted); font-variant-numeric:tabular-nums;">📱 ' + escapeHtmlJs(e2U.device_uid_short || '—') + ' • 🕒 ' + escapeHtmlJs(e2U.last_seen_tr || '—') + '</div>')
+              : ('<span class="badge" style="background:rgba(148,163,184,0.13); color:var(--text-muted); font-size:10.5px;">⚪ Boş Koltuk (3. Üye)</span>' +
+                 '<div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">Henüz 2. ek kullanıcı yok</div>');
+
+            var liveSlp = r.active_sleep_actor
+              ? ('<div style="margin-top:3px;"><span class="badge" style="background:rgba(244,162,97,0.18); color:#D97706; font-size:10px;">🌙 Şu An Uyuyor (' + escapeHtmlJs(r.active_sleep_actor) + ')</span></div>')
+              : '';
+            var verChip = r.app_version ? (' • v' + escapeHtmlJs(r.app_version)) : '';
+
+            htmlOut += '<tr class="baby-directory-row" data-platform="' + escapeHtmlJs(rPlat) + '" data-multi="' + (isMulti ? '1' : '0') + '" data-vip="' + (isVip ? '1' : '0') + '" data-active="' + (totAct > 0 ? '1' : '0') + '" style="' + (isMulti ? 'background:rgba(16,185,129,0.05);' : '') + '">' +
+              '<td style="font-weight:800; color:var(--text-muted); font-variant-numeric:tabular-nums;">#' + idx + '</td>' +
+              '<td>' +
+                '<div style="font-weight:800; color:var(--text-primary); font-size:13px;">👶 ' + escapeHtmlJs(r.baby_name || 'Bebeğim') + '</div>' +
+                '<div style="font-size:11.5px; color:var(--text-secondary); font-weight:600; margin-top:2px;">🎂 ' + escapeHtmlJs(r.birth_date_str || '—') + ' • <strong>' + escapeHtmlJs(r.age_label || '—') + '</strong></div>' +
+                '<div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-top:4px;">' +
+                  '<span class="kpi-micro-chip">' + escapeHtmlJs(r.gender_label || '👶 Bebek') + '</span>' +
+                  '<span class="kpi-micro-chip">' + escapeHtmlJs(r.age_bucket || '') + '</span>' + premChip +
+                '</div>' +
+              '</td>' +
+              '<td>' +
+                '<div style="font-family:monospace; font-weight:800; font-size:12.5px; color:#D97706; letter-spacing:0.6px;">🔑 ' + escapeHtmlJs(r.invite_code || '—') + '</div>' +
+                '<div style="margin-top:4px; display:flex; align-items:center; gap:4px; flex-wrap:wrap;">' +
+                  vipBadge +
+                  '<span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px;">👨‍👩‍👧 ' + escapeHtmlJs(r.seats_badge || '1/3 Üye') + '</span>' +
+                '</div>' +
+              '</td>' +
+              '<td>' + pCell + '</td>' +
+              '<td>' + e1Cell + '</td>' +
+              '<td>' + e2Cell + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums;">' +
+                '<div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
+                  '<span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">🌙 ' + Number(r.sleep_logs_count || 0) + ' Uyku</span>' +
+                  '<span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">🍼 ' + Number(r.routine_logs_count || 0) + ' Rutin</span>' +
+                '</div>' +
+                '<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">💉 ' + Number(r.vaccines_count || 0) + ' Aşı • ⚡ ' + Number(r.leaps_count || 0) + ' Atak</div>' +
+                liveSlp +
+              '</td>' +
+              '<td style="font-variant-numeric:tabular-nums;">' +
+                '<div>' + platBadge + ' <span style="font-size:11px; color:var(--text-muted); font-weight:700;">' + escapeHtmlJs(r.country || 'TR') + verChip + '</span></div>' +
+                '<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">⚡ Son: <strong>' + escapeHtmlJs(r.last_active_tr || '—') + '</strong></div>' +
+                '<div style="font-size:10.5px; color:var(--text-muted);">📅 Kayıt: ' + escapeHtmlJs(r.created_at_tr || '—') + '</div>' +
+              '</td>' +
+            '</tr>';
+          }}
+          tbody.innerHTML = htmlOut;
+          filterBabyFamilyDirectory();
+        }}
+
+        async function refreshBabyFamilyDirectoryNow() {{
+          var btn = document.getElementById('btnRefreshBabyDirectory');
+          var badge = document.getElementById('bfdLiveSyncStatusBadge');
+          var origTxt = btn ? btn.textContent : '🔄 Şimdi Senkronla';
+          if (btn) {{
+            btn.disabled = true;
+            btn.textContent = '⏳ Senkronlanıyor...';
+          }}
+          try {{
+            var res = await fetch('/api/v1/analytics/summary?period={clean_period}', {{
+              headers: {{ 'Accept': 'application/json' }},
+              credentials: 'same-origin'
+            }});
+            if (res.ok) {{
+              var data = await res.json();
+              if (data.baby_family_directory) {{
+                updateBabyFamilyDirectoryDom(data.baby_family_directory);
+              }}
+              if (badge) {{
+                var nowStr = new Date().toLocaleTimeString('tr-TR', {{ hour: '2-digit', minute: '2-digit', second: '2-digit' }});
+                badge.textContent = '🟢 Senkronlandı (' + nowStr + ')';
+              }}
+            }}
+          }} catch (_re) {{
+          }} finally {{
+            if (btn) {{
+              btn.disabled = false;
+              btn.textContent = origTxt;
+            }}
+          }}
+        }}
+
         function filterInAppFeedbacks(inputEl) {{
           var listEl = document.getElementById('inAppFeedbacksList');
           if (!listEl) return;
@@ -14322,6 +15369,7 @@ def analytics_dashboard_page(
           filterTableByQuery(document.getElementById('liveClicksSearchInput'), 'liveClicksTbody');
           filterTableByQuery(document.getElementById('notificationHistorySearchInput'), 'notificationHistoryTbody');
           filterInAppFeedbacks(document.getElementById('inAppFeedbacksSearchInput'));
+          filterBabyFamilyDirectory();
         }}
 
         function toggleDetailWrap(wrapId, btnId) {{
@@ -14881,6 +15929,8 @@ def analytics_dashboard_page(
             localStorage.setItem('mishil_dash_active_tab', tabId);
             if (tabId === 'tab6') {{
               renderLivePulsePhonePreview();
+            }} else if (tabId === 'tab7') {{
+              refreshBabyFamilyDirectoryNow();
             }}
           }}
           var heroCard = document.getElementById('conversionBridgeCard');
@@ -15359,6 +16409,8 @@ def analytics_dashboard_page(
             jumpToInAppFeedbacks();
           }} else if (window.location.hash === '#satisfactionPulseCard' || window.location.hash === '#notifications') {{
             jumpToNotificationCenter();
+          }} else if (window.location.hash === '#babyFamilyDirectoryCard' || window.location.hash === '#users') {{
+            jumpToBabyFamilyDirectory();
           }} else if (savedTab && document.getElementById('tabPane_' + savedTab)) {{
             switchTab(savedTab);
           }}
@@ -15451,6 +16503,9 @@ def analytics_dashboard_page(
               }}
               if (data.satisfaction_pulse) {{
                 updateSatisfactionPulseDom(data.satisfaction_pulse, data.satisfaction_pulse_history);
+              }}
+              if (data.baby_family_directory) {{
+                updateBabyFamilyDirectoryDom(data.baby_family_directory);
               }}
               if (data.in_app_feedbacks) {{
                 var fbObj = data.in_app_feedbacks;

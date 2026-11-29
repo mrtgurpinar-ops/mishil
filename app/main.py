@@ -872,6 +872,14 @@ def admin_notifications_shortcut(request: Request, pin: Optional[str] = None):
     return RedirectResponse(url=f"/api/v1/analytics/dashboard{pin_param}#satisfactionPulseCard")
 
 
+@app.get("/admin/users", response_class=HTMLResponse, tags=["Admin"])
+@app.get("/admin/families", response_class=HTMLResponse, tags=["Admin"])
+def admin_users_shortcut(request: Request, pin: Optional[str] = None):
+    """Direct shortcut for the Baby-Centric Users & Family Members (Primary + 1st & 2nd Extra Users) Directory tab."""
+    pin_param = f"?pin={pin}" if pin else ""
+    return RedirectResponse(url=f"/api/v1/analytics/dashboard{pin_param}#babyFamilyDirectoryCard")
+
+
 @app.get("/admin/analytics", response_class=HTMLResponse, tags=["Admin"])
 @app.get("/admin/clicks", response_class=HTMLResponse, tags=["Admin"])
 def admin_analytics_shortcut(request: Request, pin: Optional[str] = None):

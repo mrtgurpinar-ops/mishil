@@ -24998,7 +24998,8 @@
                       payload: {
                         pulseId: pData.pulse_id,
                         title: titleTxt || 'Mışıl Baby',
-                        body: qTxt || ''
+                        body: qTxt || '',
+                        ctaAction: _ctaAction
                       }
                     }));
                   } catch (_npErr) {}
@@ -25014,6 +25015,7 @@
                 closeBtn.onclick = function() {
                   localStorage.setItem(_seenKey, '1');
                   card.remove();
+                  if (typeof window.__flushPendingCampaignTapAck === 'function') window.__flushPendingCampaignTapAck(pData.pulse_id);
                 };
               }
               var satBtn = document.getElementById('btnPulseSatisfied');
@@ -25021,6 +25023,7 @@
                 satBtn.onclick = function() {
                   localStorage.setItem(_seenKey, '1');
                   card.remove();
+                  if (typeof window.__flushPendingCampaignTapAck === 'function') window.__flushPendingCampaignTapAck(pData.pulse_id);
                   fetch(apiBase + '/api/v1/analytics/satisfaction-pulse/respond', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -25038,6 +25041,7 @@
                 issBtn.onclick = function() {
                   localStorage.setItem(_seenKey, '1');
                   card.remove();
+                  if (typeof window.__flushPendingCampaignTapAck === 'function') window.__flushPendingCampaignTapAck(pData.pulse_id);
                   fetch(apiBase + '/api/v1/analytics/satisfaction-pulse/respond', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -25057,6 +25061,98 @@
           window.__mishilPulseCheckInFlight = false;
         }
       }
+      window.__pendingCampaignTapAckByPulse = window.__pendingCampaignTapAckByPulse || {};
+      window.__flushPendingCampaignTapAck = function(pulseId) {
+        try {
+          var pid = String(pulseId || '').trim();
+          if (!pid) return;
+          localStorage.setItem('mishil_pulse_tap_done_' + pid, '1');
+          var dKey = window.__pendingCampaignTapAckByPulse && window.__pendingCampaignTapAckByPulse[pid];
+          if (!dKey) return;
+          delete window.__pendingCampaignTapAckByPulse[pid];
+          if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'CAMPAIGN_TAP_ACK',
+              payload: { pulseId: pid, dedupKey: dKey }
+            }));
+          }
+        } catch (_fackErr) {}
+      };
+
+      window.handleNativeCampaignNotificationTap = function(pulseId, ctaAction, dedupKey) {
+        try {
+          var cleanPid = String(pulseId || '').trim();
+          var cleanCta = String(ctaAction || 'satisfaction_vote').trim().toLowerCase();
+          var cleanKey = String(dedupKey || cleanPid).trim();
+          if (!cleanPid) return false;
+
+          var sendAckToNative = function() {
+            if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+              try {
+                window.ReactNativeWebView.postMessage(JSON.stringify({
+                  type: 'CAMPAIGN_TAP_ACK',
+                  payload: { pulseId: cleanPid, dedupKey: cleanKey }
+                }));
+              } catch (_ackErr) {}
+            }
+          };
+
+          var tapDoneKey = 'mishil_pulse_tap_done_' + cleanPid;
+          if (localStorage.getItem(tapDoneKey) === '1') {
+            sendAckToNative();
+            return false;
+          }
+
+          var _duid = localStorage.getItem('mishil_device_uid') || devUid || 'msl_anon';
+          var _ua = (navigator.userAgent || '').toLowerCase();
+          var _os = _ua.indexOf('android') > -1 ? 'android' : 'ios';
+
+          if (cleanCta === 'family_invite') {
+            localStorage.setItem(tapDoneKey, '1');
+            localStorage.setItem('mishil_pulse_done_' + cleanPid, '1');
+            var existingPopup = document.getElementById('mishil-satisfaction-pulse-banner');
+            if (existingPopup) existingPopup.remove();
+            fetch(apiBase + '/api/v1/analytics/satisfaction-pulse/respond', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ pulse_id: cleanPid, device_uid: _duid, outcome: 'satisfied', platform: _os, app_version: _activeAppVer })
+            }).catch(function() {});
+            if (typeof openFamilyQuickHub === 'function') {
+              openFamilyQuickHub();
+            }
+            sendAckToNative();
+            return true;
+          }
+
+          if (cleanCta === 'dismiss_only') {
+            localStorage.setItem(tapDoneKey, '1');
+            localStorage.setItem('mishil_pulse_done_' + cleanPid, '1');
+            var existingDismissPopup = document.getElementById('mishil-satisfaction-pulse-banner');
+            if (existingDismissPopup) existingDismissPopup.remove();
+            fetch(apiBase + '/api/v1/analytics/satisfaction-pulse/respond', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ pulse_id: cleanPid, device_uid: _duid, outcome: 'satisfied', platform: _os, app_version: _activeAppVer })
+            }).catch(function() {});
+            sendAckToNative();
+            return true;
+          }
+
+          // satisfaction_vote: Kullanıcıya 'Evet Düzeldi / Sorun Var' seçimi yaptırmadan otomatik 'satisfied' veya ACK yazma;
+          // ACK yalnızca kullanıcı pop-up üzerindeki butonlardan birine (Evet Düzeldi / Sorun Var / Kapat) bastığında gönderilir.
+          window.__pendingCampaignTapAckByPulse[cleanPid] = cleanKey;
+          if (!document.getElementById('mishil-satisfaction-pulse-banner')) {
+            localStorage.removeItem('mishil_pulse_done_' + cleanPid);
+            if (typeof window.triggerMishilSatisfactionPulseCheck === 'function') {
+              window.triggerMishilSatisfactionPulseCheck(80);
+            }
+          }
+          return true;
+        } catch (_tpe) {
+          return false;
+        }
+      };
+
       window.triggerMishilSatisfactionPulseCheck = function(delayMs) {
         if (window.__mishilPulseCheckTimer) {
           clearTimeout(window.__mishilPulseCheckTimer);
