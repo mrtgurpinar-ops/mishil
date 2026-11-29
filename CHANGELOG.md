@@ -2,6 +2,19 @@
  
 Tüm önemli değişiklikler bu dosyada belgelenecektir.
 
+## [4.58.17-family-invite-whatsapp-and-pulse-guard-fix] - 2026-11-29 (Railway Canlı Yayın — Bildirim Merkezi `family_invite` Pop-up'ında `OPEN_URL` → `https://wa.me/` Doğrudan WhatsApp Kişi Seçme Yönlendirmesi, Pop-up Açılışında Tekilleştirilmiş `syncFamilyToCloud` Bulut Kaydı (`404 Aile Kodu Bulunamadı` Önleme), Gün İçi Tekrar Açılışlarda `_todayActiveKey` Erken `return` Kaynaklı Pop-up Engellenmesi Onarımı, `getVerifiedSubscriptionProofForFamily` İle T-0 `original_transaction_id` + `purchase_token` Aile VIP Mirası Kanıtı ve `/invite/{code}` Deep-Link Otomatik Kod Doldurma • 🟢 Yeni Native EAS Build Gerekmez)
+### 👨‍👩‍👧💬 Bildirim Merkezi Aile Kodu WhatsApp Daveti, Bulut Senkronu & Gün İçi Pop-up Tetikleme Onarımı (`public/app.html`, `app/main.py`, `mobile/app/+native-intent.tsx`, `mobile/components/MishilUnifiedWebView.tsx`, `mobile/tests/nativeIntent.test.ts`, `mobile/features/webview/offlineHtml.generated.ts`)
+1. **Seviye 2 3'lü Gerçek CLI Konsensüsü (`AGENTS.md §5.1–§5.2`):**
+   - **Claude Code CLI (`task-105`, `task-128`, `task-239`)** ve **Codex CLI (`task-84`, `task-117`, `task-190`, `task-225`, `task-236`, `task-273` — `gpt-6-luna`)** gerçek terminal çıktılarıyla kök neden, plan ve `git diff` üzerinde doğrulandı (`87/87 Jest PASS`, `27/27 pytest PASS`, `node -e` JS syntax 0 hata, `tsc --noEmit` 0 hata).
+2. **Doğrudan WhatsApp Davet Yönlendirmesi (`shareFamilyInviteLink({ preferWhatsApp: true })`):**
+   - Bildirim Merkezi `family_invite` pop-up'ındaki **"👨‍👩‍👧 Eşimi / Ailemi WhatsApp'tan Davet Et"** butonuna tıklandığında davet metni ve `/invite/{code}` bağlantısı hem panoya kopyalanır hem de `https://wa.me/?text=...` adresi mevcut native `OPEN_URL` köprüsüyle (`MishilUnifiedWebView.tsx` `Linking.openURL`) aynı senkron tıklama turunda açılarak doğrudan WhatsApp kişi seçme ekranını getirir.
+3. **Pop-up Açılışında Anında Bulut Senkronu & T-0 Aile VIP Kanıtı (`syncFamilyToCloud` & `getVerifiedSubscriptionProofForFamily`):**
+   - `family_invite` pop-up'ı ekrana çizildiği anda (kullanıcı butona basmayıp 6 haneli kodu eşine sözlü söylese bile) `syncFamilyToCloud(_fCodeDisp)` `inFlightFamilyCloudSyncPromise` kilidiyle tekilleştirilerek çağrılır ve dönen resmi kod `#pulseFamilyCodeText` alanına yazılır.
+   - `/family/create` ve `/family/sync` isteklerine `subscriber_id` yanında `original_transaction_id` (max 128) ve `purchase_token` (max 512) eklenerek T-0 yeni VIP annelerin ailesinde de davetli eşin (`family_vip`) Paywall'a takılması önlendi.
+4. **Gün İçi Tekrar Açılışlarda Pop-up Tetikleme & Deep-Link Otomatik Kod Doldurma (`triggerMishilSatisfactionPulseCheck` & `extractFamilyInviteCodeFromDeepLink`):**
+   - `checkActiveSatisfactionPulse()` fonksiyonu, günlük aktiflik sinyalinin (`_todayActiveKey === '1'`) erken `return;` satırının üstüne taşındı ve `window.syncSubscriberToAnalytics` sonrasında `triggerMishilSatisfactionPulseCheck(400)` yeniden tetiklemesi eklendi; böylece uygulamayı sabah açmış olan aktif VIP annelerin gün içinde yayınlanan yeni pop-up'ları kaçırması engellendi.
+   - `/invite/{code}` sayfasından gelen `misilbaby://sleep?code=XXXXXX` deep-link'lerindeki `?code=` parametresi `extractFamilyInviteCodeFromDeepLink` ve `window.applyIncomingFamilyInviteCode` ile yakalanarak Aileye Katıl penceresinin kod hazır yazılı şekilde açılması sağlandı; `offlineHtml.generated.ts` yenilendi.
+
 ## [4.58.16-remove-lullaby-new12-badges] - 2026-11-29 (Yerel Doğrulama — Ana Ekran Ninniler Kartı Üzerindeki `✨ +12 YENİ` Rozetinin, Sesler Sekmesi Üst Karşılama Kartının (`#sounds-new30-banner`) ve Tekil Ses Kartlarındaki `✨ YENİ` Etiketlerinin Kaldırılması • 🟢 Yeni Native EAS Build Gerekmez)
 ### 🎧✨ Ninniler & Sakinleştirici Sesler `+12 YENİ` Tanıtım Rozetlerinin Temizlenmesi (`public/app.html`, `mobile/features/webview/offlineHtml.generated.ts`)
 1. **3'lü Gerçek CLI Konsensüsü & Doğrulama (`AGENTS.md §5.1–§5.2`):**

@@ -34,7 +34,7 @@ import {
 } from '../features/notifications/careNotificationEngine';
 import { storage, APP_LANG_KEY } from '../lib/storage';
 import { triggerNativeStoreReview, NATIVE_REVIEW_STORAGE_KEY } from '../features/review/storeReviewService';
-import { isSleepDeepLink } from '../app/+native-intent';
+import { isSleepDeepLink, extractFamilyInviteCodeFromDeepLink } from '../app/+native-intent';
 import {
   initMetaSdkAndActivateApp,
   logMetaOnboardingCompleted,
@@ -131,6 +131,7 @@ export default function MishilUnifiedWebView() {
   const purchaseStartedAtRef = useRef(0);
   const statusRef = useRef<Status>('loading');
   const pendingSleepDeepLinkRef = useRef(false);
+  const pendingInviteCodeRef = useRef<string | null>(null);
 
   const isPurchaseLockActive = useCallback(() => {
     if (!isPurchaseInProgressRef.current) return false;
@@ -236,13 +237,18 @@ export default function MishilUnifiedWebView() {
   }, []);
 
   // Kilit ekranı Canlı Uyku Etkinliği / bildirimi (misilbaby://sleep) tıklandığında WebView'i yeniden yüklemeden MışılSpot'a odakla
-  const focusSleepViewInWebView = useCallback(() => {
+  const focusSleepViewInWebView = useCallback((inviteCode?: string | null) => {
     void nativeLiveSleep.reconcileNativeLiveSleepOnLaunch().then(() => sendLockscreenStateSync());
+    const cleanCode = inviteCode && /^[A-Z0-9-]{4,12}$/.test(inviteCode) ? inviteCode : null;
+    const inviteLine = cleanCode
+      ? `if (typeof window.applyIncomingFamilyInviteCode === 'function') { window.applyIncomingFamilyInviteCode(${JSON.stringify(cleanCode)}); }`
+      : '';
     webviewRef.current?.injectJavaScript(`
       (function(){
         try {
+          ${inviteLine}
           var onbDone = localStorage.getItem('mishil_onboarding_completed') === 'true';
-          if (onbDone) {
+          if (onbDone && !${cleanCode ? 'true' : 'false'}) {
             if (typeof switchTab === 'function') switchTab('home');
             if (typeof switchHomeSegment === 'function') switchHomeSegment('sweetspot');
             if (typeof loadBabyProfile === 'function') loadBabyProfile();
@@ -257,14 +263,17 @@ export default function MishilUnifiedWebView() {
   useEffect(() => {
     let lastHandledAt = 0;
     const handleIncomingDeepLink = (url?: string | null) => {
-      if (!isSleepDeepLink(url)) return;
+      const inviteCode = extractFamilyInviteCodeFromDeepLink(url);
+      const isSleep = isSleepDeepLink(url);
+      if (!isSleep && !inviteCode) return;
       const now = Date.now();
       if (now - lastHandledAt < 500) return;
       lastHandledAt = now;
       if (statusRef.current === 'ready') {
-        focusSleepViewInWebView();
+        focusSleepViewInWebView(inviteCode);
       } else {
-        pendingSleepDeepLinkRef.current = true;
+        if (isSleep) pendingSleepDeepLinkRef.current = true;
+        if (inviteCode) pendingInviteCodeRef.current = inviteCode;
       }
     };
 
@@ -650,9 +659,11 @@ export default function MishilUnifiedWebView() {
     setStatus('ready');
     // Native olduğumuzu web tarafına bildir ve yerel AsyncStorage'daki verileri hidrate et
     void hydrateWebViewStorage().finally(() => {
-      if (pendingSleepDeepLinkRef.current) {
+      if (pendingSleepDeepLinkRef.current || pendingInviteCodeRef.current) {
+        const codeToApply = pendingInviteCodeRef.current;
         pendingSleepDeepLinkRef.current = false;
-        focusSleepViewInWebView();
+        pendingInviteCodeRef.current = null;
+        focusSleepViewInWebView(codeToApply);
       }
     });
     webviewRef.current?.injectJavaScript(`

@@ -13911,10 +13911,29 @@
     try {
       const m = window.__MISHIL_SUB_META__ || {};
       const subId = m.subscriberId || m.originalTransactionId || m.originalAppUserId || '';
-      if (subId) return String(subId);
+      if (subId) return String(subId).slice(0, 128);
       if (m.purchaseToken) return 'GPA_TOKEN_' + String(m.purchaseToken).slice(0, 24);
     } catch (_vse) {}
     return undefined;
+  }
+
+  function getVerifiedSubscriptionProofForFamily() {
+    try {
+      const m = window.__MISHIL_SUB_META__ || {};
+      const rawSubId = String(m.subscriberId || m.originalTransactionId || m.originalAppUserId || '').trim();
+      const rawOrigTx = m.originalTransactionId ? String(m.originalTransactionId).trim() : '';
+      const rawPurchaseTok = m.purchaseToken ? String(m.purchaseToken).trim() : '';
+      const subscriberId = rawSubId
+        ? rawSubId.slice(0, 128)
+        : (rawPurchaseTok ? ('GPA_TOKEN_' + rawPurchaseTok.slice(0, 24)) : undefined);
+      return {
+        subscriber_id: subscriberId || undefined,
+        original_transaction_id: (rawOrigTx && rawOrigTx.length <= 128) ? rawOrigTx : (rawOrigTx ? rawOrigTx.slice(0, 128) : undefined),
+        purchase_token: (rawPurchaseTok && rawPurchaseTok.length <= 512) ? rawPurchaseTok : undefined
+      };
+    } catch (_vpfe) {
+      return { subscriber_id: undefined, original_transaction_id: undefined, purchase_token: undefined };
+    }
   }
 
   function applyFamilyVipStateFromServer(fam) {
@@ -14508,70 +14527,94 @@
     if (typeof updateSubscriptionStatusUI === 'function') updateSubscriptionStatusUI();
   }
 
+  let inFlightFamilyCloudSyncPromise = null;
+  let inFlightFamilyCloudSyncKey = '';
   async function syncFamilyToCloud(code, babyName, birthDate, creatorRole, creatorName) {
-    try {
-      const url = `${getApiBaseUrl()}/family/create`;
-      const devUid = getOrCreateMishilDeviceUid();
-      const _b = typeof getBaby === 'function' ? getBaby() : null;
-      const effBabyName = babyName || (_b && _b.name) || localStorage.getItem('mishil_baby_name') || getDefaultBabyName();
-      const effBirthDate = (birthDate || (_b && _b.bdate) || localStorage.getItem('mishil_baby_bdate') || getLocalDateIsoString(clampedAddMonths(new Date(), -3))).slice(0, 10);
-      const effRole = creatorRole || localStorage.getItem('mishil_user_role') || 'mother';
-      const effName = creatorName || localStorage.getItem('mishil_user_name') || getDefaultParentRoleName(effRole);
-      const isVipNow = typeof isPaidOrVerifiedVip === 'function' ? isPaidOrVerifiedVip() : (localStorage.getItem('mishil_subscription_active') === 'true');
-      const rawPlan = localStorage.getItem('mishil_subscription_plan');
-      const planNow = isVipNow ? ((rawPlan && rawPlan !== 'free' && rawPlan !== 'family_vip') ? rawPlan : (localStorage.getItem('mishil_selected_plan') || 'yearly')) : 'free';
-      let checkedLeaps = {};
-      try { checkedLeaps = JSON.parse(localStorage.getItem('mishil_checked_leaps') || '{}') || {}; } catch (_cle) {}
+    const targetCode = code || localStorage.getItem('mishil_family_code') || '';
+    if (inFlightFamilyCloudSyncPromise && inFlightFamilyCloudSyncKey === targetCode) {
+      return inFlightFamilyCloudSyncPromise;
+    }
+    inFlightFamilyCloudSyncKey = targetCode;
+    const thisPromise = (async () => {
+      try {
+        const url = `${getApiBaseUrl()}/family/create`;
+        const devUid = getOrCreateMishilDeviceUid();
+        const _b = typeof getBaby === 'function' ? getBaby() : null;
+        const effBabyName = babyName || (_b && _b.name) || localStorage.getItem('mishil_baby_name') || getDefaultBabyName();
+        const effBirthDate = (birthDate || (_b && _b.bdate) || localStorage.getItem('mishil_baby_bdate') || getLocalDateIsoString(clampedAddMonths(new Date(), -3))).slice(0, 10);
+        const effRole = creatorRole || localStorage.getItem('mishil_user_role') || 'mother';
+        const effName = creatorName || localStorage.getItem('mishil_user_name') || getDefaultParentRoleName(effRole);
+        const isVipNow = typeof isPaidOrVerifiedVip === 'function' ? isPaidOrVerifiedVip() : (localStorage.getItem('mishil_subscription_active') === 'true');
+        const rawPlan = localStorage.getItem('mishil_subscription_plan');
+        const planNow = isVipNow ? ((rawPlan && rawPlan !== 'free' && rawPlan !== 'family_vip') ? rawPlan : (localStorage.getItem('mishil_selected_plan') || 'yearly')) : 'free';
+        let checkedLeaps = {};
+        try { checkedLeaps = JSON.parse(localStorage.getItem('mishil_checked_leaps') || '{}') || {}; } catch (_cle) {}
+        const subProof = getVerifiedSubscriptionProofForFamily();
 
-      const res = await fetchWithTimeout(url, {
-        method: 'POST',
-        headers: getFamilyAuthHeaders(),
-        body: JSON.stringify({
-          invite_code: code || localStorage.getItem('mishil_family_code') || undefined,
-          family_name: `${effBabyName}'in Ailesi`,
-          creator_role: effRole,
-          creator_name: effName,
-          device_uid: devUid,
-          baby_name: effBabyName,
-          birth_date: effBirthDate,
-          subscription_active: isVipNow,
-          subscription_plan: planNow,
-          subscriber_id: getVerifiedSubscriberIdForFamily(),
-          checked_vaccines: getCompletedVaccines(),
-          checked_leaps: checkedLeaps,
-          manual_leap: localStorage.getItem('mishil_manual_leap') ? parseInt(localStorage.getItem('mishil_manual_leap'), 10) : null,
-          active_sleep_start_iso: localStorage.getItem('mishil_live_sleep_start') || null
-        }),
-        timeout: 5000
-      });
-      if (res && res.ok) {
-        const data = await res.json();
-        if (data && data.invite_code) {
-          localStorage.setItem('mishil_family_code', data.invite_code);
-        }
-        if (data && data.member_token) {
-          localStorage.setItem('mishil_family_member_token', data.member_token);
-        }
-        if (data && data.realtime_token) {
-          const prevRt = localStorage.getItem('mishil_realtime_token');
-          localStorage.setItem('mishil_realtime_token', data.realtime_token);
-          if (prevRt !== data.realtime_token && typeof reconnectRealtimeWebSocket === 'function') {
-            reconnectRealtimeWebSocket();
+        const res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: getFamilyAuthHeaders(),
+          body: JSON.stringify({
+            invite_code: code || localStorage.getItem('mishil_family_code') || undefined,
+            family_name: `${effBabyName}'in Ailesi`,
+            creator_role: effRole,
+            creator_name: effName,
+            device_uid: devUid,
+            baby_name: effBabyName,
+            birth_date: effBirthDate,
+            subscription_active: isVipNow,
+            subscription_plan: planNow,
+            subscriber_id: subProof.subscriber_id,
+            original_transaction_id: subProof.original_transaction_id,
+            purchase_token: subProof.purchase_token,
+            checked_vaccines: getCompletedVaccines(),
+            checked_leaps: checkedLeaps,
+            manual_leap: localStorage.getItem('mishil_manual_leap') ? parseInt(localStorage.getItem('mishil_manual_leap'), 10) : null,
+            active_sleep_start_iso: localStorage.getItem('mishil_live_sleep_start') || null
+          }),
+          timeout: 5000
+        });
+        if (res && res.ok) {
+          const data = await res.json();
+          if (data && data.invite_code) {
+            localStorage.setItem('mishil_family_code', data.invite_code);
+            const pulseCodeEl = document.getElementById('pulseFamilyCodeText');
+            if (pulseCodeEl) pulseCodeEl.textContent = data.invite_code;
           }
+          if (data && data.member_token) {
+            localStorage.setItem('mishil_family_member_token', data.member_token);
+          }
+          if (data && data.realtime_token) {
+            const prevRt = localStorage.getItem('mishil_realtime_token');
+            localStorage.setItem('mishil_realtime_token', data.realtime_token);
+            if (prevRt !== data.realtime_token && typeof reconnectRealtimeWebSocket === 'function') {
+              reconnectRealtimeWebSocket();
+            }
+          }
+          if (data && data.family) {
+            hydrateClientStateFromFamilySnapshot(data.family, { fromCreate: true });
+          } else {
+            renderFamilyMembers();
+          }
+          if (Array.isArray(activeRoutines) && activeRoutines.length > 0) {
+            pushFamilySyncDebounced({ immediate: true });
+          }
+          return (data && data.invite_code) ? data.invite_code : (localStorage.getItem('mishil_family_code') || code);
         }
-        if (data && data.family) {
-          hydrateClientStateFromFamilySnapshot(data.family, { fromCreate: true });
-        } else {
-          renderFamilyMembers();
-        }
-        if (Array.isArray(activeRoutines) && activeRoutines.length > 0) {
-          pushFamilySyncDebounced({ immediate: true });
+      } catch (e) {
+        console.warn('Aile bulut kaydı hatası (offline modda yerel devam ediyor):', e);
+      } finally {
+        if (inFlightFamilyCloudSyncPromise === thisPromise) {
+          inFlightFamilyCloudSyncPromise = null;
+          inFlightFamilyCloudSyncKey = '';
         }
       }
-    } catch (e) {
-      console.warn('Aile bulut kaydı hatası (offline modda yerel devam ediyor):', e);
-    }
+      return localStorage.getItem('mishil_family_code') || code;
+    })();
+    inFlightFamilyCloudSyncPromise = thisPromise;
+    return thisPromise;
   }
+  window.syncFamilyToCloud = syncFamilyToCloud;
 
   async function executeFamilyJoinRequest(code, role, name) {
     const cleanCode = String(code || '').trim().toUpperCase();
@@ -14826,6 +14869,7 @@
           };
         });
 
+        const subProofSync = getVerifiedSubscriptionProofForFamily();
         const res = await fetchWithTimeout(`${getApiBaseUrl()}/family/sync`, {
           method: 'POST',
           headers: getFamilyAuthHeaders(),
@@ -14841,7 +14885,9 @@
             manual_leap: localStorage.getItem('mishil_manual_leap') ? parseInt(localStorage.getItem('mishil_manual_leap'), 10) : null,
             active_sleep_start_iso: isSleeping && sleepStartTime ? sleepStartTime.toISOString() : null,
             active_sleep_actor: uName,
-            subscriber_id: getVerifiedSubscriberIdForFamily()
+            subscriber_id: subProofSync.subscriber_id,
+            original_transaction_id: subProofSync.original_transaction_id,
+            purchase_token: subProofSync.purchase_token
           }),
           timeout: 6000
         });
@@ -14896,6 +14942,31 @@
   }
   window.pullFamilySyncSnapshot = pullFamilySyncSnapshot;
 
+  let lastHandledInboundInviteCode = '';
+  function applyIncomingFamilyInviteCode(rawInputCode) {
+    try {
+      const rawCode = String(rawInputCode || '').trim().toUpperCase();
+      if (!rawCode || rawCode === 'MSL782' || !/^[A-Z0-9-]{4,12}$/.test(rawCode)) return false;
+      const currentCode = localStorage.getItem('mishil_family_code');
+      if (currentCode === rawCode && getFamilyMemberToken()) return false;
+      const inp = document.getElementById('join-family-code');
+      if (inp) inp.value = rawCode;
+      const settingsInp = document.getElementById('settings-join-family-code');
+      if (settingsInp) settingsInp.value = rawCode;
+      if (lastHandledInboundInviteCode === rawCode && document.getElementById('modal-join-family')?.classList.contains('active')) {
+        return true;
+      }
+      lastHandledInboundInviteCode = rawCode;
+      setTimeout(() => {
+        openJoinFamilyModal();
+      }, 220);
+      return true;
+    } catch (_aice) {
+      return false;
+    }
+  }
+  window.applyIncomingFamilyInviteCode = applyIncomingFamilyInviteCode;
+
   function handleInboundFamilyInviteUrl() {
     try {
       const params = new URLSearchParams(window.location.search || '');
@@ -14905,13 +14976,7 @@
         const cleanUrl = window.location.pathname + (params.get('lang') ? `?lang=${encodeURIComponent(params.get('lang'))}` : '') + (window.location.hash || '');
         window.history.replaceState({}, document.title, cleanUrl);
       } catch (_hre) {}
-      const currentCode = localStorage.getItem('mishil_family_code');
-      if (currentCode === rawCode && getFamilyMemberToken()) return;
-      const inp = document.getElementById('join-family-code');
-      if (inp) inp.value = rawCode;
-      setTimeout(() => {
-        openJoinFamilyModal();
-      }, 280);
+      applyIncomingFamilyInviteCode(rawCode);
     } catch (_iue) {}
   }
 
@@ -14957,15 +15022,15 @@
     showToast(trEnDe('Üye silindi.', 'Member removed.', 'Mitglied entfernt.'));
   }
 
-  function shareFamilyInviteLink() {
+  function shareFamilyInviteLink(opts) {
     hapticPulse();
+    const options = (opts && typeof opts === 'object') ? opts : {};
+    const preferWhatsApp = Boolean(options.preferWhatsApp);
     const baby = getBaby() || { name: getDefaultBabyName() };
     const code = getOrGenerateFamilyCode();
     const uRole = localStorage.getItem('mishil_user_role') || 'mother';
     const uName = localStorage.getItem('mishil_user_name') || getDefaultParentRoleName(uRole);
-    if (baby.bdate) {
-      syncFamilyToCloud(code, baby.name, baby.bdate, uRole, uName);
-    }
+    syncFamilyToCloud(code, baby.name, baby.bdate, uRole, uName);
     const inviteUrl = `https://mishil-production.up.railway.app/invite/${encodeURIComponent(code)}?baby=${encodeURIComponent(baby.name)}`;
     const shareTitle = trEnDe(
       `Mışıl Baby — ${baby.name} İçin Ortak Aile Takibi Daveti`,
@@ -14977,8 +15042,36 @@
       `Let's track ${baby.name}'s sleep, feeding & vaccines live together on Mışıl Baby (Up to 3 members)! Family Code: ${code}`,
       `Lass uns Schlaf, Stillen & Impfungen von ${baby.name} gemeinsam live in Mışıl Baby verfolgen (bis zu 3 Personen)! Familiencode: ${code}`
     );
+    const fullInvitePayload = `${shareText}\n${inviteUrl}`;
+    const waUrl = `https://wa.me/?text=${encodeURIComponent(fullInvitePayload)}`;
+
+    if (preferWhatsApp) {
+      copyFamilyInviteLink(fullInvitePayload);
+      if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+        try {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'OPEN_URL',
+            url: waUrl
+          }));
+          return;
+        } catch (_waPostErr) {}
+      }
+      try {
+        const winRef = window.open(waUrl, '_blank', 'noopener,noreferrer');
+        if (winRef) return;
+      } catch (_waOpenErr) {}
+    }
+
     if (window.ReactNativeWebView && !navigator.share) {
-      copyFamilyInviteLink(`${shareText}\n${inviteUrl}`);
+      if (typeof window.ReactNativeWebView.postMessage === 'function') {
+        try {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'OPEN_URL',
+            url: waUrl
+          }));
+        } catch (_rnWaErr) {}
+      }
+      copyFamilyInviteLink(fullInvitePayload);
       return;
     }
     if (navigator.share) {
@@ -14986,22 +15079,28 @@
         title: shareTitle,
         text: shareText,
         url: inviteUrl
-      }).catch(() => copyFamilyInviteLink(inviteUrl));
+      }).catch(() => copyFamilyInviteLink(fullInvitePayload));
     } else {
-      copyFamilyInviteLink(inviteUrl);
+      copyFamilyInviteLink(fullInvitePayload);
     }
   }
+  window.shareFamilyInviteLink = shareFamilyInviteLink;
 
-  function copyFamilyInviteLink(url) {
-    if (navigator.clipboard) {
+  function copyFamilyInviteLink(url, opts) {
+    const silent = Boolean(opts && opts.silent);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard.writeText(url).then(() => {
-        showToast(trEnDe(
-          '📋 Aile davet bağlantısı kopyalandı! WhatsApp\'tan eşinize gönderebilirsiniz.',
-          '📋 Family invite link copied! Send it to your partner via WhatsApp.',
-          '📋 Einladungslink kopiert! Jetzt per WhatsApp an Ihren Partner senden.'
-        ));
-      }).catch(() => showToast(`📋 Link: ${url}`));
-    } else {
+        if (!silent) {
+          showToast(trEnDe(
+            '📋 Aile davet bağlantısı kopyalandı! WhatsApp\'tan eşinize gönderebilirsiniz.',
+            '📋 Family invite link copied! Send it to your partner via WhatsApp.',
+            '📋 Einladungslink kopiert! Jetzt per WhatsApp an Ihren Partner senden.'
+          ));
+        }
+      }).catch(() => {
+        if (!silent) showToast(`📋 Link: ${url}`);
+      });
+    } else if (!silent) {
       showToast(`📋 Link: ${url}`);
     }
   }
@@ -24752,42 +24851,19 @@
                 syncFamilyToCloud(_fc, _bf.name, _bf.bdate, localStorage.getItem('mishil_user_role') || 'mother', localStorage.getItem('mishil_user_name') || '');
               }
             }
+            if (typeof window.triggerMishilSatisfactionPulseCheck === 'function') {
+              window.triggerMishilSatisfactionPulseCheck(400);
+            }
           }).catch(function() {});
         } catch (_sse) {}
       };
-      if ((localStorage.getItem('mishil_subscription_active') === 'true' || localStorage.getItem('mishil_sub_active') === 'true') && localStorage.getItem('mishil_vip_sig_v1') !== '1') {
-        localStorage.setItem('mishil_vip_sig_v1', '1');
-        window.sendMishilAnalyticsSignal('vip_started');
-        if (window.__MISHIL_SUB_META__ && (window.__MISHIL_SUB_META__.purchaseToken || window.__MISHIL_SUB_META__.originalTransactionId || window.__MISHIL_SUB_META__.subscriberId)) {
-          window.syncSubscriberToAnalytics(window.__MISHIL_SUB_META__);
-        }
-      }
-      var _todayActiveKey = 'mishil_active_' + new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
-      var _alreadyFirstOpen = (localStorage.getItem('mishil_first_open_v1') === '1');
-      if (_alreadyFirstOpen && localStorage.getItem(_todayActiveKey) === '1') return;
-      // _todayActiveKey set after successful response below
-      var ua = (navigator.userAgent || '').toLowerCase();
-      var osFam = ua.indexOf('android') > -1 ? 'android' : (/iphone|ipad|ipod/.test(ua) ? 'ios' : 'desktop');
-      var isNative = !!(window.ReactNativeWebView || window.__MISHIL_APP__);
-      var plat = isNative ? (osFam + '_native') : 'web_pwa';
-      fetch(apiBase + '/api/v1/analytics/app-open-signal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          device_uid: devUid,
-          event_type: _alreadyFirstOpen ? 'daily_active' : 'first_open',
-          os_family: osFam,
-          platform: plat,
-          app_version: _activeAppVer
-        })
-      }).then(function(r) {
-        if (r && r.ok) { localStorage.setItem('mishil_first_open_v1', '1'); localStorage.setItem(_todayActiveKey, '1'); }
-        if (typeof window.syncBabyProfileToBackend === 'function') window.syncBabyProfileToBackend(false);
-      }).catch(function() {});
 
       // Kokpitten Tetiklenen Önizlemeli Pop-up, VIP Aile Hediyesi & Çözüm Yoklaması (Campaign & Satisfaction Pulse — v4.58.12)
-      setTimeout(function checkActiveSatisfactionPulse() {
+      // NOT: Günlük aktiflik (_todayActiveKey) erken return'ünden ÖNCE tanımlanır ve çağrılır ki
+      // uygulamayı o gün daha önce açmış olan aktif VIP anneler de gün içinde yayınlanan yeni pop-up'ı görebilsin!
+      function checkActiveSatisfactionPulse() {
         try {
+          if (window.__mishilPulseCheckInFlight) return;
           if (localStorage.getItem('mishil_onboarding_completed') !== 'true') return;
           var _onbEl = document.getElementById('screen-onboarding');
           if (_onbEl && _onbEl.classList.contains('active')) return;
@@ -24798,6 +24874,7 @@
           var _planNow = localStorage.getItem('mishil_subscription_plan') || 'free';
           var _isReviewer = localStorage.getItem('mishil_reviewer_bypass') === '1';
           var _audParam = (_isVipNow && !_isReviewer && _planNow !== 'family_vip') ? 'vip_primary' : (_isVipNow ? 'vip_family' : 'free');
+          window.__mishilPulseCheckInFlight = true;
           fetch(apiBase + '/api/v1/analytics/satisfaction-pulse/active?platform=' + encodeURIComponent(_os) + '&device_uid=' + encodeURIComponent(_duid) + '&audience=' + encodeURIComponent(_audParam))
             .then(function(rp) { return rp && rp.ok ? rp.json() : null; })
             .then(function(pData) {
@@ -24851,6 +24928,9 @@
 
                 if (_ctaAction === 'family_invite') {
                   var _fCodeDisp = (typeof getOrGenerateFamilyCode === 'function') ? getOrGenerateFamilyCode() : (localStorage.getItem('mishil_family_code') || '—');
+                  if (typeof syncFamilyToCloud === 'function' && _fCodeDisp && _fCodeDisp.length >= 4) {
+                    syncFamilyToCloud(_fCodeDisp);
+                  }
                   var _mCnt = Math.min(3, Math.max(1, Array.isArray(_famMembers) ? _famMembers.length : 1));
                   var _seat2Filled = _mCnt >= 2;
                   var _seat3Filled = _mCnt >= 3;
@@ -24873,7 +24953,7 @@
                         '</div>' +
                         '<div style="display:flex; align-items:center; justify-content:space-between; background:rgba(15,13,20,0.78); border:1px solid rgba(255,255,255,0.12); border-radius:10px; padding:8px 11px;">' +
                           '<span style="font-size:11px; color:rgba(250,245,238,0.7);">6 Haneli Aile Kodunuz:</span>' +
-                          '<strong style="font-size:14px; font-weight:800; color:#F3CA8A; letter-spacing:2px;">' + escapeHtml(_fCodeDisp) + '</strong>' +
+                          '<strong id="pulseFamilyCodeText" style="font-size:14px; font-weight:800; color:#F3CA8A; letter-spacing:2px;">' + escapeHtml(_fCodeDisp) + '</strong>' +
                         '</div>' +
                       '</div>' +
                       '<button type="button" id="btnPulseSatisfied" style="width:100%; border:none; border-radius:14px; padding:13px 14px; font-size:13px; font-weight:800; background:linear-gradient(135deg,#F3CA8A 0%,#D99B4E 100%); color:#18141E; cursor:pointer; margin-bottom:8px;">' + escapeHtml(primaryLbl) + '</button>' +
@@ -24947,7 +25027,7 @@
                     body: JSON.stringify({ pulse_id: pData.pulse_id, device_uid: _duid, outcome: 'satisfied', platform: _os, app_version: _activeAppVer })
                   }).catch(function() {});
                   if (_ctaAction === 'family_invite') {
-                    if (typeof shareFamilyInviteLink === 'function') shareFamilyInviteLink();
+                    if (typeof shareFamilyInviteLink === 'function') shareFamilyInviteLink({ preferWhatsApp: true });
                   } else if (_ctaAction !== 'dismiss_only') {
                     if (typeof submitStoreRating === 'function') submitStoreRating();
                   }
@@ -24969,9 +25049,53 @@
                 };
               }
             })
-            .catch(function() {});
-        } catch (_pe) {}
-      }, 2800);
+            .catch(function() {})
+            .finally(function() {
+              window.__mishilPulseCheckInFlight = false;
+            });
+        } catch (_pe) {
+          window.__mishilPulseCheckInFlight = false;
+        }
+      }
+      window.triggerMishilSatisfactionPulseCheck = function(delayMs) {
+        if (window.__mishilPulseCheckTimer) {
+          clearTimeout(window.__mishilPulseCheckTimer);
+          window.__mishilPulseCheckTimer = null;
+        }
+        var waitMs = (typeof delayMs === 'number' && delayMs >= 0) ? delayMs : 2800;
+        window.__mishilPulseCheckTimer = setTimeout(checkActiveSatisfactionPulse, waitMs);
+      };
+      window.triggerMishilSatisfactionPulseCheck(2800);
+
+      if ((localStorage.getItem('mishil_subscription_active') === 'true' || localStorage.getItem('mishil_sub_active') === 'true') && localStorage.getItem('mishil_vip_sig_v1') !== '1') {
+        localStorage.setItem('mishil_vip_sig_v1', '1');
+        window.sendMishilAnalyticsSignal('vip_started');
+        if (window.__MISHIL_SUB_META__ && (window.__MISHIL_SUB_META__.purchaseToken || window.__MISHIL_SUB_META__.originalTransactionId || window.__MISHIL_SUB_META__.subscriberId)) {
+          window.syncSubscriberToAnalytics(window.__MISHIL_SUB_META__);
+        }
+      }
+      var _todayActiveKey = 'mishil_active_' + new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+      var _alreadyFirstOpen = (localStorage.getItem('mishil_first_open_v1') === '1');
+      if (_alreadyFirstOpen && localStorage.getItem(_todayActiveKey) === '1') return;
+      // _todayActiveKey set after successful response below
+      var ua = (navigator.userAgent || '').toLowerCase();
+      var osFam = ua.indexOf('android') > -1 ? 'android' : (/iphone|ipad|ipod/.test(ua) ? 'ios' : 'desktop');
+      var isNative = !!(window.ReactNativeWebView || window.__MISHIL_APP__);
+      var plat = isNative ? (osFam + '_native') : 'web_pwa';
+      fetch(apiBase + '/api/v1/analytics/app-open-signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_uid: devUid,
+          event_type: _alreadyFirstOpen ? 'daily_active' : 'first_open',
+          os_family: osFam,
+          platform: plat,
+          app_version: _activeAppVer
+        })
+      }).then(function(r) {
+        if (r && r.ok) { localStorage.setItem('mishil_first_open_v1', '1'); localStorage.setItem(_todayActiveKey, '1'); }
+        if (typeof window.syncBabyProfileToBackend === 'function') window.syncBabyProfileToBackend(false);
+      }).catch(function() {});
     } catch (e) {}
   })();
 </script>

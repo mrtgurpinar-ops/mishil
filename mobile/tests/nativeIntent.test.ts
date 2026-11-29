@@ -46,4 +46,14 @@ describe('Expo Router +native-intent deep-link interceptor (v4.51.1)', () => {
     expect(nativeIntent.redirectSystemPath({ path: '/', initial: true })).toBe('/');
     expect(nativeIntent.redirectSystemPath({ path: '', initial: true })).toBe('/');
   });
+
+  test('extractFamilyInviteCodeFromDeepLink extracts valid 4-12 char invite codes and rejects MSL782 or invalid strings', () => {
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink('misilbaby://sleep?code=MSL94K')).toBe('MSL94K');
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink('misilbaby://sleep?code=ab12cd&baby=Ada')).toBe('AB12CD');
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink('https://mishil-production.up.railway.app/invite/VIP882?baby=Ege')).toBe('VIP882');
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink('misilbaby://sleep?code=MSL782')).toBeNull();
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink('misilbaby://sleep')).toBeNull();
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink('')).toBeNull();
+    expect(nativeIntent.extractFamilyInviteCodeFromDeepLink(null)).toBeNull();
+  });
 });

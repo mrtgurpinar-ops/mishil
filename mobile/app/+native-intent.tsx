@@ -9,6 +9,32 @@
  * dinleyicisi tarafından WebView yeniden yüklenmeden yapılır.
  */
 
+export function extractFamilyInviteCodeFromDeepLink(urlOrPath?: string | null): string | null {
+  if (!urlOrPath || typeof urlOrPath !== 'string') return null;
+  const trimmed = urlOrPath.trim();
+  if (!trimmed) return null;
+
+  const isTrustedSchemeOrHost =
+    /^misilbaby:\/\//i.test(trimmed) ||
+    /^https?:\/\/([a-z0-9-]+\.)*(mishil-production\.up\.railway\.app|misilbaby\.com)(\/|$)/i.test(trimmed) ||
+    trimmed.startsWith('/');
+  if (!isTrustedSchemeOrHost) return null;
+
+  const queryMatch = trimmed.match(/[?&]code=([A-Za-z0-9-]{4,12})(?:[&#]|$)/i);
+  if (queryMatch && queryMatch[1]) {
+    const code = queryMatch[1].toUpperCase();
+    return code === 'MSL782' ? null : code;
+  }
+
+  const invitePathMatch = trimmed.match(/(?:^|\/)invite\/([A-Za-z0-9-]{4,12})(?:[/?#]|$)/i);
+  if (invitePathMatch && invitePathMatch[1]) {
+    const code = invitePathMatch[1].toUpperCase();
+    return code === 'MSL782' ? null : code;
+  }
+
+  return null;
+}
+
 export function isSleepDeepLink(urlOrPath?: string | null): boolean {
   if (!urlOrPath || typeof urlOrPath !== 'string') return false;
   const trimmed = urlOrPath.trim();

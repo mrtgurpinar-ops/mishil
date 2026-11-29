@@ -814,9 +814,9 @@ def family_invite_bridge(code: str, request: Request, baby: Optional[str] = None
     </p>
     <div class="code-box" id="invCodeText">{safe_code_html}</div>
     <button type="button" class="btn btn-gold" id="copyOpenBtn" onclick="copyAndOpenApp()">📋 Kodu Kopyala &amp; Mışıl Baby'yi Aç</button>
+    <a href="{_html.escape(app_query, quote=True)}" class="btn btn-outline">🔗 Aile Kodunu Otomatik Doldurarak Katıl ➔</a>
     <a href="{store_url}" class="btn btn-outline">📲 Uygulama Yüklü Değilse {store_label}</a>
-    <a href="{_html.escape(app_query, quote=True)}" class="btn btn-outline" style="font-size: 12px; opacity: 0.88;">🌐 Web Görünümünde Doğrudan Katıl ➔</a>
-    <p class="hint">Uygulamayı açtığınızda ilk ekrandaki <strong>"Eşimin Aile Kodu Var"</strong> kartına dokunup kodu yapıştırmanız yeterlidir.</p>
+    <p class="hint">Uygulamayı açtığınızda ilk ekrandaki <strong>"Eşimin Aile Kodu Var"</strong> veya <strong>Ayarlar &gt; Ortak Aile &amp; Bakıcı</strong> kutusuna kopyalanan kodu (<strong>{safe_code_html}</strong>) yapıştırmanız yeterlidir.</p>
   </div>
   <script>
     function copyAndOpenApp() {{
