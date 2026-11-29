@@ -8,6 +8,31 @@ import type {
 
 export type IntroEligibilityState = 'eligible' | 'ineligible' | 'unknown';
 export type IntroOfferType = 'free_trial' | 'paid_intro' | 'none';
+export type PreferredAbVariant = 'group_a' | 'group_b' | 'auto';
+
+let currentPreferredAbVariant: PreferredAbVariant = 'auto';
+
+export const setPreferredAbVariant = (variant: PreferredAbVariant) => {
+  const next: PreferredAbVariant =
+    variant === 'group_a' || variant === 'group_b' ? variant : 'auto';
+  if (currentPreferredAbVariant !== next) {
+    currentPreferredAbVariant = next;
+    cachedLiveOfferings = null;
+    cachedLiveOfferingsAtMs = 0;
+  }
+};
+
+export const getPreferredAbVariant = (): PreferredAbVariant => currentPreferredAbVariant;
+
+export function assignDeterministicAbVariant(deviceSeed: string): 'group_a' | 'group_b' {
+  const raw = String(deviceSeed || 'mishil-default-device').trim();
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 2 === 0 ? 'group_a' : 'group_b';
+}
 
 export interface PackageOffer {
   identifier: string;
@@ -135,6 +160,7 @@ function extractAndroidIntroOption(product: any, packageIdentifier?: string, off
   recurringPrice?: number;
   eligibility: IntroEligibilityState;
   introOfferType: IntroOfferType;
+  hasMultipleIntroTypes?: boolean;
 } {
   try {
     const subsOpts: any[] = Array.isArray(product?.subscriptionOptions) ? product.subscriptionOptions : [];
@@ -151,8 +177,22 @@ function extractAndroidIntroOption(product: any, packageIdentifier?: string, off
     }
 
     const combinedHints = `${String(packageIdentifier || '')} ${String(offeringIdentifier || '')} ${String(product?.identifier || '')}`.toLowerCase();
-    const prefersFreeTrial = combinedHints.includes('free') || combinedHints.includes('trial') || combinedHints.includes('group_b') || combinedHints.includes('variant_b');
-    const prefersPaidIntro = combinedHints.includes('intro') || combinedHints.includes('49') || combinedHints.includes('group_a') || combinedHints.includes('variant_a');
+    const explicitFreeTrial = currentPreferredAbVariant === 'group_b';
+    const explicitPaidIntro = currentPreferredAbVariant === 'group_a';
+    const prefersFreeTrial =
+      explicitFreeTrial ||
+      (!explicitPaidIntro &&
+        (combinedHints.includes('free') ||
+          combinedHints.includes('trial') ||
+          combinedHints.includes('group_b') ||
+          combinedHints.includes('variant_b')));
+    const prefersPaidIntro =
+      explicitPaidIntro ||
+      (!explicitFreeTrial &&
+        (combinedHints.includes('intro') ||
+          combinedHints.includes('49') ||
+          combinedHints.includes('group_a') ||
+          combinedHints.includes('variant_a')));
 
     type CandidateMatch = {
       option: any;
@@ -222,6 +262,9 @@ function extractAndroidIntroOption(product: any, packageIdentifier?: string, off
       } else {
         chosen = candidates.find(c => c.isDefaultOption) || candidates[0];
       }
+      const hasMultipleIntroTypes =
+        candidates.some(c => c.introOfferType === 'free_trial') &&
+        candidates.some(c => c.introOfferType === 'paid_intro');
       return {
         option: chosen.option,
         introPriceString: chosen.introPriceString,
@@ -230,11 +273,12 @@ function extractAndroidIntroOption(product: any, packageIdentifier?: string, off
         recurringPrice: chosen.recurringPrice,
         eligibility: chosen.eligibility,
         introOfferType: chosen.introOfferType,
+        hasMultipleIntroTypes,
       };
     }
 
     if (sawMissingRecurringPrice) {
-      return { option: null, eligibility: 'unknown', introOfferType: 'none' };
+      return { option: null, eligibility: 'unknown', introOfferType: 'none', hasMultipleIntroTypes: false };
     }
     if (subsOpts.length > 0) {
       return {
@@ -243,10 +287,11 @@ function extractAndroidIntroOption(product: any, packageIdentifier?: string, off
         recurringPrice: basePlanMicros > 0 ? Number((basePlanMicros / 1_000_000).toFixed(2)) : undefined,
         eligibility: 'ineligible',
         introOfferType: 'none',
+        hasMultipleIntroTypes: false,
       };
     }
   } catch {}
-  return { option: null, eligibility: 'unknown', introOfferType: 'none' };
+  return { option: null, eligibility: 'unknown', introOfferType: 'none', hasMultipleIntroTypes: false };
 }
 
 const OFFERINGS_CACHE_TTL_MS = 120 * 1000;
@@ -258,15 +303,83 @@ export const invalidateOfferingsCache = () => {
   cachedLiveOfferingsAtMs = 0;
 };
 
+export function selectPackageForPlan(
+  list: PackageOffer[],
+  target: 'monthly' | 'yearly',
+  preferredVariant: PreferredAbVariant = currentPreferredAbVariant
+): PackageOffer | undefined {
+  if (!Array.isArray(list) || list.length === 0) return undefined;
+  if (target === 'yearly') {
+    return (
+      list.find(o => o.packageType === 'ANNUAL') ||
+      list.find(o => {
+        const id = String(o?.identifier || '').toLowerCase();
+        const pid = String(o?.rawPackage?.product?.identifier || o?.productId || '').split(':')[0].toLowerCase();
+        return id.includes('annual') || id.includes('yearly') || id === 'misil' || pid === 'misil_annual' || pid === 'misil';
+      })
+    );
+  }
+  const monthlyCandidates = list.filter(o => {
+    if (o.packageType === 'MONTHLY') return true;
+    const id = String(o?.identifier || '').toLowerCase();
+    const pid = String(o?.rawPackage?.product?.identifier || o?.productId || '').split(':')[0].toLowerCase();
+    return id.includes('month') || id.includes('aylik') || pid.startsWith('misil_monthly') || pid.startsWith('misilaylik');
+  });
+  if (monthlyCandidates.length === 0) return undefined;
+  if (preferredVariant === 'group_b') {
+    const freeMatch =
+      monthlyCandidates.find(o => o.introOfferType === 'free_trial') ||
+      monthlyCandidates.find(o => {
+        const h = `${String(o.identifier || '')} ${String(o.offeringIdentifier || '')} ${String(o.productId || '')}`.toLowerCase();
+        return h.includes('trial') || h.includes('free') || h.includes('group_b') || h.includes('variant_b');
+      });
+    if (freeMatch) return freeMatch;
+  } else if (preferredVariant === 'group_a') {
+    const paidIntroMatch =
+      monthlyCandidates.find(o => o.introOfferType === 'paid_intro') ||
+      monthlyCandidates.find(o => {
+        const h = `${String(o.identifier || '')} ${String(o.offeringIdentifier || '')} ${String(o.productId || '')}`.toLowerCase();
+        return (
+          (!h.includes('trial') && !h.includes('free') && !h.includes('group_b')) &&
+          (h.includes('intro') || h.includes('group_a') || h.includes('variant_a') || h.includes('misil_monthly') || h.includes('misilaylik'))
+        );
+      });
+    if (paidIntroMatch) return paidIntroMatch;
+  }
+  return monthlyCandidates[0];
+}
+
 export const getOfferings = async (): Promise<PackageOffer[]> => {
   try {
     const ready = await initRevenueCat();
     if (!ready) return FALLBACK_OFFERINGS;
     const Purchases = require('react-native-purchases').default;
     const offerings = await Purchases.getOfferings();
-    if (offerings.current && offerings.current.availablePackages.length > 0) {
-      const currentOfferingId: string | undefined = offerings.current.identifier || undefined;
-      const pkgs: any[] = offerings.current.availablePackages;
+    const collectedPkgs: any[] = [];
+    const seenPkgKeys = new Set<string>();
+    const addOfferingPackages = (offObj: any) => {
+      if (!offObj || !Array.isArray(offObj.availablePackages)) return;
+      const offId: string | undefined = offObj.identifier || undefined;
+      for (const p of offObj.availablePackages) {
+        const pId = String(p?.identifier || '');
+        const prodId = String(p?.product?.identifier || '');
+        const key = `${offId || ''}::${pId}::${prodId}`;
+        if (!seenPkgKeys.has(key)) {
+          seenPkgKeys.add(key);
+          collectedPkgs.push(p?.offeringIdentifier ? p : { ...p, offeringIdentifier: offId });
+        }
+      }
+    };
+    addOfferingPackages(offerings?.current);
+    if (offerings?.all && typeof offerings.all === 'object') {
+      for (const offKey of Object.keys(offerings.all)) {
+        addOfferingPackages(offerings.all[offKey]);
+      }
+    }
+
+    if (collectedPkgs.length > 0) {
+      const currentOfferingId: string | undefined = offerings.current?.identifier || undefined;
+      const pkgs: any[] = collectedPkgs;
       let iosEligMap: Record<string, any> = {};
       if (Platform.OS === 'ios' && typeof Purchases.checkTrialOrIntroductoryPriceEligibility === 'function') {
         try {
@@ -423,8 +536,11 @@ export const purchasePackage = async (packageId: string, rawPackage?: any): Prom
               errCodeStr === '4' ||
               errCodeStr === '5' ||
               !gpIntro.option?.id;
-            if (!isPreSheetOptionError) {
-              console.warn('[RevenueCat] purchaseSubscriptionOption hatası:', optErr);
+            const isExplicitAbSplit =
+              (currentPreferredAbVariant === 'group_a' || currentPreferredAbVariant === 'group_b') &&
+              Boolean(gpIntro.hasMultipleIntroTypes);
+            if (!isPreSheetOptionError || isExplicitAbSplit) {
+              console.warn('[RevenueCat] purchaseSubscriptionOption hatası (A/B çapraz grup koruması aktif):', optErr);
               return {
                 success: false,
                 isActive: false,
@@ -467,9 +583,18 @@ export const purchasePackage = async (packageId: string, rawPackage?: any): Prom
         const products = await Purchases.getProducts(candidateProductIds, subCategory);
         if (products && products.length > 0) {
           console.log('[RevenueCat] Eşleşen mağaza ürünü bulundu:', products[0].identifier);
-          // Android Google Play Billing subscription option desteği
+          // Android Google Play Billing subscription option desteği (A/B varyant bilincine sahip)
           let purchasePromise;
-          if (Purchases.purchaseSubscriptionOption && products[0].defaultOption) {
+          if (Platform.OS === 'android' && Purchases.purchaseSubscriptionOption) {
+            const gpFallbackIntro = extractAndroidIntroOption(products[0], packageId);
+            if (gpFallbackIntro.option) {
+              purchasePromise = Purchases.purchaseSubscriptionOption(gpFallbackIntro.option);
+            } else if (products[0].defaultOption) {
+              purchasePromise = Purchases.purchaseSubscriptionOption(products[0].defaultOption);
+            } else {
+              purchasePromise = Purchases.purchaseStoreProduct(products[0]);
+            }
+          } else if (Purchases.purchaseSubscriptionOption && products[0].defaultOption) {
             purchasePromise = Purchases.purchaseSubscriptionOption(products[0].defaultOption);
           } else {
             purchasePromise = Purchases.purchaseStoreProduct(products[0]);

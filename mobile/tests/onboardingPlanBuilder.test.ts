@@ -1534,6 +1534,75 @@ describe('Onboarding Combobox & Personal Plan Builder Engine (v4.49.0)', () => {
       expect(androidFreeTrialRes[0].introPriceString).toBe('₺0');
       expect(androidFreeTrialRes[0].price).toBe(149.99);
       expect(androidFreeTrialRes[0].priceString).toBe('₺149,99');
+
+      // 5) Simultaneous A + B (%50 / %50 Split) on same Android product (both intro-first-month 49.99 & free-first-month 0 TRY active):
+      //    setPreferredAbVariant('group_a') -> deterministic 49.99 TRY paid_intro
+      //    setPreferredAbVariant('group_b') -> deterministic 0 TRY free_trial
+      mockOfferingsPayload = {
+        current: {
+          identifier: 'default',
+          availablePackages: [{
+            identifier: '$rc_monthly',
+            packageType: 'MONTHLY',
+            product: {
+              identifier: 'misilaylik:misilaylik',
+              title: 'Mışıl Aylık',
+              description: 'VIP',
+              priceString: '₺149,99',
+              price: 149.99,
+              currencyCode: 'TRY',
+              subscriptionOptions: [
+                {
+                  id: 'misilaylik',
+                  isBasePlan: true,
+                  pricingPhases: [
+                    { price: { amountMicros: 149990000, formatted: '₺149,99', currencyCode: 'TRY' } },
+                  ],
+                },
+                {
+                  id: 'misilaylik:intro-first-month',
+                  fullPricePhase: { price: { amountMicros: 149990000, formatted: '₺149,99', currencyCode: 'TRY' } },
+                  pricingPhases: [
+                    { price: { amountMicros: 49990000, formatted: '₺49,99', currencyCode: 'TRY' } },
+                    { price: { amountMicros: 149990000, formatted: '₺149,99', currencyCode: 'TRY' } },
+                  ],
+                },
+                {
+                  id: 'misilaylik:free-first-month',
+                  fullPricePhase: { price: { amountMicros: 149990000, formatted: '₺149,99', currencyCode: 'TRY' } },
+                  pricingPhases: [
+                    { price: { amountMicros: 0, formatted: 'Ücretsiz', currencyCode: 'TRY' } },
+                    { price: { amountMicros: 149990000, formatted: '₺149,99', currencyCode: 'TRY' } },
+                  ],
+                },
+              ],
+            },
+          }],
+        },
+      };
+      rcMod.exports.setPreferredAbVariant('group_a');
+      const splitARes = await rcMod.exports.getOfferings();
+      expect(splitARes[0].introOfferType).toBe('paid_intro');
+      expect(splitARes[0].introPrice).toBe(49.99);
+
+      rcMod.exports.setPreferredAbVariant('group_b');
+      const splitBRes = await rcMod.exports.getOfferings();
+      expect(splitBRes[0].introOfferType).toBe('free_trial');
+      expect(splitBRes[0].introPrice).toBe(0);
+
+      // 6) Deterministic device FNV-1a cohort assignment & selectPackageForPlan across multiple offerings
+      const v1 = rcMod.exports.assignDeterministicAbVariant('device_seed_alpha');
+      const v2 = rcMod.exports.assignDeterministicAbVariant('device_seed_alpha');
+      expect(v1).toBe(v2);
+      expect(['group_a', 'group_b']).toContain(v1);
+
+      const multiPackages = [
+        { identifier: '$rc_monthly', packageType: 'MONTHLY', productId: 'misil_monthly', introOfferType: 'paid_intro', introPrice: 49.99, priceString: '₺149,99' },
+        { identifier: '$rc_monthly_trial', packageType: 'MONTHLY', productId: 'misil_monthly_trial', introOfferType: 'free_trial', introPrice: 0, priceString: '₺149,99' },
+      ];
+      expect(rcMod.exports.selectPackageForPlan(multiPackages, 'monthly', 'group_a').productId).toBe('misil_monthly');
+      expect(rcMod.exports.selectPackageForPlan(multiPackages, 'monthly', 'group_b').productId).toBe('misil_monthly_trial');
+      rcMod.exports.setPreferredAbVariant('auto');
     })();
   });
 });

@@ -40,7 +40,8 @@ except ImportError:
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PACKAGE_NAME = "com.levitas.misilbaby"
 APPLE_APP_ID = "6809223195"
-APPLE_MONTHLY_SUB_ID = "6809228860"  # misil_monthly
+APPLE_MONTHLY_SUB_ID = "6809228860"  # misil_monthly (Grup A: İlk Ay ₺49,99)
+APPLE_MONTHLY_TRIAL_SUB_ID = os.environ.get("APPLE_MONTHLY_TRIAL_SUB_ID", "").strip()  # misil_monthly_trial (Grup B: 30G ₺0 - iOS 50/50 split için opsiyonel 2. SKU)
 APPLE_ANNUAL_SUB_ID = "6809228257"   # misil_annual
 DEFAULT_ASC_ISSUER_ID = "7d2413c6-ea40-4bd9-9334-8313a514b0e6"
 APPLE_ISSUER_ID = os.environ.get("ASC_ISSUER_ID") or DEFAULT_ASC_ISSUER_ID
@@ -171,6 +172,7 @@ GOOGLE_PLAY_EXPLICIT_TARGETS: Dict[str, Tuple[float, float, str]] = {
 }
 
 GOOGLE_PLAY_INTRO_OFFER_ID = "intro-first-month"
+GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID = "free-first-month"
 
 # 3. İLK AY İNDİRİMLİ BAŞLANGIÇ TEKLİFİ MATRİSİ (Aylık Plan 1. Ay — 2. Aydan İtibaren Baz Aylık Fiyat)
 APPLE_INTRO_FIRST_MONTH_TARGETS: Dict[str, Tuple[float, str]] = {
@@ -616,12 +618,12 @@ def _gp_create_offer_with_version_negotiation(
     raise RuntimeError(f"Google Play Offer POST başarısız: {last_err}")
 
 
-def fetch_current_apple_intro_offers(ap_hdrs: Dict[str, str]) -> Dict[str, List[Dict[str, Any]]]:
-    offers_by_sub: Dict[str, List[Dict[str, Any]]] = {
-        APPLE_MONTHLY_SUB_ID: [],
-        APPLE_ANNUAL_SUB_ID: [],
-    }
-    for sid in (APPLE_MONTHLY_SUB_ID, APPLE_ANNUAL_SUB_ID):
+def fetch_current_apple_intro_offers(ap_hdrs: Dict[str, str], extra_sub_id: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
+    sub_ids_to_fetch = [APPLE_MONTHLY_SUB_ID, APPLE_ANNUAL_SUB_ID]
+    if extra_sub_id and extra_sub_id not in sub_ids_to_fetch:
+        sub_ids_to_fetch.append(extra_sub_id)
+    offers_by_sub: Dict[str, List[Dict[str, Any]]] = {sid: [] for sid in sub_ids_to_fetch}
+    for sid in sub_ids_to_fetch:
         url: Optional[str] = (
             f"https://api.appstoreconnect.apple.com/v1/subscriptions/{sid}/introductoryOffers"
             f"?include=territory,subscriptionPricePoint&limit=200"
@@ -762,6 +764,391 @@ def create_apple_paid_intro_offer(
     return False, last_err
 
 
+def create_apple_free_trial_1m_offer(
+    iso3: str,
+    existing_monthly_intros: List[Dict[str, Any]],
+    ap_hdrs: Dict[str, str],
+    subscription_id: str = APPLE_MONTHLY_SUB_ID,
+) -> Tuple[bool, str]:
+    """
+    Apple ASC üzerinde ilgili ülke (iso3) ve subscription_id için ONE_MONTH FREE_TRIAL (Grup B: 30 Gün ₺0) ilk ay teklifi oluşturur.
+    Aynı ülkede aktif/planlı ONE_MONTH FREE_TRIAL teklif zaten varsa idempotent olarak korur;
+    eski PAY_UP_FRONT bitiş tarihiyle çakışma (409) olursa ardışık startDate adaylarıyla planlar.
+    """
+    for ex in existing_monthly_intros:
+        if (
+            ex.get("territory") == iso3
+            and ex.get("offerMode") == "FREE_TRIAL"
+            and ex.get("duration") == "ONE_MONTH"
+            and not ex.get("endDate")
+        ):
+            return True, "ALREADY_SET (FREE_TRIAL ONE_MONTH)"
+
+    now_utc = datetime.now(timezone.utc)
+    candidate_starts: List[Optional[str]] = [
+        None,
+        (now_utc + timedelta(days=1)).strftime("%Y-%m-%d"),
+        (now_utc + timedelta(days=2)).strftime("%Y-%m-%d"),
+    ]
+    last_err = ""
+    for sd in candidate_starts:
+        attrs: Dict[str, Any] = {
+            "duration": "ONE_MONTH",
+            "offerMode": "FREE_TRIAL",
+            "numberOfPeriods": 1,
+        }
+        if sd:
+            attrs["startDate"] = sd
+        intro_body = {
+            "data": {
+                "type": "subscriptionIntroductoryOffers",
+                "attributes": attrs,
+                "relationships": {
+                    "subscription": {"data": {"type": "subscriptions", "id": subscription_id}},
+                    "territory": {"data": {"type": "territories", "id": iso3}},
+                },
+            }
+        }
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(
+                    "https://api.appstoreconnect.apple.com/v1/subscriptionIntroductoryOffers",
+                    data=json.dumps(intro_body).encode("utf-8"),
+                    headers=ap_hdrs,
+                    method="POST",
+                ),
+                timeout=15,
+            ) as ir_resp:
+                sd_lbl = sd or "ANINDA"
+                return True, f"FREE_TRIAL ONE_MONTH (startDate={sd_lbl}, HTTP {ir_resp.status})"
+        except urllib.error.HTTPError as ihe:
+            body_txt = ihe.read().decode("utf-8", errors="ignore")
+            last_err = f"Apple {iso3} 30G FREE_TRIAL (startDate={sd}) HTTP {ihe.code}: {body_txt[:220]}"
+            if ihe.code == 409:
+                continue
+            break
+    return False, last_err
+
+
+def build_google_play_174_free_trial_phase_configs(
+    monthly_174_configs: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Google Play 174 bölgenin tamamı için 1 aylık (P1M) ücretsiz deneme (Grup B) bölge yapılandırmasını üretir."""
+    return [
+        {
+            "regionCode": str(rc.get("regionCode") or "").strip().upper(),
+            "free": {},
+        }
+        for rc in monthly_174_configs
+        if str(rc.get("regionCode") or "").strip()
+    ]
+
+
+def switch_store_intro_campaign_mode(
+    target_mode: str = "group_a",
+    platform: str = "all",
+    apply_changes: bool = False,
+) -> Dict[str, Any]:
+    """
+    Kurucu Kokpitinden (/admin/analytics Sekme 2) veya CLI'dan tek tuşla:
+    - 'group_a' (🔥 İlk Ay %67 İndirim • ₺49,99):
+      Google Play `intro-first-month` (:activate) + `free-first-month` (:deactivate)
+      Apple ASC 26 ülke `PAY_UP_FRONT` (`ONE_MONTH`) aktif + `FREE_TRIAL` emekli.
+    - 'group_b' (🎁 İlk Ay Ücretsiz • 30 Gün ₺0):
+      Google Play `free-first-month` (`P1M`, `free: {}`) (:activate) + `intro-first-month` (:deactivate)
+      Apple ASC 26 ülke `FREE_TRIAL` (`ONE_MONTH`) aktif + `PAY_UP_FRONT` emekli.
+    `apply_changes=False` (varsayılan dry-run) iken canlı mağazalarda hiçbir değişiklik yapmadan hazırlık/bağlantı doğrulaması yapar.
+    """
+    assert_tr_ch_invariants()
+    raw_mode = str(target_mode or "").strip().lower()
+    if raw_mode in ("ab_split_50_50", "ab_split", "split", "both", "50_50"):
+        norm_mode = "ab_split_50_50"
+    elif raw_mode in ("group_b", "b", "free_trial_1m", "free_trial"):
+        norm_mode = "group_b"
+    else:
+        norm_mode = "group_a"
+    norm_plat = str(platform or "all").strip().lower()
+    if norm_plat not in ("all", "android", "ios"):
+        norm_plat = "all"
+
+    do_android = norm_plat in ("all", "android")
+    do_ios = norm_plat in ("all", "ios")
+
+    result: Dict[str, Any] = {
+        "target_mode": norm_mode,
+        "platform": norm_plat,
+        "apply_changes": bool(apply_changes),
+        "mode": "apply" if apply_changes else "dry_run",
+        "android": {"checked": False, "regions_count": 0, "active_offer_id": None, "deactivated_offer_id": None, "status": "skipped"},
+        "ios": {"checked": False, "territories_count": 0, "offer_mode": None, "retired_count": 0, "applied_count": 0, "status": "skipped"},
+        "errors": [],
+        "actions_log": [],
+    }
+
+    # 1. GOOGLE PLAY (ANDROID) GEÇİŞ MOTORU
+    if do_android:
+        try:
+            gp_token = get_google_play_token()
+            gp_hdrs = {"Authorization": f"Bearer {gp_token}", "Content-Type": "application/json"}
+            sub_req = urllib.request.Request(
+                f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{PACKAGE_NAME}/subscriptions",
+                headers=gp_hdrs,
+            )
+            with urllib.request.urlopen(sub_req, timeout=15) as resp:
+                gp_subs_payload = json.loads(resp.read().decode("utf-8"))
+            subs_by_id = {s["productId"]: s for s in gp_subs_payload.get("subscriptions", [])}
+            tmpl_sub = subs_by_id.get("misilyillik") or subs_by_id.get("misilaylik")
+            if not tmpl_sub:
+                raise RuntimeError("Google Play üzerinde 174 bölge şablonu bulunamadı.")
+            template_174 = tmpl_sub["basePlans"][0]["regionalConfigs"]
+            gp_monthly_configs = build_google_play_174_configs(template_174, is_annual=False)
+            gp_intro_phase_configs = build_google_play_174_intro_phase_configs(gp_monthly_configs)
+            gp_free_phase_configs = build_google_play_174_free_trial_phase_configs(gp_monthly_configs)
+
+            if norm_mode == "ab_split_50_50":
+                active_oids = [GOOGLE_PLAY_INTRO_OFFER_ID, GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID]
+                inactive_oids: List[str] = []
+                active_oid_display = f"{GOOGLE_PLAY_INTRO_OFFER_ID}+{GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID}"
+                inactive_oid_display = None
+            elif norm_mode == "group_b":
+                active_oids = [GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID]
+                inactive_oids = [GOOGLE_PLAY_INTRO_OFFER_ID]
+                active_oid_display = GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID
+                inactive_oid_display = GOOGLE_PLAY_INTRO_OFFER_ID
+            else:
+                active_oids = [GOOGLE_PLAY_INTRO_OFFER_ID]
+                inactive_oids = [GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID]
+                active_oid_display = GOOGLE_PLAY_INTRO_OFFER_ID
+                inactive_oid_display = GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID
+
+            result["android"]["checked"] = True
+            result["android"]["regions_count"] = len(gp_monthly_configs)
+            result["android"]["active_offer_id"] = active_oid_display
+            result["android"]["deactivated_offer_id"] = inactive_oid_display
+
+            if apply_changes:
+                offers_coll_url = (
+                    f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{PACKAGE_NAME}"
+                    f"/subscriptions/misilaylik/basePlans/misilaylik/offers"
+                )
+                offer_bodies_by_id: Dict[str, Dict[str, Any]] = {
+                    GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID: {
+                        "packageName": PACKAGE_NAME,
+                        "productId": "misilaylik",
+                        "basePlanId": "misilaylik",
+                        "offerId": GOOGLE_PLAY_FREE_TRIAL_1M_OFFER_ID,
+                        "targeting": {"acquisitionRule": {"scope": {"thisSubscription": {}}}},
+                        "phases": [
+                            {
+                                "recurrenceCount": 1,
+                                "duration": "P1M",
+                                "regionalConfigs": gp_free_phase_configs,
+                                "otherRegionsConfig": {"free": {}},
+                            }
+                        ],
+                        "regionalConfigs": [
+                            {"regionCode": rc["regionCode"], "newSubscriberAvailability": True}
+                            for rc in gp_monthly_configs
+                        ],
+                        "otherRegionsConfig": {"otherRegionsNewSubscriberAvailability": True},
+                    },
+                    GOOGLE_PLAY_INTRO_OFFER_ID: {
+                        "packageName": PACKAGE_NAME,
+                        "productId": "misilaylik",
+                        "basePlanId": "misilaylik",
+                        "offerId": GOOGLE_PLAY_INTRO_OFFER_ID,
+                        "targeting": {"acquisitionRule": {"scope": {"thisSubscription": {}}}},
+                        "phases": [
+                            {
+                                "recurrenceCount": 1,
+                                "duration": "P1M",
+                                "regionalConfigs": gp_intro_phase_configs,
+                                "otherRegionsConfig": {
+                                    "otherRegionsPrices": {
+                                        "usdPrice": float_to_gp_price(1.19, "USD"),
+                                        "eurPrice": float_to_gp_price(1.19, "EUR"),
+                                    }
+                                },
+                            }
+                        ],
+                        "regionalConfigs": [
+                            {"regionCode": rc["regionCode"], "newSubscriberAvailability": True}
+                            for rc in gp_monthly_configs
+                        ],
+                        "otherRegionsConfig": {"otherRegionsNewSubscriberAvailability": True},
+                    },
+                }
+
+                # 1. & 2. Adım: Hedeflenen tüm teklifleri oluştur/güncelle ve :activate et
+                for cur_oid in active_oids:
+                    target_offer_url = f"{offers_coll_url}/{cur_oid}"
+                    offer_body = offer_bodies_by_id[cur_oid]
+                    offer_exists = False
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(target_offer_url, headers=gp_hdrs), timeout=10) as ex_resp:
+                            offer_exists = ex_resp.status == 200
+                    except urllib.error.HTTPError as he:
+                        if he.code != 404:
+                            raise
+
+                    if offer_exists:
+                        up_code = _gp_patch_with_version_negotiation(
+                            target_offer_url,
+                            "phases,targeting,regionalConfigs,otherRegionsConfig",
+                            offer_body,
+                            gp_hdrs,
+                        )
+                        result["actions_log"].append(f"Google Play misilaylik/{cur_oid} PATCH -> HTTP {up_code}")
+                    else:
+                        cr_code = _gp_create_offer_with_version_negotiation(
+                            offers_coll_url,
+                            cur_oid,
+                            offer_body,
+                            gp_hdrs,
+                        )
+                        result["actions_log"].append(f"Google Play misilaylik/{cur_oid} CREATE -> HTTP {cr_code}")
+
+                    act_code, act_body = _gp_post_action(f"{target_offer_url}:activate", gp_hdrs)
+                    result["actions_log"].append(f"Google Play misilaylik/{cur_oid} ACTIVATE -> HTTP {act_code}")
+                    if act_code != 200:
+                        raise RuntimeError(
+                            f"Google Play hedef teklif ({cur_oid}) aktif edilemedi (HTTP {act_code}): {act_body[:200]}"
+                        )
+
+                # 3. Adım: Yalnızca pasif olması gereken teklifleri ve eski 7G freeytrial teklifini devre dışı bırak
+                for old_oid in ["freeytrial", *inactive_oids]:
+                    d_code, d_body = _gp_post_action(f"{offers_coll_url}/{old_oid}:deactivate", gp_hdrs)
+                    result["actions_log"].append(f"Google Play misilaylik/{old_oid} deactivate -> HTTP {d_code}")
+                    if d_code not in (200, 400, 404):
+                        raise RuntimeError(
+                            f"Google Play eski/karşı teklif ({old_oid}) kapatılamadı (HTTP {d_code}): {d_body[:200]}"
+                        )
+                result["android"]["status"] = "applied"
+            else:
+                result["android"]["status"] = "dry_run_ready"
+                result["actions_log"].append(
+                    f"[DRY-RUN] Google Play 174 ülke hazır: aktif={active_oid_display}, pasif={inactive_oid_display}"
+                )
+        except Exception as gp_err:
+            err_msg = f"Google Play geçiş hatası: {gp_err}"
+            result["errors"].append(err_msg)
+            result["android"]["status"] = "error"
+
+    # 2. APPLE APP STORE CONNECT (iOS) GEÇİŞ MOTORU
+    if do_ios:
+        try:
+            ap_token = get_apple_token()
+            ap_hdrs = {"Authorization": f"Bearer {ap_token}", "Content-Type": "application/json"}
+            trial_sub_id = APPLE_MONTHLY_TRIAL_SUB_ID
+            has_dual_ios_sku = bool(trial_sub_id and trial_sub_id != APPLE_MONTHLY_SUB_ID)
+            current_apple_intros = fetch_current_apple_intro_offers(ap_hdrs, extra_sub_id=trial_sub_id if has_dual_ios_sku else None)
+            monthly_intros = current_apple_intros.get(APPLE_MONTHLY_SUB_ID, [])
+            trial_sku_intros = current_apple_intros.get(trial_sub_id, []) if has_dual_ios_sku else []
+
+            if norm_mode == "ab_split_50_50":
+                # Apple StoreKit tek bir SKU üzerinde aynı anda iki introductory offer desteklemez.
+                # 2. aylık SKU (APPLE_MONTHLY_TRIAL_SUB_ID / misil_monthly_trial) tanımlıysa:
+                #   1. SKU (misil_monthly) -> PAY_UP_FRONT (Grup A: ₺49,99)
+                #   2. SKU (misil_monthly_trial) -> FREE_TRIAL (Grup B: 30G ₺0)
+                # 2. SKU henüz tanımlı değilse:
+                #   1. SKU (misil_monthly) -> PAY_UP_FRONT (Grup A) korunur ve effective_mode='group_a' olarak raporlanır.
+                target_apple_mode = "PAY_UP_FRONT+FREE_TRIAL_DUAL_SKU" if has_dual_ios_sku else "PAY_UP_FRONT_SINGLE_SKU_FALLBACK"
+                opposing_apple_mode = "FREE_TRIAL"
+                effective_ios_mode = "ab_split_50_50" if has_dual_ios_sku else "group_a"
+            elif norm_mode == "group_b":
+                target_apple_mode = "FREE_TRIAL"
+                opposing_apple_mode = "PAY_UP_FRONT"
+                effective_ios_mode = "group_b"
+            else:
+                target_apple_mode = "PAY_UP_FRONT"
+                opposing_apple_mode = "FREE_TRIAL"
+                effective_ios_mode = "group_a"
+
+            today_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            opposing_offers = [
+                o
+                for o in monthly_intros
+                if o.get("offerMode") == opposing_apple_mode
+                and (not o.get("endDate") or str(o.get("endDate")) >= today_utc_str)
+            ]
+            result["ios"]["checked"] = True
+            result["ios"]["territories_count"] = len(APPLE_PPP_TARGETS)
+            result["ios"]["offer_mode"] = target_apple_mode
+            result["ios"]["effective_mode"] = effective_ios_mode
+            result["ios"]["dual_sku_configured"] = has_dual_ios_sku
+            result["ios"]["opposing_offers_found"] = len(opposing_offers)
+
+            if apply_changes:
+                tomorrow_utc = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+                retired_cnt = 0
+                for op_off in opposing_offers:
+                    try:
+                        _ = retire_apple_intro_offer(op_off["id"], tomorrow_utc, ap_hdrs)
+                        retired_cnt += 1
+                    except Exception as ret_err:
+                        result["errors"].append(
+                            f"Apple {op_off.get('territory') or op_off.get('id')} eski teklif emekli hatası: {ret_err}"
+                        )
+                result["ios"]["retired_count"] = retired_cnt
+                result["actions_log"].append(
+                    f"Apple ASC misil_monthly {opposing_apple_mode} emekli edildi: {retired_cnt}/{len(opposing_offers)} bölge"
+                )
+
+                refreshed_all = fetch_current_apple_intro_offers(ap_hdrs, extra_sub_id=trial_sub_id if has_dual_ios_sku else None)
+                refreshed_intros = refreshed_all.get(APPLE_MONTHLY_SUB_ID, [])
+                refreshed_trial_sku_intros = refreshed_all.get(trial_sub_id, []) if has_dual_ios_sku else []
+                applied_cnt = 0
+                applied_trial_sku_cnt = 0
+                for cc in APPLE_PPP_TARGETS.keys():
+                    iso3 = ISO2_TO_ISO3[cc]
+                    if norm_mode == "group_b":
+                        ok_i, info_i = create_apple_free_trial_1m_offer(iso3, refreshed_intros, ap_hdrs, subscription_id=APPLE_MONTHLY_SUB_ID)
+                    else:
+                        intro_val, _ = APPLE_INTRO_FIRST_MONTH_TARGETS[cc]
+                        res_intro = resolve_apple_price_point(ap_token, APPLE_MONTHLY_SUB_ID, iso3, intro_val)
+                        if not res_intro:
+                            result["errors"].append(f"Apple {iso3} pricePoint bulunamadı")
+                            continue
+                        ok_i, info_i = create_apple_paid_intro_offer(iso3, res_intro, refreshed_intros, ap_hdrs)
+                    if ok_i:
+                        applied_cnt += 1
+                    else:
+                        result["errors"].append(info_i)
+
+                    if norm_mode == "ab_split_50_50" and has_dual_ios_sku:
+                        ok_t, info_t = create_apple_free_trial_1m_offer(
+                            iso3, refreshed_trial_sku_intros, ap_hdrs, subscription_id=trial_sub_id
+                        )
+                        if ok_t:
+                            applied_trial_sku_cnt += 1
+                        else:
+                            result["errors"].append(info_t)
+
+                result["ios"]["applied_count"] = applied_cnt
+                result["ios"]["applied_trial_sku_count"] = applied_trial_sku_cnt
+                result["ios"]["status"] = "applied" if not result["errors"] else "partial_error"
+                if norm_mode == "ab_split_50_50" and not has_dual_ios_sku:
+                    result["actions_log"].append(
+                        f"Apple ASC: Tek SKU (misil_monthly) üzerinde {applied_cnt}/{len(APPLE_PPP_TARGETS)} bölge PAY_UP_FRONT (Grup A) korundu (iOS %50/%50 eşzamanlı split için APPLE_MONTHLY_TRIAL_SUB_ID 2. SKU gerekir; Android %50/%50 split aktif)."
+                    )
+                else:
+                    result["actions_log"].append(
+                        f"Apple ASC misil_monthly {target_apple_mode} uygulandı: {applied_cnt}/{len(APPLE_PPP_TARGETS)} bölge"
+                    )
+            else:
+                result["ios"]["status"] = "dry_run_ready"
+                result["actions_log"].append(
+                    f"[DRY-RUN] Apple ASC {len(APPLE_PPP_TARGETS)} ülke hazır: hedef={target_apple_mode} (effective_mode={effective_ios_mode}), emekli edilecek {opposing_apple_mode}={len(opposing_offers)}"
+                )
+        except Exception as ap_err:
+            err_msg = f"Apple ASC geçiş hatası: {ap_err}"
+            result["errors"].append(err_msg)
+            result["ios"]["status"] = "error"
+
+    result["ok"] = len(result["errors"]) == 0
+    return result
+
+
 def run_offline_check() -> Dict[str, Any]:
     """Ağ erişimi gerektirmeden tüm TR/CH koruma kilitlerini ve 174 ülke ilk ay fiyat matematiğini doğrular."""
     assert_tr_ch_invariants()
@@ -777,12 +1164,15 @@ def run_offline_check() -> Dict[str, Any]:
     gp_monthly = build_google_play_174_configs(synthetic_template, is_annual=False)
     gp_annual = build_google_play_174_configs(synthetic_template, is_annual=True)
     gp_intro = build_google_play_174_intro_phase_configs(gp_monthly)
-    print("[OFFLINE-CHECK OK] TR (49.99 -> 149.99 / 599.99 TRY), CH (2.00 -> 5.00 / 25.00 CHF) ve tüm PPP matrisi doğrulandı.")
+    gp_free_1m = build_google_play_174_free_trial_phase_configs(gp_monthly)
+    assert len(gp_free_1m) == len(gp_monthly), "Google Play 30G ücretsiz deneme bölge sayısı uyuşmazlığı!"
+    print("[OFFLINE-CHECK OK] TR (49.99 -> 149.99 / 599.99 TRY), CH (2.00 -> 5.00 / 25.00 CHF), Grup A & Grup B (30G 0 TL) PPP matrisi doğrulandı.")
     return {
         "mode": "offline_check",
         "explicit_gp_targets": len(GOOGLE_PLAY_INTRO_EXPLICIT_TARGETS),
         "explicit_apple_targets": len(APPLE_INTRO_FIRST_MONTH_TARGETS),
         "sample_regions_verified": len(gp_intro),
+        "free_trial_1m_regions_verified": len(gp_free_1m),
         "annual_regions_verified": len(gp_annual),
     }
 
@@ -895,6 +1285,10 @@ def run_sync(apply_changes: bool = False) -> Dict[str, Any]:
                 f"/subscriptions/{pid}/basePlans/{bpid}/offers/{legacy_trial_offer_id}:deactivate"
             )
             d_code, d_body = _gp_post_action(deact_url, gp_hdrs)
+            if d_code not in (200, 400, 404):
+                raise RuntimeError(
+                    f"Google Play {pid}/{legacy_trial_offer_id} ücretsiz deneme kapatılamadı (HTTP {d_code}): {d_body[:200]}"
+                )
             print(f"  [OK] Google Play {pid}/{legacy_trial_offer_id} ücretsiz deneme kapatıldı (HTTP {d_code} {d_body[:120]}).")
 
         # Aylık plan (`misilaylik`) üzerinde 1 aylık tek ödemeli indirimli başlangıç teklifi (`intro-first-month`) oluştur / güncelle ve aktif et
@@ -957,6 +1351,10 @@ def run_sync(apply_changes: bool = False) -> Dict[str, Any]:
             print(f"  [OK] Google Play misilaylik/{GOOGLE_PLAY_INTRO_OFFER_ID} oluşturuldu (HTTP {cr_code}).")
 
         act_code, act_body = _gp_post_action(f"{intro_offer_url}:activate", gp_hdrs)
+        if act_code != 200:
+            raise RuntimeError(
+                f"Google Play misilaylik/{GOOGLE_PLAY_INTRO_OFFER_ID} aktif edilemedi (HTTP {act_code}): {act_body[:200]}"
+            )
         print(f"  [OK] Google Play misilaylik/{GOOGLE_PLAY_INTRO_OFFER_ID} aktif edildi (HTTP {act_code} {act_body[:120]}).")
 
     # 2. APPLE APP STORE CONNECT HAZIRLIĞI VE DENETİMİ
@@ -965,12 +1363,25 @@ def run_sync(apply_changes: bool = False) -> Dict[str, Any]:
 
     current_apple_prices = fetch_current_apple_prices(ap_hdrs)
     current_apple_intros = fetch_current_apple_intro_offers(ap_hdrs)
-    monthly_free_trials = [o for o in current_apple_intros[APPLE_MONTHLY_SUB_ID] if o.get("offerMode") == "FREE_TRIAL"]
-    annual_free_trials = [o for o in current_apple_intros[APPLE_ANNUAL_SUB_ID] if o.get("offerMode") == "FREE_TRIAL"]
+    today_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    monthly_free_trials = [
+        o
+        for o in current_apple_intros[APPLE_MONTHLY_SUB_ID]
+        if o.get("offerMode") == "FREE_TRIAL" and (not o.get("endDate") or str(o.get("endDate")) >= today_utc_str)
+    ]
+    annual_free_trials = [
+        o
+        for o in current_apple_intros[APPLE_ANNUAL_SUB_ID]
+        if o.get("offerMode") == "FREE_TRIAL" and (not o.get("endDate") or str(o.get("endDate")) >= today_utc_str)
+    ]
     print(
         f"\n[Apple ASC] Mevcut FREE_TRIAL kayıtları: Aylık={len(monthly_free_trials)} adet, Yıllık={len(annual_free_trials)} adet "
         f"({'emekli edilecek' if apply_changes else 'dry-run tespit'})."
     )
+
+    apple_resolved_plan: List[Dict[str, Any]] = []
+    apply_errors: List[str] = []
+    tomorrow_utc = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
 
     if apply_changes:
         for sid, lbl, free_list in [
@@ -979,21 +1390,23 @@ def run_sync(apply_changes: bool = False) -> Dict[str, Any]:
         ]:
             retired_cnt = 0
             for fo in free_list:
-                res_lbl = retire_apple_intro_offer(
-                    fo["id"],
-                    (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d"),
-                    ap_hdrs,
-                )
-                retired_cnt += 1
-                if retired_cnt <= 5:
-                    print(f"    [OK] Apple {lbl} FREE_TRIAL ({fo.get('territory') or 'GLOBAL'}) -> {res_lbl}")
+                try:
+                    res_lbl = retire_apple_intro_offer(
+                        fo["id"],
+                        tomorrow_utc,
+                        ap_hdrs,
+                    )
+                    retired_cnt += 1
+                    if retired_cnt <= 5:
+                        print(f"    [OK] Apple {lbl} FREE_TRIAL ({fo.get('territory') or 'GLOBAL'}) -> {res_lbl}")
+                except Exception as ret_err:
+                    err_msg = f"Apple {lbl} FREE_TRIAL ({fo.get('territory') or fo.get('id')}) emekli hatası: {ret_err}"
+                    print(f"    [ERR] {err_msg}")
+                    apply_errors.append(err_msg)
             if retired_cnt > 5:
                 print(f"    [OK] Apple {lbl} toplam {retired_cnt} FREE_TRIAL teklifi emekli edildi.")
 
     print(f"\n--- APPLE APP STORE CONNECT HEDEF BAZ & İLK AY (PAY_UP_FRONT) FİYAT NOKTALARI ({len(APPLE_PPP_TARGETS)} Ülke) ---")
-    apple_resolved_plan: List[Dict[str, Any]] = []
-    apply_errors: List[str] = []
-    tomorrow_utc = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
 
     for cc, (m_target, a_target, exp_ccy) in APPLE_PPP_TARGETS.items():
         iso3 = ISO2_TO_ISO3[cc]

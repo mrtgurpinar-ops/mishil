@@ -217,7 +217,7 @@ describe('Meta App Events & SKAdNetwork Bridge', () => {
     expect(calls.logPurchase[0][0]).toBe(149.99);
   });
 
-  test('4b. Grup B (İlk Ay Ücretsiz / free_trial / 0 TRY) satın alındığında sahte ROAS şişmesini önlemek için logPurchase yerine standart StartTrial olayı ateşlenir', async () => {
+  test('4b. Grup B (İlk Ay Ücretsiz / free_trial / 0 TRY) satın alındığında sahte ROAS şişmesini önlemek için logPurchase çağrılmaz; StartTrial ve Subscribe birlikte ateşlenir', async () => {
     const { meta, calls } = createMetaHarness({ platformOs: 'ios' });
 
     const res = await meta.logMetaSubscriptionPurchase({
@@ -237,7 +237,7 @@ describe('Meta App Events & SKAdNetwork Bridge', () => {
     expect(res.isIntroOffer).toBe(true);
     expect(res.isFreeTrial).toBe(true);
     expect(calls.logPurchase.length).toBe(0);
-    expect(calls.logEvent.length).toBe(1);
+    expect(calls.logEvent.length).toBe(2);
     expect(calls.logEvent[0][0]).toBe('StartTrial');
     expect(calls.logEvent[0][1]).toMatchObject({
       fb_currency: 'TRY',
@@ -246,6 +246,61 @@ describe('Meta App Events & SKAdNetwork Bridge', () => {
       is_free_trial: 1,
       fb_order_id: 'tx_trial_001',
     });
+    expect(calls.logEvent[1][0]).toBe('Subscribe');
+    expect(calls.logEvent[1][1]).toMatchObject({
+      fb_currency: 'TRY',
+      fb_content_id: 'misil_monthly_trial',
+      fb_content_type: 'subscription',
+      subscription_plan: 'monthly',
+      is_intro_offer: 1,
+      is_free_trial: 1,
+      fb_order_id: 'tx_trial_001',
+    });
+  });
+
+  test('4c. logEvent hata fırlattığında işlem kalıcı depoya yazılmaz ve sonraki denemede başarıyla tekrar loglanabilir', async () => {
+    const { meta, calls } = createMetaHarness({ platformOs: 'ios' });
+    let shouldThrowOnSecond = true;
+    let callIdx = 0;
+    // Harness içindeki logEvent davranışını ilk denemede hata fırlatacak şekilde sar
+    const origPush = calls.logEvent.push.bind(calls.logEvent);
+    calls.logEvent.push = (...items) => {
+      callIdx += 1;
+      if (shouldThrowOnSecond && callIdx === 2) {
+        throw new Error('transient_bridge_error');
+      }
+      return origPush(...items);
+    };
+
+    const failRes = await meta.logMetaSubscriptionPurchase({
+      plan: 'monthly',
+      price: 149.99,
+      introPrice: 0,
+      introEligibility: 'eligible',
+      introOfferType: 'free_trial',
+      periodType: 'TRIAL',
+      currencyCode: 'TRY',
+      productId: 'misil_monthly_trial',
+      transactionId: 'tx_trial_retry_01',
+    });
+    expect(failRes.logged).toBe(false);
+    expect(failRes.reason).toBe('exception');
+
+    // İkinci denemede hata kalktığında duplicate_transaction olarak reddedilmemeli, başarıyla kaydedilmeli
+    shouldThrowOnSecond = false;
+    const retryRes = await meta.logMetaSubscriptionPurchase({
+      plan: 'monthly',
+      price: 149.99,
+      introPrice: 0,
+      introEligibility: 'eligible',
+      introOfferType: 'free_trial',
+      periodType: 'TRIAL',
+      currencyCode: 'TRY',
+      productId: 'misil_monthly_trial',
+      transactionId: 'tx_trial_retry_01',
+    });
+    expect(retryRes.logged).toBe(true);
+    expect(retryRes.isFreeTrial).toBe(true);
   });
 
   test('5. Onboarding tamamlandığında fb_mobile_complete_registration olayı gönderilir', () => {

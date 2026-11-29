@@ -7779,7 +7779,7 @@
   // native → window.__MISHIL_APP__ (injectedJavaScriptBeforeContentLoaded);
   // tarayıcı önizlemesinde WEB_APP_META fallback.
   // =========================================================================
-  const WEB_APP_META = { version: '4.58.7', build: 'web', platform: 'web', native: false };
+  const WEB_APP_META = { version: '4.58.21', build: 'web', platform: 'web', native: false };
   function appMeta() { return window.__MISHIL_APP__ || WEB_APP_META; }
   function getAppPlatform() {
     const meta = appMeta();
@@ -8033,7 +8033,17 @@
 
   // En yeni en üstte. app.html tek kaynak — projects/mishil/CHANGELOG.md ile senkron tutulur.
   const CHANGELOG_ENTRIES = [
-    { v: '4.58.7', date: '27 Kasım 2026', dateEn: 'November 27, 2026', dateDe: '27. November 2026', latest: true, items: [
+    { v: '4.58.21', date: '29 Kasım 2026', dateEn: 'November 29, 2026', dateDe: '29. November 2026', latest: true, items: [
+      '⚖️ Eşzamanlı A/B Teklif Motoru & Esnek Tanışma Avantajı (Build 77): Aylık VIP planda uygun yeni aboneler için tanışma tekliflerini cihaz bazında kararlı ve şeffaf biçimde sunan yeni nesil abonelik motoru ile anlık Aile VIP senkronizasyonu devreye alındı.',
+      '📊 Gelişmiş Kampanya Ölçümleme & Kilit Ekranı Yaşam Döngüsü: iOS ve Android ön plana dönüşlerde abonelik hak doğrulama, Meta App Events senkronizasyonu ve MışılSpot™ uyku sayacı kararlılığı güçlendirildi.'
+    ], itemsEn: [
+      '⚖️ Simultaneous A/B Offer Engine & Flexible Intro Benefits (Build 77): Upgraded the subscription engine to deliver consistent introductory offers for eligible new Monthly VIP subscribers with instant Family VIP synchronization.',
+      '📊 Enhanced Campaign Attribution & Foreground Lifecycle: Improved entitlement verification, Meta App Events synchronization, and MışılSpot™ sleep timer reliability when resuming from background on iOS and Android.'
+    ], itemsDe: [
+      '⚖️ Simultane A/B-Angebots-Engine & Flexible Einführungsvorteile (Build 77): Aktualisierte Abo-Engine für konsistente Einführungsangebote beim Monats-VIP-Abo inklusive sofortiger Familien-VIP-Synchronisation.',
+      '📊 Verbesserte Kampagnenmessung & Hintergrund-Synchronisation: Optimierte Berechtigungsprüfung, Meta App Events Synchronisation und MışılSpot™-Stabilität beim Wechsel in den Vordergrund unter iOS und Android.'
+    ]},
+    { v: '4.58.7', date: '27 Kasım 2026', dateEn: 'November 27, 2026', dateDe: '27. November 2026', items: [
       '⚡ Sıfır Gecikmeli (0ms) Mağaza Ödeme Penceresi & Çifte Dokunma Koruması (Build 76): Ödeme butonuna dokunulduğunda ikinci bir ağ beklemesi olmadan Google Play / App Store ödeme ekranının anında açılması sağlandı; üst üste dokunuşlarda pencerenin iptale düşmesini önleyen akıllı kilit eklendi.',
       '🛡️ Güvenli Abonelik Yedekleme & Satın Alımları Geri Yükleme Dayanıklılığı: İlk ay tanışma teklifi ve geri yükleme (Restore Purchases) adımlarında bağlantı dalgalanmalarına karşı otomatik hak doğrulama ve buton sıfırlama koruması güçlendirildi.'
     ], itemsEn: [

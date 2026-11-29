@@ -193,7 +193,44 @@ class SubscriptionService:
             purchased_ms = event_data.get("purchased_at_ms")
             exp_ms = event_data.get("expiration_at_ms")
             start_dt = datetime.fromtimestamp(float(purchased_ms) / 1000.0, tz=timezone.utc) if purchased_ms else now_dt
-            is_1m_trial_sku = ("trial" in pid_low or "free" in pid_low or "free" in str(event_data.get("presented_offering_id") or "").lower())
+            presented_off_low = str(event_data.get("presented_offering_id") or "").lower()
+            is_explicit_7d_trial = (
+                "7d" in pid_low
+                or "7day" in pid_low
+                or "1w" in pid_low
+                or "7d" in presented_off_low
+                or "freeytrial" in presented_off_low
+                or "3daystrial" in presented_off_low
+            )
+            is_explicit_1m_trial = (
+                "trial" in pid_low
+                or "free" in pid_low
+                or "free" in presented_off_low
+                or "group_b" in presented_off_low
+                or "variant_b" in presented_off_low
+                or "1m" in presented_off_low
+                or "30d" in presented_off_low
+            )
+            is_group_b_campaign_active = False
+            if period_type == "TRIAL" and not exp_ms and not is_explicit_7d_trial and not is_explicit_1m_trial and not is_annual_prod:
+                try:
+                    from app.db.models import StoreSyncState
+                    ab_st = (
+                        db.query(StoreSyncState)
+                        .filter(StoreSyncState.state_key == "ab_intro_campaign_mode_state")
+                        .first()
+                    )
+                    ab_snap = (ab_st.snapshot_json or {}) if (ab_st and isinstance(ab_st.snapshot_json, dict)) else {}
+                    plat_mode_key = "android_active_mode" if platform_str == "android" else "ios_active_mode"
+                    is_group_b_campaign_active = str(
+                        ab_snap.get(plat_mode_key) or ab_snap.get("active_mode") or ""
+                    ).strip().lower() in ("group_b", "ab_split_50_50")
+                except Exception:
+                    is_group_b_campaign_active = False
+            is_1m_trial_sku = bool(
+                not is_explicit_7d_trial
+                and (is_explicit_1m_trial or is_group_b_campaign_active)
+            )
             exp_dt = (
                 datetime.fromtimestamp(float(exp_ms) / 1000.0, tz=timezone.utc)
                 if exp_ms
@@ -289,7 +326,7 @@ class SubscriptionService:
                 offer_code_lbl = event_data.get("presented_offering_id")
             elif ledger_status == "intro_free_trial":
                 trial_days_span = max(0, (exp_dt - start_dt).days)
-                is_1m_free = is_1m_trial_sku or trial_days_span >= 20
+                is_1m_free = (trial_days_span >= 20) if exp_ms else is_1m_trial_sku
                 offer_type_val = "free_trial_1m" if is_1m_free else "intro_7d_trial"
                 offer_code_lbl = "İlk Ay Ücretsiz Deneme" if is_1m_free else None
             elif is_intro_paid and ledger_status == "paid_active":
@@ -431,7 +468,7 @@ class SubscriptionService:
                     if ledger_status == "cancelled":
                         fg.vip_active = False
                         fg.vip_plan = "free"
-                    elif ledger_status in ("paid_active", "offer_code_trial"):
+                    elif ledger_status in ("paid_active", "offer_code_trial", "intro_free_trial"):
                         fg.vip_active = True
                         fg.vip_plan = "yearly" if is_annual_prod else "monthly"
 

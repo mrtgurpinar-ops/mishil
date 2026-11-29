@@ -2066,7 +2066,7 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
             maturity_or_renewal_date=future_mat,
             auto_renew_enabled=True,
             customer_price_try=599.99,
-            developer_proceeds_try=509.99,
+            developer_proceeds_try=403.75,
             country="TR",
         )
     )
@@ -2296,6 +2296,165 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdColFilter_routine"' in dash_html
     assert 'id="bfdColFilter_platform"' in dash_html
     assert 'id="bfdColFilter_lastSeen"' in dash_html
+
+
+def test_group_b_webhook_family_vip_and_cockpit_one_click_toggle(client, db_session):
+    """
+    v4.58.21 3'lü Konsensüs (Claude CLI task-34 + Codex CLI task-68 + Antigravity) B Grubu (30 Gün ₺0) Doğrulaması:
+    1) RevenueCat INITIAL_PURCHASE + period_type='TRIAL' (0 TL) webhook'u geldiğinde:
+       - SubscriberLedger.status = 'intro_free_trial', offer_type = 'free_trial_1m' ve 30 günlük vade yazılmalı
+         (expiration_at_ms gönderilmese ve standart 'misil_monthly' SKU adı kullanılsa bile 7 güne düşmemeli),
+       - Kurucuya ait FamilyGroup.vip_active bayrağı webhook anında (0ms gecikmeyle) True yapılmalı.
+    2) Kurucu Kokpiti Sekme 2 (#abExperimentCommandCard) üzerinde tek tuşla Grup B / Grup A geçiş kumandası
+       (GET/POST /api/v1/analytics/ab-campaign-mode) dry-run ve mod geçişinde hatasız çalışmalı.
+    """
+    from app.db.models import FamilyGroup, SubscriberLedger, StoreSyncState, User
+    from app.services.subscription import SubscriptionService
+    from app.core.config import settings
+
+    User.__table__.create(bind=db_session.get_bind(), checkfirst=True)
+    FamilyGroup.__table__.create(bind=db_session.get_bind(), checkfirst=True)
+    SubscriberLedger.__table__.create(bind=db_session.get_bind(), checkfirst=True)
+    StoreSyncState.__table__.create(bind=db_session.get_bind(), checkfirst=True)
+
+    # 1) Henüz VIP aktif olmayan bir FamilyGroup oluştur
+    u_mom = User(email="gb30_mom@mishil.test", hashed_password="x", full_name="Grup B Anne")
+    db_session.add(u_mom)
+    db_session.flush()
+    sub_uid = "SUB_GROUP_B_TRIAL_MOM_01"
+    fg = FamilyGroup(
+        name="Mışıl Grup B Ailesi",
+        invite_code="GB30TR",
+        room_key="rk_gb30tr_room_01",
+        created_by_user_id=u_mom.id,
+        vip_subscriber_id=sub_uid,
+        vip_active=False,
+        vip_plan="free",
+    )
+    db_session.add(fg)
+    db_session.commit()
+
+    # 2) RevenueCat INITIAL_PURCHASE + period_type='TRIAL' (price=0, presented_offering_id='group_b_free_first_month' ile)
+    webhook_payload = {
+        "event": {
+            "type": "INITIAL_PURCHASE",
+            "app_user_id": sub_uid,
+            "original_transaction_id": sub_uid,
+            "product_id": "misil_monthly",
+            "presented_offering_id": "group_b_free_first_month",
+            "store": "APP_STORE",
+            "period_type": "TRIAL",
+            "country_code": "TR",
+            "currency": "TRY",
+            "price": 0.0,
+            "price_in_purchased_currency": 0.0,
+        }
+    }
+    expected_secret = (settings.REVENUECAT_WEBHOOK_SECRET or "").strip()
+    auth_hdr = f"Bearer {expected_secret}" if expected_secret else None
+    SubscriptionService.process_revenuecat_webhook(db_session, webhook_payload, auth_hdr)
+
+    # SubscriberLedger 30 günlük free_trial_1m olarak kaydedilmeli ve FamilyGroup.vip_active anında True olmalı
+    ledger_row = db_session.query(SubscriberLedger).filter(SubscriberLedger.subscriber_id == sub_uid).first()
+    assert ledger_row is not None
+    assert ledger_row.status == "intro_free_trial"
+    assert ledger_row.offer_type == "free_trial_1m"
+    assert ledger_row.auto_renew_enabled is True
+
+    db_session.refresh(fg)
+    assert fg.vip_active is True
+    assert fg.vip_plan == "monthly"
+
+    # 3) Kokpit GET /api/v1/analytics/ab-campaign-mode varsayılan olarak group_a döndürmeli ve tüm hazırlık kontrolleri True olmalı
+    get_mode_res = client.get("/api/v1/analytics/ab-campaign-mode", params={"pin": "MISIL-REV-9842"})
+    assert get_mode_res.status_code == 200
+    cm_state = get_mode_res.json()["campaign_mode_state"]
+    assert cm_state["active_mode"] == "group_a"
+    assert cm_state["group_b_ready"] is True
+    assert all(cm_state["readiness_checks"].values())
+
+    # 4) Kokpit POST /api/v1/analytics/ab-campaign-mode (dry_run=True) aktif modu değiştirmeden mağaza şablonunu doğrulamalı
+    dry_res = client.post(
+        "/api/v1/analytics/ab-campaign-mode",
+        params={"pin": "MISIL-REV-9842"},
+        json={"target_mode": "group_b", "platform": "all", "dry_run": True},
+    )
+    assert dry_res.status_code == 200
+    dry_json = dry_res.json()
+    assert dry_json["status"] == "ok"
+    assert dry_json["dry_run"] is True
+    assert dry_json["campaign_mode_state"]["active_mode"] == "group_a"
+    assert dry_json["switch_result"]["android"]["active_offer_id"] == "free-first-month"
+    assert dry_json["switch_result"]["ios"]["offer_mode"] == "FREE_TRIAL"
+
+    # 5) Kokpit POST /api/v1/analytics/ab-campaign-mode (tek platform 'android' -> mixed, ardından 'all' -> group_b ve tekrar group_a'ya dönüş)
+    act_and_b_res = client.post(
+        "/api/v1/analytics/ab-campaign-mode",
+        params={"pin": "MISIL-REV-9842"},
+        json={"target_mode": "group_b", "platform": "android", "dry_run": False},
+    )
+    assert act_and_b_res.status_code == 200
+    assert act_and_b_res.json()["campaign_mode_state"]["active_mode"] == "mixed"
+    assert act_and_b_res.json()["campaign_mode_state"]["android_active_mode"] == "group_b"
+    assert act_and_b_res.json()["campaign_mode_state"]["ios_active_mode"] == "group_a"
+
+    act_b_res = client.post(
+        "/api/v1/analytics/ab-campaign-mode",
+        params={"pin": "MISIL-REV-9842"},
+        json={"target_mode": "group_b", "platform": "all", "dry_run": False},
+    )
+    assert act_b_res.status_code == 200
+    assert act_b_res.json()["campaign_mode_state"]["active_mode"] == "group_b"
+    assert act_b_res.json()["campaign_mode_state"]["android_active_mode"] == "group_b"
+    assert act_b_res.json()["campaign_mode_state"]["ios_active_mode"] == "group_b"
+
+    # 5b) Eşzamanlı A + B (%50 / %50 Split) Modu & /ab-client-config deterministik kohort dağılımı
+    act_split_res = client.post(
+        "/api/v1/analytics/ab-campaign-mode",
+        params={"pin": "MISIL-REV-9842"},
+        json={"target_mode": "ab_split_50_50", "platform": "all", "dry_run": False},
+    )
+    assert act_split_res.status_code == 200
+    split_state = act_split_res.json()["campaign_mode_state"]
+    assert split_state["android_active_mode"] == "ab_split_50_50"
+    assert split_state["ios_active_mode"] in ("group_a", "ab_split_50_50")
+    assert act_split_res.json()["switch_result"]["android"]["active_offer_id"] == "intro-first-month+free-first-month"
+    assert act_split_res.json()["switch_result"]["ios"]["effective_mode"] in ("group_a", "ab_split_50_50")
+
+    assigned_set = set()
+    for idx in range(20):
+        cfg_r = client.get(
+            "/api/v1/analytics/ab-client-config",
+            params={"platform": "android", "device_uid": f"mishil_dev_seed_{idx}"},
+        )
+        assert cfg_r.status_code == 200
+        cj = cfg_r.json()
+        assert cj["active_mode"] == "ab_split_50_50"
+        assert cj["split_active"] is True
+        assert cj["assigned_variant"] in ("group_a", "group_b")
+        assigned_set.add(cj["assigned_variant"])
+    assert assigned_set == {"group_a", "group_b"}
+
+    act_a_res = client.post(
+        "/api/v1/analytics/ab-campaign-mode",
+        params={"pin": "MISIL-REV-9842"},
+        json={"target_mode": "group_a", "platform": "all", "dry_run": False},
+    )
+    assert act_a_res.status_code == 200
+    assert act_a_res.json()["campaign_mode_state"]["active_mode"] == "group_a"
+    assert act_a_res.json()["campaign_mode_state"]["android_active_mode"] == "group_a"
+    assert act_a_res.json()["campaign_mode_state"]["ios_active_mode"] == "group_a"
+
+    # 6) Kokpit HTML içinde Tek Tuş Kumanda butonlarının varlığını doğrula
+    dash_html = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"}).text
+    assert 'id="abCampaignSwitchWrap"' in dash_html
+    assert 'id="btnAbDryRunCheck"' in dash_html
+    assert 'id="btnActivateGroupB"' in dash_html
+    assert 'id="btnActivateAbSplit"' in dash_html
+    assert 'id="btnActivateGroupA"' in dash_html
+    assert "triggerAbCampaignSwitch('group_b', false)" in dash_html
+    assert "triggerAbCampaignSwitch('ab_split_50_50', false)" in dash_html
+
 
 
 

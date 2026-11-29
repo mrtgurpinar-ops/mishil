@@ -157,6 +157,7 @@ export async function initMetaSdkAndActivateApp(): Promise<{ initialized: boolea
         } catch {}
       }
 
+      let sdkInitSucceeded = true;
       try {
         if (typeof fb.Settings.setAdvertiserIDCollectionEnabled === 'function') {
           fb.Settings.setAdvertiserIDCollectionEnabled(trackingGranted);
@@ -165,9 +166,14 @@ export async function initMetaSdkAndActivateApp(): Promise<{ initialized: boolea
           fb.Settings.setAutoLogAppEventsEnabled(true);
         }
         if (typeof fb.Settings.initializeSDK === 'function') {
-          fb.Settings.initializeSDK();
+          await Promise.resolve(fb.Settings.initializeSDK());
         }
-      } catch {}
+      } catch {
+        sdkInitSucceeded = false;
+      }
+      if (!sdkInitSucceeded) {
+        return { initialized: false, trackingGranted };
+      }
 
       // YALNIZCA Android: Ertelenmiş derin bağlantı (Deferred App Link / Meta Ad Click) yakalayıcısı.
       // iOS'taki çalışan ve Apple tarafından onaylanmış ATT/SKAdNetwork akışına hiç dokunmamak ve
@@ -334,13 +340,13 @@ export async function logMetaSubscriptionPurchase(
       fb_order_id: dedupKey,
     };
 
-    // Bellekte hemen işaretle, ardından yerel depoya yaz
-    inMemoryLoggedTxIds.add(dedupKey);
-    await persistLoggedTransaction(dedupKey);
-
     if (isFreeTrial) {
-      // Grup B (İlk Ay ₺0 Ücretsiz Deneme): Sahte ROAS şişmesini önlemek için logPurchase yerine standart StartTrial olayı ateşlenir
+      // Grup B (İlk Ay ₺0 Ücretsiz Deneme):
+      // 1. Sahte ROAS/ciro şişmesini önlemek için logPurchase ÇAĞRILMAZ (0 TL purchase gönderilmez).
+      // 2. Meta Reklam Yöneticisi ve iOS SKAdNetwork (2. Öncelik: Subscribe) tarafından hem Deneme Başlatma
+      //    hem de gerçek Abonelik dönüşümü olarak sayılması için StartTrial + Subscribe birlikte ateşlenir.
       fb.AppEventsLogger.logEvent('StartTrial', eventParams);
+      fb.AppEventsLogger.logEvent('Subscribe', eventParams);
     } else {
       // 1. Standart Meta `Subscribe` olayı (parasız valueToSum olmadan, ROAS çift sayımını önler)
       fb.AppEventsLogger.logEvent('Subscribe', eventParams);
@@ -348,6 +354,10 @@ export async function logMetaSubscriptionPurchase(
       // 2. Standart Meta `Purchase` olayı (tekil gelir / ROAS kaynağı ve otomatik iOS AEM köprüsü)
       fb.AppEventsLogger.logPurchase(rawPrice, currency, eventParams);
     }
+
+    // Olaylar hatasız ateşlendikten sonra bellekte ve kalıcı depoda tekilleştir
+    inMemoryLoggedTxIds.add(dedupKey);
+    await persistLoggedTransaction(dedupKey);
 
     if (typeof fb.AppEventsLogger.flush === 'function') {
       fb.AppEventsLogger.flush();

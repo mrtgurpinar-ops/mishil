@@ -19,7 +19,21 @@ import * as ExpoLinking from 'expo-linking';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { initRevenueCat, purchasePackage, restorePurchases, getOfferings, getCachedOrFetchOfferings, invalidateOfferingsCache, hasActiveEntitlement, PRO_ENTITLEMENT_ID } from '../features/subscription/revenuecat';
+import {
+  initRevenueCat,
+  purchasePackage,
+  restorePurchases,
+  getOfferings,
+  getCachedOrFetchOfferings,
+  invalidateOfferingsCache,
+  hasActiveEntitlement,
+  PRO_ENTITLEMENT_ID,
+  setPreferredAbVariant,
+  getPreferredAbVariant,
+  assignDeterministicAbVariant,
+  selectPackageForPlan,
+  PreferredAbVariant,
+} from '../features/subscription/revenuecat';
 import * as nativeAudio from '../features/audio/nativeAudioPlayer';
 import * as nativeLiveSleep from '../features/sleep/nativeLiveSleep';
 import * as MishilLockScreen from '../modules/mishil-lockscreen/src';
@@ -526,9 +540,13 @@ export default function MishilUnifiedWebView() {
   }, []);
 
   // Uygulama ön plana geldiğinde canlı lisans doğrulaması + 8 saati aşan Live Activity pencere tazelemesi
+  // + iOS'ta ilk açılış 1.2sn penceresinde AppState inactive olmuşsa Meta SDK / ATT başlatmasını güvenle tamamla
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
       if (next === 'active' && !isPurchaseLockActive()) {
+        if (Platform.OS === 'ios') {
+          void initMetaSdkAndActivateApp();
+        }
         invalidateOfferingsCache();
         void getOfferings().catch(() => {});
         void syncEntitlementToWebView();
@@ -785,35 +803,60 @@ export default function MishilUnifiedWebView() {
       }
     }, 1200);
 
-    // Canlı mağaza fiyatlarını (RevenueCat Offerings) web tarafına dinamik aktar
-    // Not: Özel paket kimliklerinde (misil / misilaylik) RevenueCat packageType='CUSTOM' döndürebildiği için hem packageType hem identifier kontrol edilir.
-    const findOfferingByPlan = (list: any[], target: 'monthly' | 'yearly') => {
-      if (!Array.isArray(list)) return undefined;
-      if (target === 'yearly') {
-        return (
-          list.find(o => o.packageType === 'ANNUAL') ||
-          list.find(o => {
-            const id = String(o?.identifier || '').toLowerCase();
-            const pid = String(o?.rawPackage?.product?.identifier || '').split(':')[0].toLowerCase();
-            return id.includes('annual') || id.includes('yearly') || id === 'misil' || pid === 'misil_annual' || pid === 'misil';
-          })
-        );
-      }
-      return (
-        list.find(o => o.packageType === 'MONTHLY') ||
-        list.find(o => {
-          const id = String(o?.identifier || '').toLowerCase();
-          const pid = String(o?.rawPackage?.product?.identifier || o?.productId || '').split(':')[0].toLowerCase();
-          return id.includes('month') || id.includes('aylik') || pid.startsWith('misil_monthly') || pid.startsWith('misilaylik');
-        })
-      );
-    };
-
+    // Canlı mağaza fiyatlarını (RevenueCat Offerings) ve A/B kampanya modunu web tarafına dinamik aktar
+    // Not: Özel paket kimliklerinde (misil / misilaylik) RevenueCat packageType='CUSTOM' döndürebildiği için selectPackageForPlan hem packageType hem identifier + A/B varyant kontrolü yapar.
     (async () => {
       try {
+        // 1. Cihazın kalıcı A/B kohort tohumunu (device_uid), kalıcı %50/%50 split kohortunu ve son bilinen aktif varyantını yükle
+        const [[, storedSeed], [, storedSplitCohort], [, storedAbVar]] = await AsyncStorage.multiGet([
+          '@mishil_ab_device_seed',
+          '@mishil_split_cohort_variant',
+          '@mishil_assigned_ab_variant',
+        ]);
+        let deviceSeed = storedSeed ? String(storedSeed).trim() : '';
+        if (!deviceSeed) {
+          deviceSeed = `mishil_${Platform.OS}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          void AsyncStorage.setItem('@mishil_ab_device_seed', deviceSeed);
+        }
+        const stickySplitCohort: 'group_a' | 'group_b' =
+          storedSplitCohort === 'group_a' || storedSplitCohort === 'group_b'
+            ? storedSplitCohort
+            : assignDeterministicAbVariant(deviceSeed);
+        if (storedSplitCohort !== stickySplitCohort) {
+          void AsyncStorage.setItem('@mishil_split_cohort_variant', stickySplitCohort);
+        }
+        let resolvedVariant: PreferredAbVariant =
+          storedAbVar === 'group_a' || storedAbVar === 'group_b' ? storedAbVar : 'auto';
+
+        // 2. Kurucu Kokpitindeki aktif kampanya modunu (/api/v1/analytics/ab-client-config) 2.2sn zaman aşımıyla sorgula
+        try {
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const tId = ctrl ? setTimeout(() => ctrl.abort(), 2200) : null;
+          const resp = await fetch(
+            `${MISHIL_WEB_ORIGIN}/api/v1/analytics/ab-client-config?platform=${encodeURIComponent(Platform.OS)}&device_uid=${encodeURIComponent(deviceSeed)}`,
+            ctrl ? { signal: ctrl.signal } : undefined
+          );
+          if (tId) clearTimeout(tId);
+          if (resp && resp.ok) {
+            const cfg = await resp.json();
+            const serverMode = String(cfg?.active_mode || '').trim().toLowerCase();
+            if (serverMode === 'ab_split_50_50') {
+              // %50/%50 modunda cihazın kalıcı split kohortu (stickySplitCohort) asla değişmez
+              resolvedVariant = stickySplitCohort;
+              void AsyncStorage.setItem('@mishil_assigned_ab_variant', resolvedVariant);
+            } else if (serverMode === 'group_a' || serverMode === 'group_b') {
+              // %100 A veya %100 B modunda aktif varyant güncellenir ancak @mishil_split_cohort_variant korunur
+              resolvedVariant = serverMode;
+              void AsyncStorage.setItem('@mishil_assigned_ab_variant', resolvedVariant);
+            }
+          }
+        } catch {}
+
+        setPreferredAbVariant(resolvedVariant);
+
         const offerings = await getOfferings();
-        const m = findOfferingByPlan(offerings, 'monthly');
-        const a = findOfferingByPlan(offerings, 'yearly');
+        const m = selectPackageForPlan(offerings, 'monthly', resolvedVariant);
+        const a = selectPackageForPlan(offerings, 'yearly', resolvedVariant);
         const pricePayload = {
           monthly: m?.priceString || undefined,
           yearly: a?.priceString || undefined,
@@ -826,6 +869,7 @@ export default function MishilUnifiedWebView() {
           introOfferType: m?.introOfferType || 'none',
           monthlyProductId: m?.productId || m?.rawPackage?.product?.identifier || undefined,
           offeringId: m?.offeringIdentifier || undefined,
+          abVariant: resolvedVariant,
         };
         webviewRef.current?.injectJavaScript(`
           (function() {
@@ -1275,18 +1319,7 @@ export default function MishilUnifiedWebView() {
           try {
             const plan = msg.plan === 'yearly' ? 'yearly' : 'monthly';
             const offerings = await getCachedOrFetchOfferings();
-            const pkg = offerings.find(o => {
-              if (plan === 'yearly') {
-                if (o.packageType === 'ANNUAL') return true;
-                const id = String(o?.identifier || '').toLowerCase();
-                const pid = String(o?.rawPackage?.product?.identifier || '').split(':')[0].toLowerCase();
-                return id.includes('annual') || id.includes('yearly') || id === 'misil' || pid === 'misil_annual' || pid === 'misil';
-              }
-              if (o.packageType === 'MONTHLY') return true;
-              const id = String(o?.identifier || '').toLowerCase();
-              const pid = String(o?.rawPackage?.product?.identifier || o?.productId || '').split(':')[0].toLowerCase();
-              return id.includes('month') || id.includes('aylik') || pid.startsWith('misil_monthly') || pid.startsWith('misilaylik');
-            });
+            const pkg = selectPackageForPlan(offerings, plan, getPreferredAbVariant());
 
             let result = await purchasePackage(pkg?.identifier || plan, pkg?.rawPackage);
 

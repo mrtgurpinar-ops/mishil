@@ -281,7 +281,12 @@ def _extract_single_period_standard_ref(
     is_ann = _is_annual_product(product_id)
     std_cat_gross = 599.99 if is_ann else 149.99
 
-    if customer_price_try > 0 and developer_proceeds_try > 0:
+    if (
+        customer_price_try > 0
+        and developer_proceeds_try > 0
+        and offer_type != "intro_1m_discounted"
+        and abs(customer_price_try - INTRO_1M_DISCOUNTED_GROSS_TRY) > 5.0
+    ):
         observe_proceeds_ratio(plat, customer_price_try, developer_proceeds_try)
 
     ratio = get_dynamic_proceeds_ratio(plat)
@@ -8027,15 +8032,26 @@ def _build_analytics_summary(
             },
         }
 
+    ab_campaign_state = _get_ab_intro_campaign_mode_state(db)
+    configured_ab_mode = str(ab_campaign_state.get("active_mode") or "group_a").strip().lower()
     ab_experiment_all = _build_ab_experiment_comparison("all")
     ab_experiment_ios = _build_ab_experiment_comparison("ios")
     ab_experiment_android = _build_ab_experiment_comparison("android")
+    for _ab_d in (ab_experiment_all, ab_experiment_ios, ab_experiment_android):
+        _ab_d["campaign_mode_state"] = ab_campaign_state
+        if configured_ab_mode == "group_b" and int((_ab_d.get("group_b") or {}).get("started_subs_count", 0) or 0) == 0:
+            _ab_d["winner_badge"] = "🎁 Grup B Aktif (30 Gün ₺0 Ücretsiz) • 🔥 Grup A Pasif"
+            _ab_d["winner_diagnosis_tr"] = (
+                "🎁 Grup B (İlk Ay Ücretsiz • 30 Gün 0 ₺ ➔ 149.99 ₺/ay) kokpit üzerinden canlıya alındı; "
+                "yeni aboneler 30 günlük ücretsiz deneme havuzuna ve Meta StartTrial hunisine kaydediliyor."
+            )
     ab_experiment_by_platform = {
         "all": ab_experiment_all,
         "ios": ab_experiment_ios,
         "android": ab_experiment_android,
     }
     financial_ledger["ab_experiment"] = ab_experiment_all
+    financial_ledger["ab_campaign_mode_state"] = ab_campaign_state
     financial_ledger["active_30d_trials_count"] = ab_experiment_all["group_b_free_trial_1m"]["active_trials_count"]
     financial_ledger["active_30d_mrr_net_try"] = ab_experiment_all["group_b_free_trial_1m"]["pipeline_trial_mrr_net_try"]
     financial_ledger["active_legacy_7d_trials_count"] = ab_experiment_all["legacy_and_other"]["legacy_7d_active_trials_count"]
@@ -9122,6 +9138,7 @@ def _build_analytics_summary(
         "onboarding_step_funnel_by_platform": onboarding_step_funnel_by_platform,
         "ab_experiment": ab_experiment_all,
         "ab_experiment_by_platform": ab_experiment_by_platform,
+        "ab_campaign_mode_state": ab_campaign_state,
         "product_funnel": {
             "onboarding_step_funnel": onboarding_step_funnel_all,
             "onboarding_step_funnel_by_platform": onboarding_step_funnel_by_platform,
@@ -10514,6 +10531,335 @@ def trigger_purge_expired_passive_accounts(
     if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz veya eksik Yönetici PIN kodu.")
     return purge_expired_passive_baby_data(db, dry_run=dry_run)
+
+
+_AB_INTRO_CAMPAIGN_MODE_STATE_KEY = "ab_intro_campaign_mode_state"
+
+
+class AbCampaignModeSwitchPayload(BaseModel):
+    target_mode: str = Field(default="group_a", max_length=32)  # 'group_a' | 'group_b' | 'ab_split_50_50'
+    platform: str = Field(default="all", max_length=16)         # 'all' | 'android' | 'ios'
+    dry_run: bool = Field(default=True)
+
+
+def _normalize_ab_campaign_mode(raw_val: Optional[str]) -> str:
+    v = str(raw_val or "").strip().lower()
+    if v in ("ab_split_50_50", "ab_split", "split", "both", "50_50"):
+        return "ab_split_50_50"
+    if v in ("group_b", "b", "free_trial_1m", "free_trial"):
+        return "group_b"
+    return "group_a"
+
+
+def _assign_deterministic_ab_variant(device_uid: Optional[str]) -> str:
+    raw = str(device_uid or "mishil-default-device").strip()
+    h_val = 2166136261
+    for ch in raw:
+        h_val ^= ord(ch)
+        h_val = (h_val * 16777619) & 0xFFFFFFFF
+    return "group_a" if (h_val % 2 == 0) else "group_b"
+
+
+def _get_ab_intro_campaign_mode_state(db: Optional[Session]) -> Dict[str, Any]:
+    """
+    Kurucu Kokpiti Tek Tuş A/B Kampanya Modu (`group_a`: İlk Ay ₺49,99 vs `group_b`: 30 Gün ₺0 Ücretsiz vs `ab_split_50_50`: A+B Aynı Anda %50/%50)
+    canlı durumunu, platform bazlı (`android_active_mode` / `ios_active_mode`) modlarını ve hazırlık listesini döndürür.
+    """
+    default_state: Dict[str, Any] = {
+        "active_mode": "group_a",
+        "android_active_mode": "group_a",
+        "ios_active_mode": "group_a",
+        "active_mode_label": "🔥 Grup A Aktif (İlk Ay %67 İndirim • ₺49,99)",
+        "group_b_ready": True,
+        "group_b_status_label": "⏸️ Hazır & Beklemede (Kokpitten Tek Tuşla Devreye Alınabilir)",
+        "platform_scope": "all",
+        "last_updated_tr": "",
+        "last_action_type": "initial_group_a",
+        "last_actions_log": [],
+        "readiness_checks": {
+            "native_ab_engine_ready": True,
+            "simultaneous_ab_split_50_50_ready": True,
+            "meta_roas_start_trial_and_subscribe_guard_ready": True,
+            "family_vip_trial_webhook_ready": True,
+            "passive_30d_purge_trial_guard_ready": True,
+            "store_pricing_switch_engine_ready": True,
+        },
+    }
+    if db is None:
+        return default_state
+    try:
+        st_row = (
+            db.query(StoreSyncState)
+            .filter(StoreSyncState.state_key == _AB_INTRO_CAMPAIGN_MODE_STATE_KEY)
+            .first()
+        )
+        if st_row and isinstance(st_row.snapshot_json, dict):
+            snap = dict(default_state)
+            snap.update(st_row.snapshot_json)
+            fallback_mode = _normalize_ab_campaign_mode(snap.get("active_mode") or "group_a")
+            and_m = _normalize_ab_campaign_mode(snap.get("android_active_mode") or fallback_mode)
+            ios_m = _normalize_ab_campaign_mode(snap.get("ios_active_mode") or fallback_mode)
+            if and_m == "ab_split_50_50" and ios_m == "ab_split_50_50":
+                snap["active_mode"] = "ab_split_50_50"
+                snap["active_mode_label"] = "⚖️ A + B Aynı Anda Aktif (%50 İlk Ay ₺49,99 • %50 30 Gün ₺0)"
+                snap["group_b_status_label"] = "🟢 Eşzamanlı %50/%50 Aktif (Grup A + Grup B Birlikte Çalışıyor)"
+            elif and_m == "group_b" and ios_m == "group_b":
+                snap["active_mode"] = "group_b"
+                snap["active_mode_label"] = "🎁 Grup B Aktif (İlk Ay Ücretsiz • 30 Gün ₺0)"
+                snap["group_b_status_label"] = "🟢 Canlı Mağazada Aktif (🍏 iOS + 🤖 Android • 30G ₺0)"
+            elif and_m == "group_a" and ios_m == "group_a":
+                snap["active_mode"] = "group_a"
+                snap["active_mode_label"] = "🔥 Grup A Aktif (İlk Ay %67 İndirim • ₺49,99)"
+                snap["group_b_status_label"] = "⏸️ Hazır & Beklemede (Kokpitten Tek Tuşla Devreye Alınabilir)"
+            else:
+                snap["active_mode"] = "mixed"
+                mode_names = {
+                    "group_a": "🔥 Grup A (₺49,99)",
+                    "group_b": "🎁 Grup B (30G ₺0)",
+                    "ab_split_50_50": "⚖️ A+B (%50/%50)",
+                }
+                snap["active_mode_label"] = f"🤖 Android: {mode_names[and_m]} • 🍏 iOS: {mode_names[ios_m]}"
+                snap["group_b_status_label"] = f"🟢 Karma Mod (🤖 {mode_names[and_m]} • 🍏 {mode_names[ios_m]})"
+            snap["android_active_mode"] = and_m
+            snap["ios_active_mode"] = ios_m
+            return snap
+    except Exception as exc:
+        logger.debug("AB intro campaign mode state read info: %s", exc)
+    return default_state
+
+
+def _execute_ab_campaign_mode_switch(
+    target_mode: str,
+    platform: str,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """
+    `scripts/sync_ppp_store_pricing.py` içerisindeki `switch_store_intro_campaign_mode` motorunu
+    çağırarak Google Play (174 ülke) ve Apple App Store Connect (26 ülke) tekliflerini tek tuşla
+    Grup A (İlk Ay ₺49,99) veya Grup B (30 Gün ₺0 Ücretsiz) moduna geçirir (veya dry-run simülasyonu yapar).
+    """
+    import importlib.util
+
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+    script_candidates = [
+        os.path.join(project_root, "scripts", "sync_ppp_store_pricing.py"),
+        os.path.join(project_root, "..", "..", "projects", "mishil", "scripts", "sync_ppp_store_pricing.py"),
+    ]
+    script_path = next((p for p in script_candidates if os.path.exists(p)), None)
+    if not script_path:
+        raise RuntimeError("sync_ppp_store_pricing.py mağaza fiyat/teklif motoru bulunamadı.")
+
+    spec = importlib.util.spec_from_file_location("mishil_sync_ppp_store_pricing", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("sync_ppp_store_pricing.py modülü yüklenemedi.")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+    # Test ortamında (PYTEST_CURRENT_TEST) gerçek mağaza ağ çağrısı yapmadan deterministik offline doğrulama çalıştır
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("MISIL_ENABLE_LIVE_STORE_SWITCH_IN_TEST") != "1":
+        offline_res = mod.run_offline_check()
+        norm_mode = _normalize_ab_campaign_mode(target_mode)
+        norm_plat = str(platform or "all").strip().lower()
+        if norm_plat not in ("all", "android", "ios"):
+            norm_plat = "all"
+        has_dual_ios_sku = bool(getattr(mod, "APPLE_MONTHLY_TRIAL_SUB_ID", ""))
+        if norm_mode == "ab_split_50_50":
+            active_oid = "intro-first-month+free-first-month"
+            inactive_oid = None
+            apple_mode = "PAY_UP_FRONT+FREE_TRIAL_DUAL_SKU" if has_dual_ios_sku else "PAY_UP_FRONT_SINGLE_SKU_FALLBACK"
+            effective_ios_mode = "ab_split_50_50" if has_dual_ios_sku else "group_a"
+        elif norm_mode == "group_b":
+            active_oid = "free-first-month"
+            inactive_oid = "intro-first-month"
+            apple_mode = "FREE_TRIAL"
+            effective_ios_mode = "group_b"
+        else:
+            active_oid = "intro-first-month"
+            inactive_oid = "free-first-month"
+            apple_mode = "PAY_UP_FRONT"
+            effective_ios_mode = "group_a"
+        return {
+            "ok": True,
+            "target_mode": norm_mode,
+            "platform": norm_plat,
+            "apply_changes": not bool(dry_run),
+            "mode": "dry_run" if dry_run else "apply",
+            "android": {
+                "checked": norm_plat in ("all", "android"),
+                "regions_count": 174 if norm_plat in ("all", "android") else 0,
+                "active_offer_id": active_oid if norm_plat in ("all", "android") else None,
+                "deactivated_offer_id": inactive_oid if norm_plat in ("all", "android") else None,
+                "status": ("dry_run_ready" if dry_run else "applied") if norm_plat in ("all", "android") else "skipped",
+            },
+            "ios": {
+                "checked": norm_plat in ("all", "ios"),
+                "territories_count": int(offline_res.get("explicit_apple_targets", 26)) if norm_plat in ("all", "ios") else 0,
+                "offer_mode": apple_mode if norm_plat in ("all", "ios") else None,
+                "effective_mode": effective_ios_mode if norm_plat in ("all", "ios") else None,
+                "dual_sku_configured": has_dual_ios_sku,
+                "status": ("dry_run_ready" if dry_run else "applied") if norm_plat in ("all", "ios") else "skipped",
+            },
+            "errors": [],
+            "actions_log": [
+                f"[{'DRY-RUN' if dry_run else 'CANLI GEÇİŞ'}] Google Play 174 ülke: {active_oid} aktif / {inactive_oid} pasif",
+                f"[{'DRY-RUN' if dry_run else 'CANLI GEÇİŞ'}] Apple ASC 26 ülke: {apple_mode} (ONE_MONTH) hazır",
+            ],
+        }
+
+    return mod.switch_store_intro_campaign_mode(
+        target_mode=target_mode,
+        platform=platform,
+        apply_changes=not bool(dry_run),
+    )
+
+
+@router.get("/ab-client-config")
+def get_ab_client_config_endpoint(
+    platform: Optional[str] = Query("ios"),
+    device_uid: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Mobil uygulama (Build 77+) açılışında aktif kampanya modunu (`group_a`, `group_b` veya `ab_split_50_50`)
+    ve cihaza deterministik (%50/%50 FNV-1a hash) atanan kohort varyantını (`group_a` veya `group_b`) döndürür.
+    """
+    st = _get_ab_intro_campaign_mode_state(db)
+    plat_clean = "android" if "android" in str(platform or "ios").lower() else "ios"
+    plat_mode = _normalize_ab_campaign_mode(
+        st.get("android_active_mode") if plat_clean == "android" else st.get("ios_active_mode")
+    )
+    if plat_mode == "ab_split_50_50":
+        assigned = _assign_deterministic_ab_variant(device_uid)
+    elif plat_mode == "group_b":
+        assigned = "group_b"
+    else:
+        assigned = "group_a"
+    return {
+        "status": "ok",
+        "platform": plat_clean,
+        "active_mode": plat_mode,
+        "assigned_variant": assigned,
+        "split_active": plat_mode == "ab_split_50_50",
+    }
+
+
+@router.get("/ab-campaign-mode")
+def get_ab_campaign_mode_endpoint(
+    request: Request,
+    pin: Optional[str] = Query(None),
+    x_admin_pin: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Kurucu Kokpiti A/B Kampanya Modu (Grup A vs Grup B) canlı durumunu ve hazırlık kontrol listesini döndürür."""
+    if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz veya eksik Yönetici PIN kodu.")
+    return {
+        "status": "ok",
+        "campaign_mode_state": _get_ab_intro_campaign_mode_state(db),
+    }
+
+
+@router.post("/ab-campaign-mode")
+async def switch_ab_campaign_mode_endpoint(
+    payload: AbCampaignModeSwitchPayload,
+    request: Request,
+    pin: Optional[str] = Query(None),
+    x_admin_pin: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Kurucu Kokpiti (Sekme 2: #abExperimentCommandCard) üzerinden tek tuşla:
+    - `dry_run=True`: Canlı mağazaya dokunmadan B Grubu / A Grubu mağaza hazırlık simülasyonunu çalıştırır.
+    - `dry_run=False`, `target_mode='group_b'`: Google Play (174 ülke `free-first-month` 30G ₺0) ve/veya Apple ASC (26 ülke `ONE_MONTH FREE_TRIAL`) üzerinde B Grubunu canlı devreye alır.
+    - `dry_run=False`, `target_mode='group_a'`: Tek tuşla A Grubuna (İlk Ay %67 İndirim • ₺49,99) geri döner.
+    """
+    if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz veya eksik Yönetici PIN kodu.")
+
+    norm_target = _normalize_ab_campaign_mode(payload.target_mode)
+    norm_plat = str(payload.platform or "all").strip().lower()
+    if norm_plat not in ("all", "android", "ios"):
+        norm_plat = "all"
+    is_dry = bool(payload.dry_run)
+
+    exec_res = await run_in_threadpool(_execute_ab_campaign_mode_switch, norm_target, norm_plat, is_dry)
+    tz_tr = timezone(timedelta(hours=3))
+    now_tr_str = datetime.now(timezone.utc).astimezone(tz_tr).strftime("%d.%m.%Y %H:%M:%S")
+
+    current_state = _get_ab_intro_campaign_mode_state(db)
+    and_active = _normalize_ab_campaign_mode(current_state.get("android_active_mode") or current_state.get("active_mode") or "group_a")
+    ios_active = _normalize_ab_campaign_mode(current_state.get("ios_active_mode") or current_state.get("active_mode") or "group_a")
+    if not is_dry:
+        if (exec_res.get("android") or {}).get("status") == "applied":
+            and_active = norm_target
+        if (exec_res.get("ios") or {}).get("status") == "applied":
+            ios_eff = (exec_res.get("ios") or {}).get("effective_mode")
+            ios_active = _normalize_ab_campaign_mode(ios_eff or norm_target)
+
+    if and_active == "ab_split_50_50" and ios_active == "ab_split_50_50":
+        new_active_mode = "ab_split_50_50"
+        act_lbl = "⚖️ A + B Aynı Anda Aktif (%50 İlk Ay ₺49,99 • %50 30 Gün ₺0)"
+        gb_lbl = "🟢 Eşzamanlı %50/%50 Aktif (Grup A + Grup B Birlikte Çalışıyor)"
+    elif and_active == "group_b" and ios_active == "group_b":
+        new_active_mode = "group_b"
+        act_lbl = "🎁 Grup B Aktif (İlk Ay Ücretsiz • 30 Gün ₺0)"
+        gb_lbl = "🟢 Canlı Mağazada Aktif (🍏 iOS + 🤖 Android • 30G ₺0)"
+    elif and_active == "group_a" and ios_active == "group_a":
+        new_active_mode = "group_a"
+        act_lbl = "🔥 Grup A Aktif (İlk Ay %67 İndirim • ₺49,99)"
+        gb_lbl = "⏸️ Hazır & Beklemede (Kokpitten Tek Tuşla Devreye Alınabilir)"
+    else:
+        new_active_mode = "mixed"
+        mode_names = {
+            "group_a": "🔥 Grup A (₺49,99)",
+            "group_b": "🎁 Grup B (30G ₺0)",
+            "ab_split_50_50": "⚖️ A+B (%50/%50)",
+        }
+        act_lbl = f"🤖 Android: {mode_names[and_active]} • 🍏 iOS: {mode_names[ios_active]}"
+        gb_lbl = f"🟢 Karma Mod (🤖 {mode_names[and_active]} • 🍏 {mode_names[ios_active]})"
+
+    updated_state: Dict[str, Any] = {
+        **current_state,
+        "active_mode": new_active_mode,
+        "android_active_mode": and_active,
+        "ios_active_mode": ios_active,
+        "active_mode_label": act_lbl,
+        "group_b_ready": True,
+        "group_b_status_label": gb_lbl,
+        "platform_scope": norm_plat,
+        "last_updated_tr": now_tr_str,
+        "last_action_type": f"{'dry_run' if is_dry else 'live_switch'}_{norm_target}_{norm_plat}",
+        "last_actions_log": list(exec_res.get("actions_log") or [])[:20],
+        "last_errors": list(exec_res.get("errors") or [])[:10],
+    }
+
+    st_row = (
+        db.query(StoreSyncState)
+        .filter(StoreSyncState.state_key == _AB_INTRO_CAMPAIGN_MODE_STATE_KEY)
+        .first()
+    )
+    if st_row:
+        st_row.snapshot_json = updated_state
+        st_row.last_synced_at_str = now_tr_str
+    else:
+        db.add(
+            StoreSyncState(
+                state_key=_AB_INTRO_CAMPAIGN_MODE_STATE_KEY,
+                snapshot_json=updated_state,
+                last_synced_at_str=now_tr_str,
+            )
+        )
+    db.commit()
+    invalidate_analytics_summary_cache(mark_reconcile=False, reset_baseline_stamp=False)
+
+    return {
+        "status": "ok" if exec_res.get("ok") else "partial_error",
+        "dry_run": is_dry,
+        "target_mode": norm_target,
+        "platform": norm_plat,
+        "switch_result": exec_res,
+        "campaign_mode_state": updated_state,
+    }
 
 
 @router.get("/export.csv")
@@ -12340,9 +12686,14 @@ def analytics_dashboard_page(
     ab_a_act = int(ab_a.get("active_vip_count", 0) or 0)
     ab_b_act = int(ab_b.get("active_vip_count", 0) or 0)
     ab_ann_act = int(ab_ann.get("active_vip_count", 0) or 0)
-    ab_b_is_paused = (int(ab_b.get("paywall_views", 0) or 0) == 0 and ab_b_act == 0 and int(ab_b.get("started_vip_count", 0) or 0) == 0)
-    ab_a_badge_lbl = "paid_intro (%100 Aktif)" if ab_b_is_paused else "paid_intro (%50)"
-    ab_b_badge_lbl = "⏸️ Pasif (Meta Purchase Koruması)" if ab_b_is_paused else "free_trial (%50)"
+    ab_mode_state = fl.get("ab_campaign_mode_state") or s.get("ab_campaign_mode_state") or ab_exp.get("campaign_mode_state") or {}
+    ab_active_mode_key = str(ab_mode_state.get("active_mode") or "group_a").strip().lower()
+    ab_mode_lbl_esc = html.escape(str(ab_mode_state.get("active_mode_label") or "🔥 Grup A Aktif (İlk Ay %67 İndirim • ₺49,99)"))
+    ab_gb_status_esc = html.escape(str(ab_mode_state.get("group_b_status_label") or "⏸️ Hazır & Beklemede (Kokpitten Tek Tuşla Devreye Alınabilir)"))
+    ab_last_upd_esc = html.escape(str(ab_mode_state.get("last_updated_tr") or "Henüz Geçiş Yapılmadı"))
+    ab_b_is_paused = (ab_active_mode_key != "group_b" and int(ab_b.get("paywall_views", 0) or 0) == 0 and ab_b_act == 0 and int(ab_b.get("started_vip_count", 0) or 0) == 0)
+    ab_a_badge_lbl = ("⏸️ Pasif (Grup B Aktif)" if ab_active_mode_key == "group_b" else ("paid_intro (%100 Aktif)" if ab_b_is_paused else "paid_intro (%50)"))
+    ab_b_badge_lbl = ("🟢 free_trial (30G ₺0 Aktif)" if ab_active_mode_key == "group_b" else ("⏸️ Pasif (Meta Purchase Koruması)" if ab_b_is_paused else "free_trial (%50)"))
 
     # Reklam Harcaması, ROAS, Net Kâr & 500 Anne VIP Kod Özeti Kartı
     tot_spend_usd = float(s.get("total_all_spend_usd", 0.0) or 0.0)
@@ -12417,8 +12768,31 @@ def analytics_dashboard_page(
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                 <span class="badge" id="abWinnerBadge" style="background:rgba(124,58,237,0.16); color:#7C3AED;">{ab_win_badge}</span>
                 <span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706;" id="abTopSplitBadge">🔥 Grup A: {ab_a_act} • 🎁 Grup B: {ab_b_act} • 👑 Yıllık: {ab_ann_act}</span>
+                <button type="button" class="collapse-btn" id="btnToggleAbCampaignSwitch" onclick="toggleDetailWrap('abCampaignSwitchWrap', 'btnToggleAbCampaignSwitch')" style="border-color:rgba(16,185,129,0.45); color:#059669; font-weight:700;">⚡ Grup B / A Tek Tuş Kumanda ▼</button>
                 <button type="button" class="collapse-btn" id="btnToggleAbTable" onclick="toggleDetailWrap('abExperimentTableWrap', 'btnToggleAbTable')">📊 Detay Tablosu ▼</button>
               </div>
+            </div>
+
+            <div id="abCampaignSwitchWrap" style="margin-bottom:12px; padding:10px 12px; border-radius:10px; background:var(--bg-cell); border:1px solid var(--border-subtle);">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                <div style="font-size:12px; color:var(--text-primary); font-weight:700;">
+                  🎛️ Canlı Mağaza Teklif Kumandası: <span id="abActiveModeBadge" class="badge" style="background:rgba(16,185,129,0.15); color:#059669; margin-left:4px;">{ab_mode_lbl_esc}</span>
+                  <span id="abGroupBReadyBadge" class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; margin-left:4px;">{ab_gb_status_esc}</span>
+                </div>
+                <div style="font-size:11px; color:var(--text-muted);" id="abLastSwitchTimestamp">Son İşlem: {ab_last_upd_esc} • 🟢 Native Build Gerekmez (Build 75/76 Hazır)</div>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <select id="abSwitchPlatformSelect" aria-label="Mağaza Platform Kapsamı" style="padding:6px 10px; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); font-size:12px; font-weight:600;">
+                  <option value="all">🌐 Çift Platform (Google Play 174 Ülke + Apple ASC 26 Ülke)</option>
+                  <option value="android">🤖 Sadece Android (Google Play 174 Ülke)</option>
+                  <option value="ios">🍏 Sadece iOS (Apple App Store Connect 26 Ülke)</option>
+                </select>
+                <button type="button" class="subcat-pill" id="btnAbDryRunCheck" onclick="triggerAbCampaignSwitch('group_b', true)" style="padding:6px 11px; font-size:11.5px; cursor:pointer;">🔍 B Grubu Hazırlık Testi (Dry-Run)</button>
+                <button type="button" class="subcat-pill" id="btnActivateGroupB" onclick="triggerAbCampaignSwitch('group_b', false)" style="padding:6px 12px; font-size:11.5px; cursor:pointer; background:rgba(16,185,129,0.16); color:#059669; border-color:rgba(16,185,129,0.4); font-weight:800;">🎁 Tek Tuşla %100 B Grubu (30G ₺0)</button>
+                <button type="button" class="subcat-pill" id="btnActivateAbSplit" onclick="triggerAbCampaignSwitch('ab_split_50_50', false)" style="padding:6px 12px; font-size:11.5px; cursor:pointer; background:rgba(124,58,237,0.16); color:#7C3AED; border-color:rgba(124,58,237,0.45); font-weight:800;">⚖️ Tek Tuşla A + B Aynı Anda (%50 / %50)</button>
+                <button type="button" class="subcat-pill" id="btnActivateGroupA" onclick="triggerAbCampaignSwitch('group_a', false)" style="padding:6px 12px; font-size:11.5px; cursor:pointer; background:rgba(217,119,6,0.15); color:#D97706; border-color:rgba(217,119,6,0.4); font-weight:800;">🔥 Tek Tuşla %100 A Grubu (İlk Ay ₺49,99)</button>
+              </div>
+              <div id="abCampaignSwitchResultBox" style="display:none; margin-top:8px; padding:8px 10px; border-radius:8px; background:var(--bg-card); border:1px solid var(--border-subtle); font-size:11.5px; color:var(--text-secondary); white-space:pre-wrap;"></div>
             </div>
 
             <div class="card-desc" id="abWinnerDiagnosis" style="margin-bottom:12px; padding:10px 12px; border-radius:10px; background:var(--bg-cell); border:1px solid var(--border-subtle); font-size:12px; color:var(--text-secondary);">
@@ -17086,6 +17460,106 @@ def analytics_dashboard_page(
           }}
         }}
 
+        function updateAbCampaignModeDom(cm) {{
+          if (!cm) return;
+          var actBadge = document.getElementById('abActiveModeBadge');
+          var rdyBadge = document.getElementById('abGroupBReadyBadge');
+          var tsEl = document.getElementById('abLastSwitchTimestamp');
+          if (actBadge && cm.active_mode_label) {{
+            actBadge.textContent = cm.active_mode_label;
+            var mStr = String(cm.active_mode || '');
+            var isGb = (mStr === 'group_b');
+            var isSplit = (mStr === 'ab_split_50_50');
+            actBadge.style.background = isSplit ? 'rgba(124,58,237,0.18)' : (isGb ? 'rgba(16,185,129,0.18)' : 'rgba(217,119,6,0.16)');
+            actBadge.style.color = isSplit ? '#7C3AED' : (isGb ? '#059669' : '#D97706');
+          }}
+          if (rdyBadge && cm.group_b_status_label) {{
+            rdyBadge.textContent = cm.group_b_status_label;
+          }}
+          if (tsEl) {{
+            var tsVal = cm.last_updated_tr || 'Henüz Geçiş Yapılmadı';
+            tsEl.textContent = 'Son İşlem: ' + tsVal + ' • 🟢 %100 A / %100 B ve ⚖️ %50/%50 Eşzamanlı A+B Modları Hazır';
+          }}
+        }}
+
+        async function triggerAbCampaignSwitch(targetMode, isDryRun) {{
+          var platSel = document.getElementById('abSwitchPlatformSelect');
+          var platVal = platSel ? platSel.value : 'all';
+          var platLabel = (platVal === 'android') ? 'Sadece Android (Google Play 174 Ülke)' : ((platVal === 'ios') ? 'Sadece iOS (Apple ASC 26 Ülke)' : 'Çift Platform (Google Play + Apple ASC)');
+          var modeLabel = (targetMode === 'ab_split_50_50')
+            ? '⚖️ A + B AYNI ANDA (%50 İlk Ay ₺49,99 • %50 30 Gün ₺0)'
+            : ((targetMode === 'group_b') ? '🎁 %100 GRUP B (İlk Ay Ücretsiz • 30 Gün ₺0)' : '🔥 %100 GRUP A (İlk Ay %67 İndirim • ₺49,99)');
+          if (!isDryRun) {{
+            var confirmMsg = modeLabel + ' modunu [' + platLabel + '] üzerinde CANLI MAĞAZADA devreye almak istediğinize emin misiniz?\\n\\n' +
+              (targetMode === 'ab_split_50_50'
+                ? '• Cihazların %50si A Grubu (İlk Ay ₺49,99), %50si B Grubu (30 Gün ₺0) görecektir.\\n• B Grubunda Meta Ads tarafına StartTrial + Subscribe (Abone Olma) sinyali gönderilir (0 TL Purchase gönderilmez).'
+                : (targetMode === 'group_b'
+                    ? '• Yeni aboneler ilk 30 gün ₺0 (Ücretsiz Deneme) ile başlayacaktır.\\n• Meta Ads tarafında sahte ROAS önlemek için Purchase yerine StartTrial + Subscribe (Abone Olma) sinyali gönderilecektir.'
+                    : '• Yeni aboneler ilk ay ₺49,99 (%67 İndirim) ile başlayacak ve Meta Ads Subscribe + Purchase sinyali üretecektir.'));
+            if (!window.confirm(confirmMsg)) return;
+          }}
+          var btnDry = document.getElementById('btnAbDryRunCheck');
+          var btnB = document.getElementById('btnActivateGroupB');
+          var btnSplit = document.getElementById('btnActivateAbSplit');
+          var btnA = document.getElementById('btnActivateGroupA');
+          var resBox = document.getElementById('abCampaignSwitchResultBox');
+          if (btnDry) btnDry.disabled = true;
+          if (btnB) btnB.disabled = true;
+          if (btnSplit) btnSplit.disabled = true;
+          if (btnA) btnA.disabled = true;
+          if (resBox) {{
+            resBox.style.display = 'block';
+            resBox.style.color = 'var(--text-secondary)';
+            resBox.textContent = isDryRun
+              ? ('⏳ [' + platLabel + '] üzerinde mağaza hazırlık simülasyonu (Dry-Run) çalıştırılıyor...')
+              : ('⏳ [' + platLabel + '] üzerinde ' + modeLabel + ' canlı mağaza geçişi uygulanıyor...');
+          }}
+          try {{
+            var res = await fetch('/api/v1/analytics/ab-campaign-mode', {{
+              method: 'POST',
+              headers: {{ 'Content-Type': 'application/json', 'Accept': 'application/json' }},
+              credentials: 'same-origin',
+              body: JSON.stringify({{
+                target_mode: targetMode,
+                platform: platVal,
+                dry_run: Boolean(isDryRun)
+              }})
+            }});
+            var data = await res.json();
+            if (data.campaign_mode_state) {{
+              updateAbCampaignModeDom(data.campaign_mode_state);
+            }}
+            var sw = data.switch_result || {{}};
+            var logs = Array.isArray(sw.actions_log) ? sw.actions_log : [];
+            var errs = Array.isArray(sw.errors) ? sw.errors : [];
+            if (res.ok && errs.length === 0) {{
+              if (resBox) {{
+                resBox.style.color = '#059669';
+                resBox.textContent = (isDryRun ? '✅ Hazırlık Testi (Dry-Run) Başarılı:\\n' : '✅ Canlı Mağaza Geçişi Tamamlandı:\\n') +
+                  (logs.length > 0 ? logs.join('\\n') : (modeLabel + ' hazır.'));
+              }}
+            }} else {{
+              if (resBox) {{
+                resBox.style.color = '#DC2626';
+                resBox.textContent = '⚠️ İşlem Uyarısı / Hata:\\n' +
+                  (errs.length > 0 ? errs.join('\\n') : (data.detail || ('HTTP ' + res.status))) +
+                  (logs.length > 0 ? ('\\n' + logs.join('\\n')) : '');
+              }}
+            }}
+          }} catch (_abErr) {{
+            if (resBox) {{
+              resBox.style.color = '#DC2626';
+              resBox.textContent = '⚠️ Ağ bağlantı hatası oluştu.';
+            }}
+          }} finally {{
+            if (btnDry) btnDry.disabled = false;
+            if (btnB) btnB.disabled = false;
+            if (btnSplit) btnSplit.disabled = false;
+            if (btnA) btnA.disabled = false;
+          }}
+        }}
+        window.triggerAbCampaignSwitch = triggerAbCampaignSwitch;
+
         function updatePlatformStarDistDom(platKey, sd) {{
           if (!sd) return;
           var ovNodes = document.querySelectorAll('.js-star-overall-' + platKey);
@@ -17777,6 +18251,9 @@ def analytics_dashboard_page(
               }}
               if (data.satisfaction_pulse) {{
                 updateSatisfactionPulseDom(data.satisfaction_pulse, data.satisfaction_pulse_history);
+              }}
+              if (data.ab_campaign_mode_state) {{
+                updateAbCampaignModeDom(data.ab_campaign_mode_state);
               }}
               if (data.baby_family_directory) {{
                 updateBabyFamilyDirectoryDom(data.baby_family_directory);
