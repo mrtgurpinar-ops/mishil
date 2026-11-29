@@ -38,7 +38,7 @@ const ACTIVATE_APP_MIN_INTERVAL_MS = 15_000;
 const inMemoryLoggedTxIds = new Set<string>();
 const inFlightTxIds = new Set<string>();
 
-function getFbSdkModules(): { Settings: any; AppEventsLogger: any; AppLink?: any } | null {
+function getFbSdkModules(): { Settings: any; AppEventsLogger: any; AppLink?: any; AEMReporterIOS?: any } | null {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const fbsdk = require('react-native-fbsdk-next');
@@ -49,6 +49,7 @@ function getFbSdkModules(): { Settings: any; AppEventsLogger: any; AppLink?: any
       Settings: fbsdk.Settings,
       AppEventsLogger: fbsdk.AppEventsLogger,
       AppLink: fbsdk.AppLink,
+      AEMReporterIOS: fbsdk.AEMReporterIOS,
     };
   } catch {
     return null;
@@ -65,6 +66,13 @@ function getTrackingTransparencyModule(): {
   } catch {
     return null;
   }
+}
+
+export function normalizeSubscriptionOrderId(rawId?: string): string {
+  const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!trimmed) return '';
+  const withoutGpaSuffix = trimmed.startsWith('GPA.') ? trimmed.split('..')[0] : trimmed;
+  return withoutGpaSuffix.slice(0, 128);
 }
 
 async function hasTransactionBeenLoggedInStorage(txId: string): Promise<boolean> {
@@ -295,8 +303,8 @@ export function resolveTransactedSubscriptionPrice(input: MetaPurchaseLogInput):
 /**
  * Gerçek tahsil edilen abonelik tutarını ve işlem kimliğini (transactionId) senkron in-flight kilidi +
  * AsyncStorage kalıcılığıyla tekilleştirerek Meta'ya bildirir.
- * - ROAS çift sayımını (double-counting) önlemek için değer (`amount` + `currency`) yalnızca `logPurchase`
- *   üzerinden bildirilir; `Subscribe` olayı parasal `valueToSum` olmadan parametreleriyle gönderilir.
+ * - Hem `Subscribe` hem de `logPurchase` olayları gerçek tahsilat tutarı (`rawPrice`), `fb_order_id` ve `_eventId`
+ *   ile gönderilir; iOS cihazlarda ayrıca `AEMReporterIOS.logAEMEvent` tetiklenir.
  * - NOT: `restorePurchases` akışında ASLA çağrılmamalıdır.
  */
 export async function logMetaSubscriptionPurchase(
@@ -309,8 +317,8 @@ export async function logMetaSubscriptionPurchase(
 
   const plan = input.plan === 'yearly' ? 'yearly' : 'monthly';
   const productId = (input.productId || (plan === 'yearly' ? 'misil_annual' : 'misil_monthly')).trim();
-  const rawTxId = typeof input.transactionId === 'string' ? input.transactionId.trim() : '';
-  const fallbackKey = typeof input.fallbackDedupKey === 'string' ? input.fallbackDedupKey.trim() : '';
+  const rawTxId = normalizeSubscriptionOrderId(input.transactionId);
+  const fallbackKey = normalizeSubscriptionOrderId(input.fallbackDedupKey);
   const dedupKey = rawTxId || fallbackKey || `${productId}_${plan}_session_once`;
 
   // Senkron yarış kilidi: Eşzamanlı iki çağrı aynı dedupKey ile gelirse ikincisi await öncesinde anında elenir
@@ -330,7 +338,7 @@ export async function logMetaSubscriptionPurchase(
         ? input.currencyCode.trim().toUpperCase()
         : 'TRY';
 
-    const eventParams: Record<string, string | number> = {
+    const baseEventParams: Record<string, string | number> = {
       fb_currency: currency,
       fb_content_id: productId,
       fb_content_type: 'subscription',
@@ -339,20 +347,49 @@ export async function logMetaSubscriptionPurchase(
       is_free_trial: isFreeTrial ? 1 : 0,
       fb_order_id: dedupKey,
     };
+    const startTrialParams: Record<string, string | number> = {
+      ...baseEventParams,
+      _eventId: `${dedupKey}_StartTrial`,
+      event_id: `${dedupKey}_StartTrial`,
+    };
+    const subscribeParams: Record<string, string | number> = {
+      ...baseEventParams,
+      _eventId: `${dedupKey}_Subscribe`,
+      event_id: `${dedupKey}_Subscribe`,
+    };
+    const purchaseParams: Record<string, string | number> = {
+      ...baseEventParams,
+      _eventId: `${dedupKey}_Purchase`,
+      event_id: `${dedupKey}_Purchase`,
+    };
 
     if (isFreeTrial) {
       // Grup B (İlk Ay ₺0 Ücretsiz Deneme):
       // 1. Sahte ROAS/ciro şişmesini önlemek için logPurchase ÇAĞRILMAZ (0 TL purchase gönderilmez).
-      // 2. Meta Reklam Yöneticisi ve iOS SKAdNetwork (2. Öncelik: Subscribe) tarafından hem Deneme Başlatma
+      // 2. Meta Reklam Yöneticisi ve iOS SKAdNetwork / AEM tarafından hem Deneme Başlatma
       //    hem de gerçek Abonelik dönüşümü olarak sayılması için StartTrial + Subscribe birlikte ateşlenir.
-      fb.AppEventsLogger.logEvent('StartTrial', eventParams);
-      fb.AppEventsLogger.logEvent('Subscribe', eventParams);
+      fb.AppEventsLogger.logEvent('StartTrial', startTrialParams);
+      fb.AppEventsLogger.logEvent('Subscribe', subscribeParams);
+      if (Platform.OS === 'ios' && fb.AEMReporterIOS && typeof fb.AEMReporterIOS.logAEMEvent === 'function') {
+        try {
+          fb.AEMReporterIOS.logAEMEvent('StartTrial', 0, currency, startTrialParams);
+          fb.AEMReporterIOS.logAEMEvent('Subscribe', 0, currency, subscribeParams);
+        } catch {}
+      }
     } else {
-      // 1. Standart Meta `Subscribe` olayı (parasız valueToSum olmadan, ROAS çift sayımını önler)
-      fb.AppEventsLogger.logEvent('Subscribe', eventParams);
+      // 1. Standart Meta `Subscribe` olayı (abonelik optimizasyonlu kampanyalarda SKAdNetwork / AEM değer
+      //    filtresine takılmaması için rawPrice valueToSum ile gönderilir)
+      fb.AppEventsLogger.logEvent('Subscribe', rawPrice, subscribeParams);
 
-      // 2. Standart Meta `Purchase` olayı (tekil gelir / ROAS kaynağı ve otomatik iOS AEM köprüsü)
-      fb.AppEventsLogger.logPurchase(rawPrice, currency, eventParams);
+      // 2. Standart Meta `Purchase` olayı (gelir / ROAS kaynağı)
+      fb.AppEventsLogger.logPurchase(rawPrice, currency, purchaseParams);
+
+      if (Platform.OS === 'ios' && fb.AEMReporterIOS && typeof fb.AEMReporterIOS.logAEMEvent === 'function') {
+        try {
+          fb.AEMReporterIOS.logAEMEvent('Subscribe', rawPrice, currency, subscribeParams);
+          fb.AEMReporterIOS.logAEMEvent('fb_mobile_purchase', rawPrice, currency, purchaseParams);
+        } catch {}
+      }
     }
 
     // Olaylar hatasız ateşlendikten sonra bellekte ve kalıcı depoda tekilleştir

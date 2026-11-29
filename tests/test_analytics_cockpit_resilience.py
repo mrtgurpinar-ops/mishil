@@ -2456,6 +2456,86 @@ def test_group_b_webhook_family_vip_and_cockpit_one_click_toggle(client, db_sess
     assert "triggerAbCampaignSwitch('ab_split_50_50', false)" in dash_html
 
 
+def test_revenuecat_webhook_triggers_server_side_meta_capi_deduplicated(db_session, monkeypatch):
+    """
+    v4.58.21+: RevenueCat INITIAL_PURCHASE geldiğinde:
+    1) Ücretli abonelikte (49.99 TRY) Meta Graph API /activities uç noktasına hem 'Subscribe' (_valueToSum=49.99)
+       hem de 'fb_mobile_purchase' (_valueToSum=49.99) olaylarını fb_order_id ile gönderir ve
+       META_CAPI:INITIAL_PURCHASE:{sub_uid} ile tekilleştirir.
+    2) Ücretsiz denemede (0 TRY / TRIAL) 'StartTrial' ve 'Subscribe' (_valueToSum=0.0) gönderir,
+       'fb_mobile_purchase' göndermez.
+    """
+    from app.services.subscription import SubscriptionService
+    from app.core.config import settings
+
+    captured_calls = []
+
+    def fake_send_meta_server_app_events(**kwargs):
+        captured_calls.append(kwargs)
+        return {
+            "sent": True,
+            "http_status": 200,
+            "events": ["StartTrial", "Subscribe"] if kwargs.get("is_free_trial") else ["Subscribe", "fb_mobile_purchase"],
+            "order_id": kwargs.get("order_id"),
+        }
+
+    monkeypatch.setattr(SubscriptionService, "send_meta_server_app_events", classmethod(lambda cls, **kw: fake_send_meta_server_app_events(**kw)))
+    secret = settings.REVENUECAT_WEBHOOK_SECRET or "rc_webhook_secret_example_key"
+
+    # 1) Ücretli İlk Ay İndirimli (49.99 TRY) iOS Aboneliği
+    paid_payload = {
+        "event": {
+            "type": "INITIAL_PURCHASE",
+            "app_user_id": "$RCAnonymousID:meta_capi_paid_01",
+            "original_transaction_id": "290003999888777",
+            "transaction_id": "290003999888777",
+            "product_id": "misil_monthly",
+            "store": "APP_STORE",
+            "period_type": "INTRO",
+            "currency": "TRY",
+            "price_in_purchased_currency": 49.99,
+            "purchased_at_ms": 1764450000000,
+            "expiration_at_ms": 1767042000000,
+        }
+    }
+    SubscriptionService.process_revenuecat_webhook(db_session, paid_payload, f"Bearer {secret}")
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["sub_uid"] == "290003999888777"
+    assert captured_calls[0]["order_id"] == "290003999888777"
+    assert captured_calls[0]["is_free_trial"] is False
+    assert captured_calls[0]["is_intro_offer"] is True
+    assert captured_calls[0]["amount_local"] == 49.99
+    assert captured_calls[0]["currency_code"] == "TRY"
+
+    # Aynı INITIAL_PURCHASE webhook tekrar geldiğinde CAPI ikinci kez tetiklenmemeli
+    SubscriptionService.process_revenuecat_webhook(db_session, paid_payload, f"Bearer {secret}")
+    assert len(captured_calls) == 1
+
+    # 2) Ücretsiz Deneme (0 TRY / TRIAL) Grup B Aboneliği
+    trial_payload = {
+        "event": {
+            "type": "INITIAL_PURCHASE",
+            "app_user_id": "$RCAnonymousID:meta_capi_trial_02",
+            "original_transaction_id": "GPA.3399-8877-6655-44332",
+            "transaction_id": "GPA.3399-8877-6655-44332",
+            "product_id": "misilaylik:aylik-standart",
+            "store": "PLAY_STORE",
+            "period_type": "TRIAL",
+            "currency": "TRY",
+            "price_in_purchased_currency": 0.0,
+            "purchased_at_ms": 1764450000000,
+            "expiration_at_ms": 1767042000000,
+        }
+    }
+    SubscriptionService.process_revenuecat_webhook(db_session, trial_payload, f"Bearer {secret}")
+    assert len(captured_calls) == 2
+    assert captured_calls[1]["sub_uid"] == "GPA.3399-8877-6655-44332"
+    assert captured_calls[1]["platform_str"] == "android"
+    assert captured_calls[1]["is_free_trial"] is True
+    assert captured_calls[1]["amount_local"] == 0.0
+
+
+
 
 
 

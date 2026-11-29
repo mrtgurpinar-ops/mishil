@@ -182,10 +182,11 @@ describe('Meta App Events & SKAdNetwork Bridge', () => {
     expect(concurrentDuplicate.logged).toBe(false);
     expect(concurrentDuplicate.reason).toBe('duplicate_transaction');
 
-    // Subscribe parasal valueToSum olmadan gönderilir, gelir yalnızca logPurchase ile 1 kez bildirilir
+    // Subscribe gerçek abonelik tutarı (valueToSum = 49.99) ve iOS AEMReporterIOS ile birlikte bildirilir
     expect(calls.logEvent.length).toBe(1);
     expect(calls.logEvent[0][0]).toBe('Subscribe');
-    expect(calls.logEvent[0][1]).toMatchObject({
+    expect(calls.logEvent[0][1]).toBe(49.99);
+    expect(calls.logEvent[0][2]).toMatchObject({
       fb_currency: 'TRY',
       fb_content_id: 'misil_monthly',
       is_intro_offer: 1,
@@ -194,6 +195,13 @@ describe('Meta App Events & SKAdNetwork Bridge', () => {
     expect(calls.logPurchase.length).toBe(1);
     expect(calls.logPurchase[0][0]).toBe(49.99);
     expect(calls.logPurchase[0][1]).toBe('TRY');
+    expect(calls.aemLogEvent.length).toBe(2);
+    expect(calls.aemLogEvent[0][0]).toBe('Subscribe');
+    expect(calls.aemLogEvent[0][1]).toBe(49.99);
+    expect(calls.aemLogEvent[0][2]).toBe('TRY');
+    expect(calls.aemLogEvent[1][0]).toBe('fb_mobile_purchase');
+    expect(calls.aemLogEvent[1][1]).toBe(49.99);
+    expect(calls.aemLogEvent[1][2]).toBe('TRY');
   });
 
   test('4. Daha önce abonelik kullanmış (ineligible) kullanıcıda 49.99 değil 149.99 TRY baz fiyat loglanır', async () => {
@@ -255,7 +263,15 @@ describe('Meta App Events & SKAdNetwork Bridge', () => {
       is_intro_offer: 1,
       is_free_trial: 1,
       fb_order_id: 'tx_trial_001',
+      _eventId: 'tx_trial_001_Subscribe',
+      event_id: 'tx_trial_001_Subscribe',
     });
+    expect(calls.aemLogEvent.length).toBe(2);
+    expect(calls.aemLogEvent[0][0]).toBe('StartTrial');
+    expect(calls.aemLogEvent[0][1]).toBe(0);
+    expect(calls.aemLogEvent[1][0]).toBe('Subscribe');
+    expect(calls.aemLogEvent[1][1]).toBe(0);
+    expect(meta.normalizeSubscriptionOrderId('GPA.3399-8877-6655-44332..0')).toBe('GPA.3399-8877-6655-44332');
   });
 
   test('4c. logEvent hata fırlattığında işlem kalıcı depoya yazılmaz ve sonraki denemede başarıyla tekrar loglanabilir', async () => {

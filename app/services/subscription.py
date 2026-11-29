@@ -1,10 +1,13 @@
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any
+import json
+import urllib.parse
+import urllib.request
+from typing import Optional, Dict, Any, List
 from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.db.models import User, Subscription, SubscriberLedger, SubscriptionLifecycleEvent, FamilyGroup
+from app.db.models import User, Subscription, SubscriberLedger, SubscriptionLifecycleEvent, FamilyGroup, AppInstallSignal
 from app.models.enums import SubscriptionStatus, SubscriptionPlan
 from app.models.schemas import SubscriptionResponse
 
@@ -83,6 +86,139 @@ class SubscriptionService:
             status_code=status.HTTP_410_GONE,
             detail="Ücretsiz deneme modeli sona ermiştir. Lütfen mağaza üzerinden Mışıl VIP aboneliğinizi başlatın.",
         )
+
+    @classmethod
+    def send_meta_server_app_events(
+        cls,
+        *,
+        sub_uid: str,
+        order_id: str,
+        platform_str: str,
+        product_id: str,
+        is_annual_prod: bool,
+        is_free_trial: bool,
+        is_intro_offer: bool,
+        amount_local: float,
+        currency_code: str,
+        event_timestamp_sec: int,
+        app_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Sunucu taraflı (Server-Side) Meta App Events CAPI köprüsü:
+        - RevenueCat `INITIAL_PURCHASE` geldiğinde istemci SDK'sının (iOS ATT reddi, SKAdNetwork tek yuva kısıtlaması
+          veya ödeme sonrası uygulamanın hemen kapatılması nedeniyle) kaçırabileceği abonelik dönüşümlerini doğrudan
+          Meta Graph API `/{META_APP_ID}/activities` uç noktasına bildirir.
+        - İstemci tarafındaki `metaAppEvents.ts` ile aynı `fb_order_id` (`order_id` / `transaction_id`) anahtarını
+          gönderdiği için Meta Olay Yöneticisi çift sayım (double-counting) yapmadan tekilleştirir.
+        """
+        if not getattr(settings, "META_CAPI_ENABLED", True):
+            return {"sent": False, "reason": "capi_disabled"}
+        app_id = str(getattr(settings, "META_APP_ID", "") or "").strip()
+        client_token = str(getattr(settings, "META_CLIENT_TOKEN", "") or "").strip()
+        api_ver = str(getattr(settings, "META_GRAPH_API_VERSION", "v21.0") or "v21.0").strip()
+        if not app_id or not client_token:
+            return {"sent": False, "reason": "missing_credentials"}
+
+        clean_ccy = (currency_code or "TRY").strip().upper()
+        if len(clean_ccy) != 3:
+            clean_ccy = "TRY"
+        plan_str = "yearly" if is_annual_prod else "monthly"
+        raw_order_norm = (order_id or sub_uid or f"{product_id}_{plan_str}").strip()
+        if raw_order_norm.startswith("GPA."):
+            raw_order_norm = raw_order_norm.split("..")[0]
+        clean_order_id = raw_order_norm[:128]
+        safe_ts = int(event_timestamp_sec) if event_timestamp_sec and event_timestamp_sec > 0 else int(datetime.now(timezone.utc).timestamp())
+        safe_price = round(float(amount_local or 0.0), 2) if not is_free_trial else 0.0
+
+        base_event_meta: Dict[str, Any] = {
+            "_logTime": safe_ts,
+            "fb_order_id": clean_order_id,
+            "fb_currency": clean_ccy,
+            "fb_content_id": product_id,
+            "fb_content_type": "subscription",
+            "subscription_plan": plan_str,
+            "is_intro_offer": 1 if (is_intro_offer or is_free_trial) else 0,
+            "is_free_trial": 1 if is_free_trial else 0,
+        }
+
+        custom_events: List[Dict[str, Any]] = []
+        if is_free_trial or safe_price <= 0.0:
+            custom_events.append({
+                **base_event_meta,
+                "_eventName": "StartTrial",
+                "_valueToSum": 0.0,
+                "_eventId": f"{clean_order_id}_StartTrial",
+                "event_id": f"{clean_order_id}_StartTrial",
+            })
+            custom_events.append({
+                **base_event_meta,
+                "_eventName": "Subscribe",
+                "_valueToSum": 0.0,
+                "_eventId": f"{clean_order_id}_Subscribe",
+                "event_id": f"{clean_order_id}_Subscribe",
+            })
+        else:
+            custom_events.append({
+                **base_event_meta,
+                "_eventName": "Subscribe",
+                "_valueToSum": safe_price,
+                "_eventId": f"{clean_order_id}_Subscribe",
+                "event_id": f"{clean_order_id}_Subscribe",
+            })
+            custom_events.append({
+                **base_event_meta,
+                "_eventName": "fb_mobile_purchase",
+                "_valueToSum": safe_price,
+                "_eventId": f"{clean_order_id}_Purchase",
+                "event_id": f"{clean_order_id}_Purchase",
+            })
+
+        ver_str = (app_version or "4.58.21").strip() or "4.58.21"
+        is_android = platform_str == "android"
+        extinfo_list = [
+            "a2" if is_android else "i2",
+            "com.levitas.misilbaby",
+            "77",
+            ver_str,
+            "14" if is_android else "17.4",
+            "Android" if is_android else "iPhone15,2",
+            "tr_TR",
+            "GMT+3",
+            "",
+            "1080" if is_android else "393",
+            "2400" if is_android else "852",
+            "3.00",
+            8 if is_android else 6,
+            64,
+            32,
+            "Europe/Istanbul",
+        ]
+
+        form_payload = {
+            "access_token": f"{app_id}|{client_token}",
+            "event": "CUSTOM_APP_EVENTS",
+            "advertiser_tracking_enabled": "1" if is_android else "0",
+            "application_tracking_enabled": "1",
+            "extinfo": json.dumps(extinfo_list),
+            "custom_events": json.dumps(custom_events),
+        }
+
+        url = f"https://graph.facebook.com/{api_ver}/{app_id}/activities"
+        encoded_data = urllib.parse.urlencode(form_payload).encode("utf-8")
+        req = urllib.request.Request(url, data=encoded_data, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+                return {
+                    "sent": resp.status == 200,
+                    "http_status": resp.status,
+                    "events": [e["_eventName"] for e in custom_events],
+                    "order_id": clean_order_id,
+                    "response": raw_body[:200],
+                }
+        except Exception as exc:
+            logger.warning(f"Meta CAPI server event dispatch failed for sub_uid={sub_uid}: {exc}")
+            return {"sent": False, "reason": str(exc)[:160], "order_id": clean_order_id}
 
     @classmethod
     def process_revenuecat_webhook(
@@ -478,6 +614,71 @@ class SubscriptionService:
                 invalidate_analytics_summary_cache(mark_reconcile=True)
             except Exception:
                 pass
+
+            # Sunucu taraflı (Server-Side) Meta App Events CAPI bildirimi:
+            # Yalnızca yeni abonelik başlangıcında (`INITIAL_PURCHASE`) ve aynı abone için tek seferlik ateşlenir.
+            if event_type == "INITIAL_PURCHASE" and ledger_status in ("paid_active", "intro_free_trial", "offer_code_trial"):
+                try:
+                    capi_evt_key = f"META_CAPI:INITIAL_PURCHASE:{sub_uid}"[:128]
+                    already_sent_capi = (
+                        db.query(SubscriptionLifecycleEvent)
+                        .filter(SubscriptionLifecycleEvent.event_type == capi_evt_key)
+                        .first()
+                    )
+                    if not already_sent_capi:
+                        raw_order_tx = str(
+                            event_data.get("transaction_id")
+                            or event_data.get("original_transaction_id")
+                            or sub_uid
+                        ).strip()
+                        order_tx_clean = (raw_order_tx.split("..")[0] if raw_order_tx.startswith("GPA.") else raw_order_tx)[:128]
+                        is_free_trial_capi = ledger_status in ("intro_free_trial", "offer_code_trial") or price_in_purchased_currency <= 0.0
+                        local_amt = (
+                            round(price_in_purchased_currency, 2)
+                            if price_in_purchased_currency > 0.0
+                            else 0.0
+                        )
+                        dev_ver = None
+                        if ledger_row and ledger_row.device_uid:
+                            sig_row = (
+                                db.query(AppInstallSignal)
+                                .filter(AppInstallSignal.device_uid == ledger_row.device_uid)
+                                .order_by(AppInstallSignal.id.desc())
+                                .first()
+                            )
+                            if sig_row and sig_row.app_version:
+                                dev_ver = sig_row.app_version
+                        capi_res = cls.send_meta_server_app_events(
+                            sub_uid=sub_uid,
+                            order_id=order_tx_clean,
+                            platform_str=platform_str,
+                            product_id=prod_id_resolved,
+                            is_annual_prod=is_annual_prod,
+                            is_free_trial=is_free_trial_capi,
+                            is_intro_offer=bool(is_intro_paid or is_free_trial_capi),
+                            amount_local=local_amt,
+                            currency_code=currency_code,
+                            event_timestamp_sec=int(start_dt.timestamp()),
+                            app_version=dev_ver,
+                        )
+                        if capi_res.get("sent"):
+                            db.add(
+                                SubscriptionLifecycleEvent(
+                                    event_date=start_str,
+                                    platform=platform_str,
+                                    event_type=capi_evt_key,
+                                    product_id=prod_id_resolved,
+                                    plan_label=plan_lbl,
+                                    offer_code_name=ledger_row.offer_code_name if ledger_row else None,
+                                    country=country_code,
+                                    device_type="Android" if platform_str == "android" else "iPhone",
+                                    quantity=1,
+                                )
+                            )
+                            db.commit()
+                except Exception as capi_err:
+                    db.rollback()
+                    logger.warning(f"Meta CAPI post-commit hook non-fatal error for sub_uid={sub_uid}: {capi_err}")
         except Exception as ledger_err:
             db.rollback()
             logger.error(f"SubscriberLedger upsert failed inside RevenueCat webhook: {ledger_err}", exc_info=True)

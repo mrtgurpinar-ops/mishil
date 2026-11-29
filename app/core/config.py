@@ -75,6 +75,12 @@ class Settings(BaseSettings):
     TRIAL_DURATION_DAYS: int = 0
     INTRO_FIRST_MONTH_PRICE_TRY: float = 49.99
 
+    # Meta (Facebook) Server-Side App Events CAPI Bridge
+    META_APP_ID: str = "1093539003520092"
+    META_CLIENT_TOKEN: str = "0677cfcf38d59f7d215c61be841091f0"
+    META_GRAPH_API_VERSION: str = "v21.0"
+    META_CAPI_ENABLED: bool = True
+
     # Audio & Cry Analysis Constraints
     MAX_AUDIO_UPLOAD_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB
     ALLOWED_AUDIO_MIME_TYPES: List[str] = [
