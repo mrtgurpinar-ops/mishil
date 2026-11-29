@@ -18609,11 +18609,12 @@
   // DİNAMİK REVENUECAT MAĞAZA FİYAT & A/B (İLK AY %67 İNDİRİM vs İLK AY ÜCRETSİZ) ENJEKSİYONU
   // =========================================================================
   window.applyStorePrices = function(prices) {
-    if (prices && typeof prices === 'object') {
+    if (prices && typeof prices === 'object' && Object.keys(prices).length > 0) {
       window.__MISHIL_STORE_PRICES__ = prices;
+      window.__mishilStorePricesInjectedFromNative = true;
     }
     const dp = getDynamicPricingState(window.__MISHIL_STORE_PRICES__ || {});
-    if (typeof window.__flushPendingAbTelemetrySignals === 'function') {
+    if (window.__mishilStorePricesInjectedFromNative && typeof window.__flushPendingAbTelemetrySignals === 'function') {
       window.__flushPendingAbTelemetrySignals();
     }
     const paidVipNow = isPaidOrVerifiedVip();
@@ -24820,14 +24821,14 @@
       }
       window.__pendingAbTelemetryEvents = [];
       function _isStoreAbCohortResolved() {
-        var _sp = window.__MISHIL_STORE_PRICES__;
-        if (!_sp || typeof _sp !== 'object') return !(window.ReactNativeWebView || window.__MISHIL_APP__);
-        return Boolean(_sp.abVariant || _sp.introOfferType || _sp.introMonthlyPrice !== undefined || _sp.monthlyIntroPrice !== undefined);
+        var isNativeBridge = Boolean(window.ReactNativeWebView || window.__MISHIL_APP__);
+        if (!isNativeBridge) return true;
+        return Boolean(window.__mishilStorePricesInjectedFromNative);
       }
       function _resolveAbEventPrefix() {
         var _sp = window.__MISHIL_STORE_PRICES__ || {};
         var _dp = (typeof getDynamicPricingState === 'function') ? getDynamicPricingState(_sp) : null;
-        if (_sp.abVariant === 'group_b' || (_dp && _dp.isFreeTrialIntro)) return 'ab_b_';
+        if (_sp.abVariant === 'group_b' || _sp.introOfferType === 'free_trial' || (_dp && _dp.isFreeTrialIntro)) return 'ab_b_';
         return 'ab_a_';
       }
       function _emitAbPrefixedSignal(rawEvt) {
