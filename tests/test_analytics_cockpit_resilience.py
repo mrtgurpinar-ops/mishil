@@ -945,6 +945,41 @@ def test_period_filter_updates_funnel_ledger_and_tabs(client, db_session):
     assert "stage-card-1" in res_all.text
     assert "stage-card-6" in res_all.text
     assert "-webkit-line-clamp: 2" in res_all.text
+    # v4.58.22: Mobil tablo ve rakam görünürlüğü — hiçbir sekmede (Tab 1..Tab 7) tablo sütunları nth-child ile gizlenmemeli,
+    # yatay dokunmatik kaydırma + sol sticky ilk sütun aktif olmalı
+    assert "#tabPane_tab1 .tab1-sec-channels table th:nth-child(2)" not in res_all.text
+    assert "#tabPane_tab1 .tab1-sec-channels table th:nth-child(4)" not in res_all.text
+    assert "#storeReconciliationCard table th:nth-child(3)" not in res_all.text
+    assert "#countryRevenueCard table th:nth-child(2)" not in res_all.text
+    assert "#countryRevenueCard table th:nth-child(4)" not in res_all.text
+    assert "#appleLedgerCard table th:nth-child(5)" not in res_all.text
+    assert "#appleLedgerCard table th:nth-child(6)" not in res_all.text
+    assert "#appleLedgerCard table th:nth-child(10)" not in res_all.text
+    assert "#onboardingNineStepFunnelCard table th:nth-child(3)" not in res_all.text
+    assert "#onboardingNineStepFunnelCard table th:nth-child(5)" not in res_all.text
+    assert ".tab3-sec-cohort table th:nth-child(4)" not in res_all.text
+    assert "#tabPane_tab4 table th:nth-child(3)" not in res_all.text
+    assert "#notificationHistoryCard table td:nth-child(3)" in res_all.text
+    assert "#babyFamilyDirectoryTable th:nth-child(2)" in res_all.text
+    assert "#dataGovernanceMatrixCard table th:nth-child(3)" not in res_all.text
+    assert "#syncPipelinesStatusCard table th:nth-child(2)" not in res_all.text
+    assert ".table-wrap table th:first-child" in res_all.text
+    assert "overscroll-behavior-x: contain" in res_all.text
+    assert "word-break: break-word !important;\n          }" not in res_all.text
+    import re
+    assert not re.search(r"nth-child\(\d+\)[^{]*\{[^}]*display:\s*none", res_all.text)
+    for idx, tab_id in enumerate(("tabPane_tab1", "tabPane_tab2", "tabPane_tab3", "tabPane_tab4", "tabPane_tab5", "tabPane_tab6", "tabPane_tab7")):
+        start_pos = res_all.text.index(f'id="{tab_id}"')
+        next_pos = len(res_all.text)
+        for other_id in ("tabPane_tab1", "tabPane_tab2", "tabPane_tab3", "tabPane_tab4", "tabPane_tab5", "tabPane_tab6", "tabPane_tab7"):
+            if other_id == tab_id:
+                continue
+            pos = res_all.text.find(f'id="{other_id}"')
+            if pos > start_pos and pos < next_pos:
+                next_pos = pos
+        tab_html = res_all.text[start_pos:next_pos]
+        assert 'class="table-wrap' in tab_html, f"{tab_id} içinde .table-wrap bulunamadı"
+        assert "<table" in tab_html, f"{tab_id} içinde <table> bulunamadı"
     # PIN giriş ekranında da gerçek logo ve favicon yer almalı
     res_login = client.get("/api/v1/analytics/dashboard")
     assert res_login.status_code == 200

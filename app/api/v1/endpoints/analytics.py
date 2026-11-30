@@ -14803,27 +14803,9 @@ def analytics_dashboard_page(
           }}
           #onboardingNineStepFunnelCard #onbFunnelDropoffBadge,
           #onboardingNineStepFunnelCard #onbFunnelContinuationMeta {{
-            display: none !important;
-          }}
-          #onboardingNineStepFunnelCard table th:nth-child(3),
-          #onboardingNineStepFunnelCard table td:nth-child(3),
-          #onboardingNineStepFunnelCard table th:nth-child(5),
-          #onboardingNineStepFunnelCard table td:nth-child(5) {{
-            display: none !important;
-          }}
-          #onboardingNineStepFunnelCard table th,
-          #onboardingNineStepFunnelCard table td {{
-            padding: 6px 4px !important;
-            font-size: 11px !important;
-            white-space: normal !important;
-          }}
-          #onboardingNineStepFunnelCard table td:nth-child(1) {{
-            font-size: 11.5px !important;
-            line-height: 1.25 !important;
-            max-width: 148px !important;
-          }}
-          #onboardingNineStepFunnelCard table td:nth-child(6) {{
-            min-width: 72px !important;
+            display: inline-flex !important;
+            flex-wrap: wrap !important;
+            gap: 4px !important;
           }}
           #abExperimentCommandCard .section-head > div:first-child > span {{
             font-size: 13px !important;
@@ -15026,14 +15008,27 @@ def analytics_dashboard_page(
           font-weight: 800;
         }}
         table th, table td {{
-          white-space: normal !important;
           padding: 8px 10px !important;
+          font-variant-numeric: tabular-nums !important;
         }}
-        #tabPane_tab1 .tab1-sec-channels table th:nth-child(2),
-        #tabPane_tab1 .tab1-sec-channels table td:nth-child(2),
-        #tabPane_tab1 .tab1-sec-channels table th:nth-child(4),
-        #tabPane_tab1 .tab1-sec-channels table td:nth-child(4) {{
-          display: none !important;
+        .table-wrap {{
+          overflow-x: auto !important;
+          -webkit-overflow-scrolling: touch !important;
+          overscroll-behavior-x: contain;
+          scrollbar-width: thin;
+          scrollbar-color: var(--text-muted) var(--bg-cell);
+        }}
+        .table-wrap::-webkit-scrollbar {{
+          height: 6px;
+          width: 6px;
+        }}
+        .table-wrap::-webkit-scrollbar-track {{
+          background: var(--bg-cell);
+          border-radius: 99px;
+        }}
+        .table-wrap::-webkit-scrollbar-thumb {{
+          background: var(--text-muted);
+          border-radius: 99px;
         }}
         #metaDirectSdkVal {{
           font-size: 16px !important;
@@ -15051,37 +15046,12 @@ def analytics_dashboard_page(
         #appleRenewalCard .step-val {{
           font-size: 16px !important;
         }}
-        #appleLedgerCard table th:nth-child(6),
-        #appleLedgerCard table td:nth-child(6),
-        #appleLedgerCard table th:nth-child(10),
-        #appleLedgerCard table td:nth-child(10) {{
-          display: none !important;
-        }}
-        #onbFunnelContinuationMeta,
-        #onbFunnelDropoffBadge {{
-          display: none !important;
-        }}
         #onboardingNineStepFunnelCard .section-head > span:first-child {{
           font-size: 14px !important;
         }}
         #tabPane_tab3 .big-num {{
           font-size: 22px !important;
           white-space: normal !important;
-        }}
-        #inAppFeedbacksTotalBadge {{
-          display: none !important;
-        }}
-        #dataGovernanceMatrixCard table th:nth-child(3),
-        #dataGovernanceMatrixCard table td:nth-child(3),
-        #dataGovernanceMatrixCard table th:nth-child(6),
-        #dataGovernanceMatrixCard table td:nth-child(6),
-        #dataGovernanceMatrixCard table th:nth-child(7),
-        #dataGovernanceMatrixCard table td:nth-child(7),
-        #syncPipelinesStatusCard table th:nth-child(2),
-        #syncPipelinesStatusCard table td:nth-child(2),
-        #syncPipelinesStatusCard table th:nth-child(4),
-        #syncPipelinesStatusCard table td:nth-child(4) {{
-          display: none !important;
         }}
         #tabPane_tab5 .badge {{
           white-space: normal !important;
@@ -15163,8 +15133,16 @@ def analytics_dashboard_page(
             padding: 10px 10px !important;
             min-width: 0 !important;
           }}
+          .kpi-grid .bento-card {{
+            overflow: visible !important;
+          }}
+          .kpi-micro-meta {{
+            flex-wrap: wrap !important;
+            gap: 4px !important;
+          }}
           .kpi-micro-chip {{
-            font-size: 10px !important;
+            font-size: 10.5px !important;
+            white-space: normal !important;
           }}
           .chart-toggle {{
             width: 100% !important;
@@ -15176,24 +15154,6 @@ def analytics_dashboard_page(
             flex: 1 1 auto !important;
             padding: 5px 6px !important;
             font-size: 10.5px !important;
-          }}
-          #storeReconciliationCard table th:nth-child(3),
-          #storeReconciliationCard table td:nth-child(3),
-          #countryRevenueCard table th:nth-child(2),
-          #countryRevenueCard table td:nth-child(2),
-          #countryRevenueCard table th:nth-child(4),
-          #countryRevenueCard table td:nth-child(4),
-          #appleLedgerCard table th:nth-child(1),
-          #appleLedgerCard table td:nth-child(1),
-          #appleLedgerCard table th:nth-child(5),
-          #appleLedgerCard table td:nth-child(5),
-          #appleLedgerCard table th:nth-child(7),
-          #appleLedgerCard table td:nth-child(7),
-          #appleLedgerCard table th:nth-child(8),
-          #appleLedgerCard table td:nth-child(8),
-          #appleLedgerCard table th:nth-child(11),
-          #appleLedgerCard table td:nth-child(11) {{
-            display: none !important;
           }}
           #appleRenewalCard .steps-grid {{
             grid-template-columns: minmax(0, 1fr) !important;
@@ -15210,18 +15170,6 @@ def analytics_dashboard_page(
             line-height: 1.2 !important;
             padding: 5px 4px !important;
           }}
-          .tab3-sec-cohort table th:nth-child(4),
-          .tab3-sec-cohort table td:nth-child(4),
-          .tab3-sec-cohort table th:nth-child(5),
-          .tab3-sec-cohort table td:nth-child(5),
-          .tab3-sec-cohort table th:nth-child(6),
-          .tab3-sec-cohort table td:nth-child(6) {{
-            display: none !important;
-          }}
-          #tabPane_tab4 table th:nth-child(3),
-          #tabPane_tab4 table td:nth-child(3) {{
-            display: none !important;
-          }}
           #inAppFeedbacksCard .section-head > div {{
             width: 100% !important;
           }}
@@ -15230,14 +15178,93 @@ def analytics_dashboard_page(
             flex: 1 1 110px !important;
             min-width: 0 !important;
           }}
-          #dataGovernanceMatrixCard table th:nth-child(4),
-          #dataGovernanceMatrixCard table td:nth-child(4) {{
-            display: none !important;
+          /* MOBİL TABLO ERGONOMİSİ & RAKAM GÖRÜNÜRLÜĞÜ (TÜM 7 SEKME İÇİN TAM SÜTUN + KAYDIRILABİLİR TABULAR-NUMS) */
+          .table-wrap {{
+            width: 100% !important;
+            max-width: 100% !important;
+            overflow-x: auto !important;
+            -webkit-overflow-scrolling: touch !important;
+            overscroll-behavior-x: contain !important;
+            padding-bottom: 4px !important;
+          }}
+          .table-scroll-bounded {{
+            max-height: 440px !important;
+            overflow-y: auto !important;
+          }}
+          #tabPane_tab7 .table-scroll-bounded {{
+            max-height: none !important;
+            overflow-y: visible !important;
+          }}
+          table {{
+            width: max-content !important;
+            min-width: 100% !important;
           }}
           table th, table td {{
-            padding: 6px 5px !important;
-            font-size: 11px !important;
-            word-break: break-word !important;
+            padding: 8px 10px !important;
+            font-size: 12px !important;
+            white-space: nowrap !important;
+            word-break: normal !important;
+            overflow-wrap: normal !important;
+            font-variant-numeric: tabular-nums !important;
+            vertical-align: middle !important;
+          }}
+          /* Mobilde yatay kaydırmada satır kimliğinin kaybolmaması için sol ilk sütunu sabitle */
+          .table-wrap table th:first-child,
+          .table-wrap table td:first-child {{
+            position: sticky !important;
+            left: 0 !important;
+            z-index: 2 !important;
+            background: var(--bg-card) !important;
+            box-shadow: 2px 0 6px rgba(15, 23, 42, 0.06);
+          }}
+          .table-wrap table thead th:first-child {{
+            z-index: 6 !important;
+            background: var(--bg-cell) !important;
+          }}
+          /* Sıra numarası (#) olan geniş tablolarda (Abone Defteri & Bebek/Aile Rehberi) 2. kimlik sütununu da kolay okunabilir tut */
+          #babyFamilyDirectoryTable th:first-child,
+          #babyFamilyDirectoryTable td:first-child,
+          #appleLedgerCard table th:first-child,
+          #appleLedgerCard table td:first-child {{
+            width: 34px !important;
+            min-width: 34px !important;
+            max-width: 34px !important;
+            padding: 8px 4px !important;
+            text-align: center !important;
+            box-sizing: border-box !important;
+          }}
+          #babyFamilyDirectoryTable th:nth-child(2),
+          #babyFamilyDirectoryTable td:nth-child(2) {{
+            position: sticky !important;
+            left: 34px !important;
+            z-index: 2 !important;
+            background: var(--bg-card) !important;
+            box-shadow: 2px 0 6px rgba(15, 23, 42, 0.06);
+          }}
+          #babyFamilyDirectoryTable thead th:nth-child(2) {{
+            z-index: 6 !important;
+            background: var(--bg-cell) !important;
+          }}
+          /* Uzun metin/açıklama içeren sütunlarda kontrollü genişlik ile satır kırma (rakam sütunları asla kırılmaz) */
+          #onboardingNineStepFunnelCard table td:first-child {{
+            white-space: normal !important;
+            min-width: 145px !important;
+            max-width: 195px !important;
+            line-height: 1.3 !important;
+          }}
+          #notificationHistoryCard table td:nth-child(3) {{
+            white-space: normal !important;
+            min-width: 170px !important;
+            max-width: 240px !important;
+            line-height: 1.3 !important;
+          }}
+          #dataGovernanceMatrixCard table td:nth-child(4),
+          #dataGovernanceMatrixCard table td:nth-child(7),
+          #syncPipelinesStatusCard table td:nth-child(4) {{
+            white-space: normal !important;
+            min-width: 170px !important;
+            max-width: 240px !important;
+            line-height: 1.3 !important;
           }}
         }}
       </style>
