@@ -2599,6 +2599,154 @@ def test_revenuecat_webhook_triggers_server_side_meta_capi_deduplicated(client, 
     assert forced_paid["order_id"] == "290003999888777"
 
 
+def test_dynamic_android_rc_anon_gpa_dedup_and_onboarding_purchase_sum_parity(client, db_session):
+    """
+    1) Android kullanıcısı için önce `/subscriber-sync` üzerinden `RCAnonymousID:...` ile açılan satır,
+       ardından `GPA.xxxx` ile gelen RevenueCat webhook veya mutabakat sonrasında 2 ayrı satır olarak kalmamalı,
+       dinamik olarak tekil `GPA.xxxx` satırında (`49.99 TL`) birleşmelidir.
+    2) Onboarding hunisindeki `ab_a_purchases_count` değeri her zaman dinamik olarak
+       `ios_ab_a_purchases_count + android_ab_a_purchases_count` toplamına birebir eşit olmalıdır
+       (telemetri sinyali daha yüksek olsa bile gerçek SubscriberLedger sayısını şişirmemelidir).
+    """
+    from app.db.models import SubscriberLedger, AppInstallSignal
+    from app.services.subscription import SubscriptionService
+    from app.api.v1.endpoints.analytics import (
+        _reconcile_ios_ledger_and_cancellations,
+        invalidate_analytics_summary_cache,
+        get_resilient_analytics_summary,
+    )
+    from app.core.config import settings
+
+    # Mevcut bir RCAnonymousID gölge satırı ekle (eski /subscriber-sync davranışı)
+    db_session.add(
+        SubscriberLedger(
+            subscriber_id="RCAnonymousID:dynamic_dup_and_01",
+            rc_app_user_id="",
+            device_uid="msl_dyn_and_dev_01",
+            platform="android",
+            product_id="misilaylik",
+            plan_label="Mışıl Baby Aylık VIP",
+            status="paid_active",
+            offer_type="intro_1m_discounted",
+            offer_code_name="intro-first-month",
+            started_date="2026-11-28",
+            converted_or_renewed_date="2026-11-28",
+            maturity_or_renewal_date="2026-12-28",
+            auto_renew_enabled=True,
+            customer_price_try=149.99,
+            developer_proceeds_try=109.04,
+            expected_next_price_try=149.99,
+            expected_next_proceeds_try=109.04,
+            country="TR",
+            device_type="Android",
+        )
+    )
+    db_session.commit()
+
+    # Aynı kullanıcı için RevenueCat webhook GPA.xxxx sipariş numarasıyla geldiğinde gölge satır yerinde GPA.xxxx'e yükseltilmeli
+    secret = settings.REVENUECAT_WEBHOOK_SECRET or "rc_webhook_secret_example_key"
+    rc_payload = {
+        "event": {
+            "type": "INITIAL_PURCHASE",
+            "app_user_id": "$RCAnonymousID:dynamic_dup_and_01",
+            "original_transaction_id": "GPA.3311-2233-4455-66778..0",
+            "transaction_id": "GPA.3311-2233-4455-66778..0",
+            "product_id": "misilaylik:aylik-standart",
+            "store": "PLAY_STORE",
+            "period_type": "INTRO",
+            "currency": "TRY",
+            "price_in_purchased_currency": 49.99,
+            "purchased_at_ms": 1764330000000,
+            "expiration_at_ms": 1766922000000,
+        }
+    }
+    SubscriptionService.process_revenuecat_webhook(db_session, rc_payload, f"Bearer {secret}")
+
+    # Gölge satır kalmamalı, tek bir GPA.3311-2233-4455-66778 satırı (49.99 TL ve device_uid korunmuş) olmalı
+    assert db_session.query(SubscriberLedger).filter_by(subscriber_id="RCAnonymousID:dynamic_dup_and_01").first() is None
+    promoted = db_session.query(SubscriberLedger).filter_by(subscriber_id="GPA.3311-2233-4455-66778").one()
+    assert promoted.device_uid == "msl_dyn_and_dev_01"
+    assert promoted.customer_price_try == 49.99
+
+    # Eğer geçmişten kalma hem RCAnonymousID hem GPA satırı yan yana duruyorsa _reconcile_ios_ledger_and_cancellations bunları dinamik birleştirmeli
+    db_session.add(
+        SubscriberLedger(
+            subscriber_id="RCAnonymousID:legacy_dup_and_02",
+            rc_app_user_id="",
+            device_uid="msl_dyn_and_dev_02",
+            platform="android",
+            product_id="misilaylik",
+            plan_label="Mışıl Baby Aylık VIP",
+            status="paid_active",
+            offer_type="intro_1m_discounted",
+            offer_code_name="intro-first-month",
+            started_date="2026-11-29",
+            converted_or_renewed_date="2026-11-29",
+            maturity_or_renewal_date="2026-12-29",
+            auto_renew_enabled=True,
+            customer_price_try=149.99,
+            developer_proceeds_try=109.04,
+            expected_next_price_try=149.99,
+            expected_next_proceeds_try=109.04,
+            country="TR",
+            device_type="Android",
+        )
+    )
+    db_session.add(
+        SubscriberLedger(
+            subscriber_id="GPA.3399-0000-1111-22222",
+            rc_app_user_id="$RCAnonymousID:legacy_dup_and_02",
+            device_uid="msl_dyn_and_dev_02",
+            platform="android",
+            product_id="misilaylik",
+            plan_label="Mışıl Baby Aylık VIP",
+            status="paid_active",
+            offer_type="intro_1m_discounted",
+            offer_code_name="İlk Ay İndirimli Başlangıç (Google Play)",
+            started_date="2026-11-29",
+            converted_or_renewed_date="2026-11-29",
+            maturity_or_renewal_date="2026-12-29",
+            auto_renew_enabled=True,
+            customer_price_try=149.99,
+            developer_proceeds_try=109.04,
+            expected_next_price_try=149.99,
+            expected_next_proceeds_try=109.04,
+            country="TR",
+            device_type="Android",
+        )
+    )
+    # Fazladan sahte/test ab_a_vip_started telemetri sinyali ekle (defter sayısını şişirmemeli)
+    for idx in range(5):
+        db_session.add(
+            AppInstallSignal(
+                device_uid=f"msl_extra_ios_sig_{idx}",
+                event_type="ab_a_vip_started",
+                os_family="ios",
+                platform="ios_native",
+                app_version="4.58.21",
+            )
+        )
+    db_session.commit()
+
+    _reconcile_ios_ledger_and_cancellations(db_session)
+    db_session.commit()
+
+    assert db_session.query(SubscriberLedger).filter_by(subscriber_id="RCAnonymousID:legacy_dup_and_02").first() is None
+    healed_gpa = db_session.query(SubscriberLedger).filter_by(subscriber_id="GPA.3399-0000-1111-22222").one()
+    assert healed_gpa.customer_price_try == 49.99
+
+    invalidate_analytics_summary_cache(mark_reconcile=False)
+    summary = get_resilient_analytics_summary(db_session, period="all", use_cache=False)
+    onb_by_plat = summary["product_funnel"]["onboarding_step_funnel_by_platform"]
+    all_a = onb_by_plat["all"]["ab_a_purchases_count"]
+    ios_a = onb_by_plat["ios"]["ab_a_purchases_count"]
+    and_a = onb_by_plat["android"]["ab_a_purchases_count"]
+    assert all_a == ios_a + and_a
+    assert onb_by_plat["all"]["ios_ab_a_purchases_count"] == ios_a
+    assert onb_by_plat["all"]["android_ab_a_purchases_count"] == and_a
+
+
+
 
 
 

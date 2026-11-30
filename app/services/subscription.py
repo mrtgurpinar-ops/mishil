@@ -532,6 +532,27 @@ class SubscriptionService:
             )
 
             ledger_row = db.query(SubscriberLedger).filter(SubscriberLedger.subscriber_id == sub_uid).first()
+            if not ledger_row and app_user_id:
+                raw_auid = str(app_user_id).strip()[:128]
+                stripped_auid = raw_auid.lstrip("$")[:128]
+                candidate_sids = [s for s in {raw_auid, stripped_auid, f"RC_T0_{sub_uid}"[:128]} if s and s != sub_uid]
+                from sqlalchemy import or_ as sa_or
+                shadow_row = (
+                    db.query(SubscriberLedger)
+                    .filter(
+                        SubscriberLedger.platform == platform_str,
+                        sa_or(
+                            SubscriberLedger.subscriber_id.in_(candidate_sids),
+                            SubscriberLedger.rc_app_user_id.in_([raw_auid, stripped_auid]),
+                        ),
+                    )
+                    .order_by(SubscriberLedger.id.asc())
+                    .first()
+                )
+                if shadow_row is not None:
+                    # Eğer resmi sub_uid henüz yoksa gölge satırın subscriber_id değerini resmi sub_uid'ye (örn. GPA.xxxx) terfi ettir
+                    shadow_row.subscriber_id = sub_uid
+                    ledger_row = shadow_row
             already_paid_row = bool(ledger_row and ledger_row.status == "paid_active" and (ledger_row.customer_price_try or 0.0) > 0)
 
             if event_type == "EXPIRATION":
@@ -633,13 +654,16 @@ class SubscriptionService:
                     ledger_row.auto_renew_enabled = auto_renew
                     ledger_row.converted_or_renewed_date = start_str
                     ledger_row.maturity_or_renewal_date = exp_str
-                    if is_refund:
+                    if is_refund or (event_type == "INITIAL_PURCHASE" and ledger_status in ("intro_free_trial", "offer_code_trial")):
                         ledger_row.customer_price_try = 0.0
                         ledger_row.developer_proceeds_try = 0.0
                     elif realized_gross > 0 and event_type not in ("CANCELLATION", "EXPIRATION", "PRODUCT_CHANGE"):
                         if event_type == "RENEWAL" and prev_conv_date != start_str:
                             ledger_row.customer_price_try = round((ledger_row.customer_price_try or 0.0) + realized_gross, 2)
                             ledger_row.developer_proceeds_try = round((ledger_row.developer_proceeds_try or 0.0) + realized_net, 2)
+                        elif event_type == "INITIAL_PURCHASE":
+                            ledger_row.customer_price_try = realized_gross
+                            ledger_row.developer_proceeds_try = realized_net
                         else:
                             ledger_row.customer_price_try = max(float(ledger_row.customer_price_try or 0.0), realized_gross)
                             ledger_row.developer_proceeds_try = max(float(ledger_row.developer_proceeds_try or 0.0), realized_net)

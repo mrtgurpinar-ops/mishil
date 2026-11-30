@@ -2006,6 +2006,69 @@ def _reconcile_ios_ledger_and_cancellations(
         db.flush()
         changed = True
 
+    # 0a-2) Android'de istemci `/subscriber-sync` ile `RCAnonymousID:...` olarak açılıp hemen ardından RevenueCat webhook'u
+    # veya Google Play v2 API ile `GPA.xxxx` resmi sipariş numarasıyla kaydedilen mükerrer gölge satırları dinamik olarak birleştir
+    and_rows_all: List[SubscriberLedger] = (
+        db.query(SubscriberLedger)
+        .filter(SubscriberLedger.platform == "android")
+        .order_by(SubscriberLedger.started_date.asc(), SubscriberLedger.id.asc())
+        .all()
+    )
+    if and_rows_all:
+        gpa_and_rows = [r for r in and_rows_all if str(r.subscriber_id or "").startswith("GPA.")]
+        anon_and_rows = [r for r in and_rows_all if "RCANONYMOUSID" in str(r.subscriber_id or "").upper()]
+        for anon_r in anon_and_rows:
+            anon_sid_clean = str(anon_r.subscriber_id or "").lstrip("$").strip()
+            anon_rc_clean = str(anon_r.rc_app_user_id or "").lstrip("$").strip()
+            anon_dev = str(anon_r.device_uid or "").strip()
+            matched_gpa = next(
+                (
+                    g_r for g_r in gpa_and_rows
+                    if (
+                        (anon_sid_clean and str(g_r.rc_app_user_id or "").lstrip("$").strip() == anon_sid_clean)
+                        or (anon_rc_clean and str(g_r.rc_app_user_id or "").lstrip("$").strip() == anon_rc_clean)
+                        or (
+                            anon_dev
+                            and str(g_r.device_uid or "").strip() == anon_dev
+                            and (g_r.product_id or "") == (anon_r.product_id or "")
+                            and abs(
+                                (
+                                    datetime.strptime((g_r.started_date or "2026-11-28")[:10], "%Y-%m-%d")
+                                    - datetime.strptime((anon_r.started_date or "2026-11-28")[:10], "%Y-%m-%d")
+                                ).days
+                            ) <= 2
+                        )
+                    )
+                ),
+                None,
+            )
+            if matched_gpa is not None:
+                if not matched_gpa.rc_app_user_id:
+                    matched_gpa.rc_app_user_id = f"${anon_sid_clean}" if not anon_sid_clean.startswith("$") else anon_sid_clean
+                if anon_dev and not matched_gpa.device_uid:
+                    matched_gpa.device_uid = anon_dev
+                if (
+                    anon_r.offer_type == "intro_1m_discounted"
+                    or str(anon_r.offer_code_name or "").strip().lower() == "intro-first-month"
+                ) and matched_gpa.offer_type != "intro_1m_discounted":
+                    matched_gpa.offer_type = "intro_1m_discounted"
+                    if not matched_gpa.offer_code_name:
+                        matched_gpa.offer_code_name = "intro-first-month"
+                db.delete(anon_r)
+                changed = True
+        for g_r in gpa_and_rows:
+            if (
+                g_r.offer_type == "intro_1m_discounted"
+                or "ilk ay indirimli" in str(g_r.offer_code_name or "").lower()
+                or str(g_r.offer_code_name or "").strip().lower() == "intro-first-month"
+            ) and not _is_annual_product(g_r.product_id or "") and (g_r.country or "TR").upper() == "TR":
+                if g_r.status == "paid_active" and round(float(g_r.customer_price_try or 0.0), 2) == 149.99:
+                    g_r.customer_price_try = 49.99
+                    g_r.developer_proceeds_try = round(49.99 * get_dynamic_proceeds_ratio("android"), 2)
+                    changed = True
+        if changed:
+            db.flush()
+
     ios_rows: List[SubscriberLedger] = (
         db.query(SubscriberLedger)
         .filter(SubscriberLedger.platform == "ios")
@@ -8080,42 +8143,44 @@ def _build_analytics_summary(
         led_ann = int(ann_d.get("started_vip_count", 0) or 0)
         led_leg = int(leg_d.get("started_vip_count", 0) or 0) + int(code_d.get("started_vip_count", 0) or 0)
 
-        eff_a = max(led_a, sig_a)
-        eff_b = max(led_b, sig_b)
-        eff_ann = led_ann
-        eff_tot = max(eff_a + eff_b + eff_ann + led_leg, sig_tot)
-
         ga_ios_d = ab_ios_obj.get("group_a") or {}
         gb_ios_d = ab_ios_obj.get("group_b") or {}
         ann_ios_d = ab_ios_obj.get("annual_anchor") or {}
         leg_ios_d = ab_ios_obj.get("legacy_and_other") or {}
         code_ios_d = ab_ios_obj.get("offer_code_vip") or {}
-        ios_a = max(int(ga_ios_d.get("started_vip_count", 0) or 0), int(onboarding_step_funnel_ios.get("ab_a_vip_started_unique_devices", 0) or 0))
-        ios_b = max(int(gb_ios_d.get("started_vip_count", 0) or 0), int(onboarding_step_funnel_ios.get("ab_b_vip_started_unique_devices", 0) or 0))
+        ios_a = int(ga_ios_d.get("started_vip_count", 0) or 0)
+        ios_b = int(gb_ios_d.get("started_vip_count", 0) or 0)
         ios_ann = int(ann_ios_d.get("started_vip_count", 0) or 0)
         ios_leg = int(leg_ios_d.get("started_vip_count", 0) or 0) + int(code_ios_d.get("started_vip_count", 0) or 0)
-        ios_tot = max(ios_a + ios_b + ios_ann + ios_leg, int(onboarding_step_funnel_ios.get("vip_started_unique_devices", 0) or 0))
+        ios_tot = ios_a + ios_b + ios_ann + ios_leg
 
         ga_and_d = ab_and_obj.get("group_a") or {}
         gb_and_d = ab_and_obj.get("group_b") or {}
         ann_and_d = ab_and_obj.get("annual_anchor") or {}
         leg_and_d = ab_and_obj.get("legacy_and_other") or {}
         code_and_d = ab_and_obj.get("offer_code_vip") or {}
-        and_a = max(int(ga_and_d.get("started_vip_count", 0) or 0), int(onboarding_step_funnel_android.get("ab_a_vip_started_unique_devices", 0) or 0))
-        and_b = max(int(gb_and_d.get("started_vip_count", 0) or 0), int(onboarding_step_funnel_android.get("ab_b_vip_started_unique_devices", 0) or 0))
+        and_a = int(ga_and_d.get("started_vip_count", 0) or 0)
+        and_b = int(gb_and_d.get("started_vip_count", 0) or 0)
         and_ann = int(ann_and_d.get("started_vip_count", 0) or 0)
         and_leg = int(leg_and_d.get("started_vip_count", 0) or 0) + int(code_and_d.get("started_vip_count", 0) or 0)
-        and_tot = max(and_a + and_b + and_ann + and_leg, int(onboarding_step_funnel_android.get("vip_started_unique_devices", 0) or 0))
+        and_tot = and_a + and_b + and_ann + and_leg
 
         if plat_key == "ios":
             row_ios_a, row_ios_b, row_ios_tot = ios_a, ios_b, ios_tot
             row_and_a, row_and_b, row_and_tot = 0, 0, 0
+            eff_a, eff_b, eff_ann, led_leg, eff_tot = ios_a, ios_b, ios_ann, ios_leg, ios_tot
         elif plat_key == "android":
             row_ios_a, row_ios_b, row_ios_tot = 0, 0, 0
             row_and_a, row_and_b, row_and_tot = and_a, and_b, and_tot
+            eff_a, eff_b, eff_ann, led_leg, eff_tot = and_a, and_b, and_ann, and_leg, and_tot
         else:
             row_ios_a, row_ios_b, row_ios_tot = ios_a, ios_b, ios_tot
             row_and_a, row_and_b, row_and_tot = and_a, and_b, and_tot
+            eff_a = ios_a + and_a
+            eff_b = ios_b + and_b
+            eff_ann = ios_ann + and_ann
+            led_leg = ios_leg + and_leg
+            eff_tot = ios_tot + and_tot
 
         st_base = int(onb_obj.get("start_base_devices", 0) or 0)
         st9_devs = int(onb_obj.get("step9_reached_devices", 0) or 0)
@@ -9440,10 +9505,16 @@ def sync_client_subscriber_ledger(
 
     # Google Play purchase_token varsa subscriptionsv2 API ile doğrula (endpoint sync def olduğu için zaten worker threadpool'da çalışır)
     verified_gp_token = False
+    gp_latest_order_id: Optional[str] = None
     if plat == "android" and payload.purchase_token:
         gp_v2 = verify_google_play_subscription_token(payload.purchase_token)
         if isinstance(gp_v2, dict):
             verified_gp_token = True
+            raw_latest_ord = str(gp_v2.get("latestOrderId") or "").strip()
+            if raw_latest_ord:
+                gp_latest_order_id = (raw_latest_ord.split("..")[0] if raw_latest_ord.startswith("GPA.") else raw_latest_ord)[:128]
+                if gp_latest_order_id:
+                    clean_sid = gp_latest_order_id
             sub_state = str(gp_v2.get("subscriptionState") or "")
             if sub_state in ("SUBSCRIPTION_STATE_CANCELED", "SUBSCRIPTION_STATE_EXPIRED"):
                 st_val = "cancelled"
@@ -9466,6 +9537,12 @@ def sync_client_subscriber_ledger(
                 off_id = off_details.get("offerId")
                 if off_id and st_val != "cancelled":
                     offer_code_nm = str(off_id)[:95]
+                    if str(off_id).strip().lower() == "intro-first-month" and not payload.offer_type:
+                        payload.offer_type = "intro_1m_discounted"
+                    elif str(off_id).strip().lower() == "free-first-month" and not payload.offer_type:
+                        payload.offer_type = "free_trial_1m"
+                        if st_val == "paid_active":
+                            st_val = "intro_free_trial"
 
     is_admin_authed = authorize_admin_request(
         request, None, request.headers.get("x-admin-pin"), request.cookies.get(_ADMIN_SESSION_COOKIE)
@@ -9594,14 +9671,18 @@ def sync_client_subscriber_ledger(
         plat,
     )
     net_ratio = get_dynamic_proceeds_ratio(plat)
+    is_intro_payload = (
+        raw_offer_type == "intro_1m_discounted"
+        or (plat == "android" and str(offer_code_nm or "").strip().lower() == "intro-first-month")
+    )
     if verified_rc_v2:
-        c_gross = std_gross if st_val == "paid_active" else 0.0
-        c_net = std_net if st_val == "paid_active" else 0.0
+        c_gross = (49.99 if (is_intro_payload and not is_ann) else std_gross) if st_val == "paid_active" else 0.0
+        c_net = round(c_gross * net_ratio, 2) if c_gross > 0 else 0.0
     else:
-        c_gross = round(float(payload.customer_price_try or (std_gross if st_val == "paid_active" else 0.0)), 2)
+        default_paid_gross = 49.99 if (is_intro_payload and not is_ann) else std_gross
+        c_gross = round(float(payload.customer_price_try or (default_paid_gross if st_val == "paid_active" else 0.0)), 2)
         c_net = round(float(payload.developer_proceeds_try or (round(c_gross * net_ratio, 2) if c_gross > 0 else 0.0)), 2)
 
-    is_intro_payload = raw_offer_type == "intro_1m_discounted"
     if st_val == "cancelled" or not auto_renew:
         exp_gross, exp_net = 0.0, 0.0
     elif st_val == "offer_code_trial":
@@ -9629,8 +9710,35 @@ def sync_client_subscriber_ledger(
 
     cntry_clean = "".join(ch for ch in (payload.country or "TR").upper() if ch.isalnum())[:16] or "TR"
     dev_clean = (payload.device_type or ("Android" if plat == "android" else "iPhone")).strip()[:64]
+    raw_rc_uid = (payload.subscriber_id or "").strip()[:128] or None
+    verified_dev_uid = ((payload.device_uid or "").strip()[:128] or None) if (verified_gp_token or verified_rc_v2 or is_admin_authed) else None
 
     existing = db.query(SubscriberLedger).filter(SubscriberLedger.subscriber_id == clean_sid).first()
+    if not existing and (verified_gp_token or verified_rc_v2) and raw_rc_uid:
+        stripped_rc_uid = raw_rc_uid.lstrip("$")[:128]
+        from sqlalchemy import or_ as sa_or
+        shadow_clauses = [
+            SubscriberLedger.subscriber_id.in_([raw_rc_uid, stripped_rc_uid]),
+            SubscriberLedger.rc_app_user_id.in_([raw_rc_uid, stripped_rc_uid]),
+        ]
+        if verified_dev_uid:
+            shadow_clauses.append(SubscriberLedger.device_uid == verified_dev_uid)
+        existing_by_rc = (
+            db.query(SubscriberLedger)
+            .filter(
+                SubscriberLedger.platform == plat,
+                sa_or(*shadow_clauses),
+            )
+            .order_by(SubscriberLedger.id.asc())
+            .first()
+        )
+        if existing_by_rc is not None:
+            if clean_sid.startswith("GPA.") or not existing_by_rc.subscriber_id.startswith("GPA."):
+                existing_by_rc.subscriber_id = clean_sid
+            else:
+                clean_sid = existing_by_rc.subscriber_id
+            existing = existing_by_rc
+
     if existing and not is_admin_authed and not verified_gp_token and not verified_rc_v2:
         # Resmi mağaza API'lerinden (Apple SUBSCRIBER 1_3 veya RevenueCat Webhook) gelen kayıtların kimliksiz istemci tarafından ezilmesini engelle
         if not clean_sid.startswith("DEV_"):
@@ -9642,8 +9750,6 @@ def sync_client_subscriber_ledger(
                 "product_id": existing.product_id,
                 "ledger_status": existing.status,
             }
-    raw_rc_uid = (payload.subscriber_id or "").strip()[:128] or None
-    verified_dev_uid = ((payload.device_uid or "").strip()[:128] or None) if (verified_gp_token or verified_rc_v2 or is_admin_authed) else None
 
     if existing:
         existing.platform = plat
@@ -9654,7 +9760,7 @@ def sync_client_subscriber_ledger(
         existing.offer_code_name = offer_code_nm
         existing.maturity_or_renewal_date = mat_dt_str
         existing.auto_renew_enabled = auto_renew
-        if verified_rc_v2 and raw_rc_uid:
+        if (verified_rc_v2 or verified_gp_token) and raw_rc_uid:
             existing.rc_app_user_id = raw_rc_uid
         if verified_dev_uid:
             existing.device_uid = verified_dev_uid
@@ -9675,7 +9781,7 @@ def sync_client_subscriber_ledger(
         db.add(
             SubscriberLedger(
                 subscriber_id=clean_sid,
-                rc_app_user_id=raw_rc_uid if verified_rc_v2 else None,
+                rc_app_user_id=raw_rc_uid if (verified_rc_v2 or verified_gp_token) else None,
                 device_uid=verified_dev_uid,
                 platform=plat,
                 product_id=prod_id,
