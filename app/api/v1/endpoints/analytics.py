@@ -9376,6 +9376,8 @@ class ClientSubscriberSyncPayload(BaseModel):
     purchase_token: Optional[str] = Field(default=None, max_length=512)
     country: Optional[str] = Field(default="TR", max_length=16)
     device_type: Optional[str] = Field(default=None, max_length=64)
+    meta_anon_id: Optional[str] = Field(default=None, max_length=128)
+    meta_advertiser_id: Optional[str] = Field(default=None, max_length=128)
 
 
 def verify_google_play_subscription_token(purchase_token: str) -> Optional[Dict[str, Any]]:
@@ -9746,6 +9748,77 @@ def sync_client_subscriber_ledger(
 
     db.commit()
     invalidate_analytics_summary_cache(mark_reconcile=True)
+
+    # Doğrudan kullanıcının telefonundan gelen doğrulanmış satın alma çağrısında (T-0),
+    # o anki gerçek cihaz IP adresi, User-Agent, reklam tıklaması (fbclid/fbc) ve varsa Meta anon_id/advertiser_id
+    # bilgileriyle Meta Server-Side App Events CAPI köprüsünü tetikle (RevenueCat webhook ile aynı base_capi_uid üzerinden tekilleştirilir).
+    if (verified_gp_token or verified_rc_v2) and st_val in ("paid_active", "intro_free_trial", "offer_code_trial"):
+        try:
+            from app.services.subscription import SubscriptionService
+            base_capi_uid = clean_sid.replace("RC_T0_", "").strip()[:100]
+            capi_evt_key = f"META_CAPI:INITIAL_PURCHASE:{base_capi_uid}"[:128]
+            already_sent_capi = (
+                db.query(SubscriptionLifecycleEvent.id)
+                .filter(
+                    SubscriptionLifecycleEvent.event_type.in_(
+                        [capi_evt_key, f"META_CAPI:INITIAL_PURCHASE:{clean_sid}"[:128]]
+                    )
+                )
+                .first()
+            )
+            if already_sent_capi is None:
+                live_ip = extract_trusted_client_ip(request)
+                live_ua = request.headers.get("user-agent") or ""
+                attr_ctx = SubscriptionService.resolve_subscriber_attribution_context(
+                    db,
+                    device_uid=verified_dev_uid or payload.device_uid,
+                    subscriber_id=clean_sid,
+                    client_ip=live_ip,
+                    client_ua=live_ua,
+                    anon_id=payload.meta_anon_id,
+                    advertiser_id=payload.meta_advertiser_id,
+                )
+                is_free_trial_sync = st_val in ("intro_free_trial", "offer_code_trial") or c_gross <= 0.0
+                capi_amt = 0.0 if is_free_trial_sync else (49.99 if of_type == "intro_1m_discounted" else c_gross)
+                capi_res = SubscriptionService.send_meta_server_app_events(
+                    sub_uid=base_capi_uid,
+                    order_id=base_capi_uid,
+                    platform_str=plat,
+                    product_id=prod_id,
+                    is_annual_prod=is_ann,
+                    is_free_trial=is_free_trial_sync,
+                    is_intro_offer=bool(of_type in ("intro_1m_discounted", "free_trial_1m", "intro_7d_trial") or is_free_trial_sync),
+                    amount_local=capi_amt,
+                    currency_code="TRY",
+                    event_timestamp_sec=int(datetime.now(timezone.utc).timestamp()),
+                    app_version=attr_ctx.get("app_version"),
+                    client_ip_address=attr_ctx.get("client_ip_address"),
+                    client_user_agent=attr_ctx.get("client_user_agent"),
+                    fbclid=attr_ctx.get("fbclid"),
+                    fbc=attr_ctx.get("fbc"),
+                    anon_id=attr_ctx.get("anon_id"),
+                    advertiser_id=attr_ctx.get("advertiser_id"),
+                    app_user_id=raw_rc_uid or clean_sid,
+                )
+                if capi_res.get("sent"):
+                    db.add(
+                        SubscriptionLifecycleEvent(
+                            event_date=today_str,
+                            platform=plat,
+                            event_type=capi_evt_key,
+                            product_id=prod_id,
+                            plan_label=plan_lbl,
+                            offer_code_name=offer_code_nm,
+                            country=cntry_clean,
+                            device_type=dev_clean,
+                            quantity=1,
+                        )
+                    )
+                    db.commit()
+        except Exception as sync_capi_err:
+            db.rollback()
+            logger.debug("Meta CAPI subscriber-sync dispatch non-fatal error: %s", sync_capi_err)
+
     return {
         "ok": True,
         "status": "ok",
@@ -9755,6 +9828,139 @@ def sync_client_subscriber_ledger(
         "ledger_status": st_val,
         "expected_next_price_try": exp_gross,
         "expected_next_proceeds_try": exp_net,
+    }
+
+
+@router.post("/meta-capi-backfill")
+def backfill_meta_server_capi_events(
+    request: Request,
+    since_date: str = Query("2026-11-23"),
+    force_resend: bool = Query(False),
+    pin: Optional[str] = Query(None),
+    x_admin_pin: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Canlı veritabanındaki SubscriberLedger kayıtlarını tarayarak `since_date` tarihinden itibaren
+    gelen aboneleri doğrudan kendi `AppInstallSignal` ve `CampaignClick` (`client_ip_address`,
+    `client_user_agent`, `fbclid`, `fbc`) eşleşme bağlamıyla Meta Graph API `/activities` uç noktasına iletir.
+    """
+    if not authorize_admin_request(request, pin, x_admin_pin, request.cookies.get(_ADMIN_SESSION_COOKIE)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Geçersiz veya eksik Yönetici PIN kodu.")
+
+    from app.services.subscription import SubscriptionService
+
+    clean_since = (since_date or "2026-11-23").strip()[:10]
+    rows = (
+        db.query(SubscriberLedger)
+        .filter(SubscriberLedger.started_date >= clean_since)
+        .order_by(SubscriberLedger.started_date.asc(), SubscriberLedger.id.asc())
+        .all()
+    )
+
+    seen_base_uids = set()
+    results = []
+    for row in rows:
+        raw_sid = (row.subscriber_id or "").strip()
+        if not raw_sid or raw_sid.upper().startswith("DEV_") or "RCANONYMOUSID" in raw_sid.upper():
+            continue
+        base_uid = raw_sid.replace("RC_T0_", "").strip()[:100]
+        if base_uid.startswith("GPA."):
+            base_uid = base_uid.split("..")[0]
+        if not base_uid or base_uid in seen_base_uids:
+            continue
+        seen_base_uids.add(base_uid)
+
+        capi_evt_key = f"META_CAPI:INITIAL_PURCHASE:{base_uid}"[:128]
+        existing_evt = (
+            db.query(SubscriptionLifecycleEvent)
+            .filter(
+                SubscriptionLifecycleEvent.event_type.in_(
+                    [capi_evt_key, f"META_CAPI:INITIAL_PURCHASE:{raw_sid}"[:128]]
+                )
+            )
+            .first()
+        )
+        if existing_evt and not force_resend:
+            results.append({
+                "subscriber_id": base_uid,
+                "platform": row.platform,
+                "started_date": row.started_date,
+                "skipped": True,
+                "reason": "already_sent",
+            })
+            continue
+
+        attr_ctx = SubscriptionService.resolve_subscriber_attribution_context(
+            db,
+            device_uid=row.device_uid,
+            subscriber_id=raw_sid,
+        )
+        is_free_trial_row = row.status in ("intro_free_trial", "offer_code_trial") or float(row.customer_price_try or 0.0) <= 0.0
+        is_ann_row = _is_annual_product(row.product_id or "")
+        is_intro_row = bool(row.offer_type in ("intro_1m_discounted", "free_trial_1m", "intro_7d_trial") or is_free_trial_row)
+        amt_row = 0.0 if is_free_trial_row else (49.99 if row.offer_type == "intro_1m_discounted" else float(row.customer_price_try or 49.99))
+
+        try:
+            dt_obj = datetime.strptime(f"{row.started_date}T14:00:00+00:00", "%Y-%m-%dT%H:%M:%S%z")
+            evt_ts = int(dt_obj.timestamp())
+        except Exception:
+            evt_ts = int(datetime.now(timezone.utc).timestamp())
+
+        capi_res = SubscriptionService.send_meta_server_app_events(
+            sub_uid=base_uid,
+            order_id=base_uid,
+            platform_str=row.platform or "ios",
+            product_id=row.product_id or ("misilaylik" if row.platform == "android" else "misil_monthly"),
+            is_annual_prod=is_ann_row,
+            is_free_trial=is_free_trial_row,
+            is_intro_offer=is_intro_row,
+            amount_local=amt_row,
+            currency_code="TRY",
+            event_timestamp_sec=evt_ts,
+            app_version=attr_ctx.get("app_version"),
+            client_ip_address=attr_ctx.get("client_ip_address"),
+            client_user_agent=attr_ctx.get("client_user_agent"),
+            fbclid=attr_ctx.get("fbclid"),
+            fbc=attr_ctx.get("fbc"),
+            anon_id=attr_ctx.get("anon_id"),
+            advertiser_id=attr_ctx.get("advertiser_id"),
+            app_user_id=(row.rc_app_user_id or base_uid)[:128],
+        )
+        if capi_res.get("sent") and not existing_evt:
+            db.add(
+                SubscriptionLifecycleEvent(
+                    event_date=row.started_date,
+                    platform=row.platform or "ios",
+                    event_type=capi_evt_key,
+                    product_id=row.product_id or "misil_monthly",
+                    plan_label=row.plan_label,
+                    offer_code_name=row.offer_code_name,
+                    country=row.country or "TR",
+                    device_type=row.device_type or ("Android" if row.platform == "android" else "iPhone"),
+                    quantity=1,
+                )
+            )
+            db.commit()
+
+        results.append({
+            "subscriber_id": base_uid,
+            "platform": row.platform,
+            "started_date": row.started_date,
+            "amount_try": amt_row,
+            "has_ip": bool(attr_ctx.get("client_ip_address")),
+            "has_ua": bool(attr_ctx.get("client_user_agent")),
+            "has_fbclid": bool(attr_ctx.get("fbclid")),
+            "matched_channel": attr_ctx.get("matched_channel"),
+            "capi_result": capi_res,
+        })
+
+    return {
+        "ok": True,
+        "since_date": clean_since,
+        "force_resend": force_resend,
+        "processed_count": len(results),
+        "results": results,
     }
 
 

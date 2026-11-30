@@ -24918,6 +24918,8 @@
               started_date: (_m.originalPurchaseDate || localStorage.getItem('mishil_vip_welcome_started_at') || new Date().toISOString()).slice(0, 10),
               maturity_or_renewal_date: _m.expirationDate ? String(_m.expirationDate).slice(0, 10) : undefined,
               purchase_token: _m.purchaseToken || undefined,
+              meta_anon_id: _m.metaAnonId || undefined,
+              meta_advertiser_id: _m.metaAdvertiserId || undefined,
               device_type: _plat === 'android' ? 'Android' : 'iPhone'
             })
           }).then(function(rs) {

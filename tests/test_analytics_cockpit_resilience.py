@@ -2456,7 +2456,7 @@ def test_group_b_webhook_family_vip_and_cockpit_one_click_toggle(client, db_sess
     assert "triggerAbCampaignSwitch('ab_split_50_50', false)" in dash_html
 
 
-def test_revenuecat_webhook_triggers_server_side_meta_capi_deduplicated(db_session, monkeypatch):
+def test_revenuecat_webhook_triggers_server_side_meta_capi_deduplicated(client, db_session, monkeypatch):
     """
     v4.58.21+: RevenueCat INITIAL_PURCHASE geldiğinde:
     1) Ücretli abonelikte (49.99 TRY) Meta Graph API /activities uç noktasına hem 'Subscribe' (_valueToSum=49.99)
@@ -2533,6 +2533,72 @@ def test_revenuecat_webhook_triggers_server_side_meta_capi_deduplicated(db_sessi
     assert captured_calls[1]["platform_str"] == "android"
     assert captured_calls[1]["is_free_trial"] is True
     assert captured_calls[1]["amount_local"] == 0.0
+
+    # 3) Cihazın AppInstallSignal -> BridgeClick (fbclid, IP, User-Agent) eşleşmesi resolve_subscriber_attribution_context ile çözümlenmeli
+    from datetime import datetime, timezone
+    from app.db.models import BridgeClick, AppInstallSignal
+    clk = BridgeClick(
+        route_path="/ios",
+        channel="meta_ads",
+        os_family="ios",
+        target_store="app_store",
+        is_bot=False,
+        is_unique=True,
+        has_fbclid=True,
+        fbclid="IwAR3_test_meta_ad_click_998877",
+        ip_masked="176.88.42.19|ios17",
+        user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15",
+        created_at=datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    db_session.add(clk)
+    db_session.flush()
+    sig = AppInstallSignal(
+        device_uid="msl_meta_attr_test_dev_01",
+        event_type="first_open",
+        os_family="ios",
+        platform="ios_native",
+        app_version="4.58.21",
+        ip_masked="176.88.42.19|ios17",
+        matched_click_id=clk.id,
+        matched_channel="meta_ads",
+        match_confidence="high",
+    )
+    db_session.add(sig)
+    db_session.commit()
+
+    ctx = SubscriptionService.resolve_subscriber_attribution_context(
+        db_session,
+        device_uid="msl_meta_attr_test_dev_01",
+        anon_id="XZ_TEST_ANON_99",
+    )
+    assert ctx["fbclid"] == "IwAR3_test_meta_ad_click_998877"
+    assert ctx["fbc"].startswith("fb.1.") and ctx["fbc"].endswith(".IwAR3_test_meta_ad_click_998877")
+    assert ctx["client_ip_address"] == "176.88.42.19"
+    assert "iPhone OS 17_4" in ctx["client_user_agent"]
+    assert ctx["app_version"] == "4.58.21"
+    assert ctx["anon_id"] == "XZ_TEST_ANON_99"
+
+    # 4) /api/v1/analytics/meta-capi-backfill daha önce webhook veya /subscriber-sync ile gönderilmiş kayıtları atlar (force_resend=False),
+    # force_resend=True verildiğinde ise aynı base_uid (order_id) ile tekrar iletir.
+    bf_skip = client.post(
+        "/api/v1/analytics/meta-capi-backfill",
+        params={"pin": "MISIL-REV-9842", "since_date": "2025-11-20", "force_resend": "false"},
+    )
+    assert bf_skip.status_code == 200
+    bf_skip_items = {r["subscriber_id"]: r for r in bf_skip.json()["results"]}
+    assert bf_skip_items["290003999888777"]["skipped"] is True
+    assert len(captured_calls) == 2
+
+    bf_force = client.post(
+        "/api/v1/analytics/meta-capi-backfill",
+        params={"pin": "MISIL-REV-9842", "since_date": "2025-11-20", "force_resend": "true"},
+    )
+    assert bf_force.status_code == 200
+    assert len(captured_calls) >= 4
+    forced_paid = next(c for c in captured_calls[2:] if c["sub_uid"] == "290003999888777")
+    assert forced_paid["order_id"] == "290003999888777"
+
+
 
 
 

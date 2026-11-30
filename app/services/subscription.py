@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.db.models import User, Subscription, SubscriberLedger, SubscriptionLifecycleEvent, FamilyGroup, AppInstallSignal
+from app.db.models import User, Subscription, SubscriberLedger, SubscriptionLifecycleEvent, FamilyGroup, AppInstallSignal, BridgeClick
 from app.models.enums import SubscriptionStatus, SubscriptionPlan
 from app.models.schemas import SubscriptionResponse
 
@@ -88,6 +88,90 @@ class SubscriptionService:
         )
 
     @classmethod
+    def resolve_subscriber_attribution_context(
+        cls,
+        db: Session,
+        *,
+        device_uid: Optional[str] = None,
+        subscriber_id: Optional[str] = None,
+        client_ip: Optional[str] = None,
+        client_ua: Optional[str] = None,
+        anon_id: Optional[str] = None,
+        advertiser_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cihazın `AppInstallSignal` ve `CampaignClick` kayıtlarını tarayarak Meta Reklam Yöneticisi'nin
+        aboneliği reklama tıklayan spesifik kullanıcıyla eşleştirmesi (attribution matching) için gereken
+        IP, User-Agent, `fbclid`, `fbc` (`fb.1.{click_ts_ms}.{fbclid}`), `app_version`, `anon_id` ve `advertiser_id`
+        bilgilerini çözümler.
+        """
+        ctx: Dict[str, Any] = {
+            "app_version": None,
+            "client_ip_address": (client_ip or "").strip() or None,
+            "client_user_agent": (client_ua or "").strip()[:512] or None,
+            "fbclid": None,
+            "fbc": None,
+            "anon_id": (anon_id or "").strip()[:128] or None,
+            "advertiser_id": (advertiser_id or "").strip()[:128] or None,
+            "matched_channel": None,
+        }
+        try:
+            dev_uid = (device_uid or "").strip()
+            if not dev_uid and subscriber_id:
+                clean_sub = subscriber_id.replace("RC_T0_", "").strip()
+                l_row = (
+                    db.query(SubscriberLedger)
+                    .filter(
+                        SubscriberLedger.subscriber_id.in_([subscriber_id.strip(), clean_sub, f"RC_T0_{clean_sub}"])
+                    )
+                    .first()
+                )
+                if l_row and l_row.device_uid:
+                    dev_uid = l_row.device_uid.strip()
+
+            if dev_uid:
+                sigs = (
+                    db.query(AppInstallSignal)
+                    .filter(AppInstallSignal.device_uid == dev_uid)
+                    .order_by(AppInstallSignal.id.desc())
+                    .limit(10)
+                    .all()
+                )
+                matched_click_id = None
+                for s in sigs:
+                    if not ctx["app_version"] and s.app_version:
+                        ctx["app_version"] = s.app_version
+                    if not ctx["matched_channel"] and s.matched_channel:
+                        ctx["matched_channel"] = s.matched_channel
+                    if not matched_click_id and s.matched_click_id:
+                        matched_click_id = s.matched_click_id
+                    if not ctx["client_ip_address"] and s.ip_masked:
+                        raw_ip_part = str(s.ip_masked).split("|")[0].strip()
+                        if raw_ip_part and "." in raw_ip_part and not raw_ip_part.endswith(".0"):
+                            ctx["client_ip_address"] = raw_ip_part
+
+                if matched_click_id:
+                    clk = db.query(BridgeClick).filter(BridgeClick.id == matched_click_id).first()
+                    if clk:
+                        if clk.fbclid:
+                            clean_fbclid = str(clk.fbclid).strip()
+                            ctx["fbclid"] = clean_fbclid
+                            clk_dt = clk.created_at or datetime.now(timezone.utc)
+                            if clk_dt.tzinfo is None:
+                                clk_dt = clk_dt.replace(tzinfo=timezone.utc)
+                            clk_ms = int(clk_dt.timestamp() * 1000)
+                            ctx["fbc"] = f"fb.1.{clk_ms}.{clean_fbclid}"
+                        if not ctx["client_user_agent"] and clk.user_agent:
+                            ctx["client_user_agent"] = str(clk.user_agent).strip()[:512]
+                        if not ctx["client_ip_address"] and clk.ip_masked:
+                            raw_clk_ip = str(clk.ip_masked).split("|")[0].strip()
+                            if raw_clk_ip and "." in raw_clk_ip and not raw_clk_ip.endswith(".0"):
+                                ctx["client_ip_address"] = raw_clk_ip
+        except Exception as exc:
+            logger.debug(f"resolve_subscriber_attribution_context non-fatal error: {exc}")
+        return ctx
+
+    @classmethod
     def send_meta_server_app_events(
         cls,
         *,
@@ -102,14 +186,23 @@ class SubscriptionService:
         currency_code: str,
         event_timestamp_sec: int,
         app_version: Optional[str] = None,
+        client_ip_address: Optional[str] = None,
+        client_user_agent: Optional[str] = None,
+        fbclid: Optional[str] = None,
+        fbc: Optional[str] = None,
+        anon_id: Optional[str] = None,
+        advertiser_id: Optional[str] = None,
+        app_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Sunucu taraflı (Server-Side) Meta App Events CAPI köprüsü:
-        - RevenueCat `INITIAL_PURCHASE` geldiğinde istemci SDK'sının (iOS ATT reddi, SKAdNetwork tek yuva kısıtlaması
-          veya ödeme sonrası uygulamanın hemen kapatılması nedeniyle) kaçırabileceği abonelik dönüşümlerini doğrudan
-          Meta Graph API `/{META_APP_ID}/activities` uç noktasına bildirir.
-        - İstemci tarafındaki `metaAppEvents.ts` ile aynı `fb_order_id` (`order_id` / `transaction_id`) anahtarını
-          gönderdiği için Meta Olay Yöneticisi çift sayım (double-counting) yapmadan tekilleştirir.
+        - RevenueCat `INITIAL_PURCHASE` veya `/api/v1/analytics/subscriber-sync` geldiğinde istemci SDK'sının
+          (iOS ATT reddi, SKAdNetwork tek yuva kısıtlaması veya ödeme sonrası uygulamanın hemen kapatılması nedeniyle)
+          kaçırabileceği abonelik dönüşümlerini doğrudan Meta Graph API `/{META_APP_ID}/activities` uç noktasına bildirir.
+        - Reklama tıklayan spesifik kullanıcıyla eşleşmesi (attribution matching & ad optimization) için mevcutsa
+          `anon_id`, `advertiser_id`, `client_ip_address`, `client_user_agent`, `fbc` / `fbclid` ve `app_user_id` iletir.
+        - İstemci tarafındaki `metaAppEvents.ts` ile aynı `fb_order_id` ve `_eventId` (`{order_id}_Subscribe`, `{order_id}_Purchase`)
+          anahtarlarını gönderdiği için Meta Olay Yöneticisi çift sayım yapmadan tekilleştirir.
         """
         if not getattr(settings, "META_CAPI_ENABLED", True):
             return {"sent": False, "reason": "capi_disabled"}
@@ -123,7 +216,7 @@ class SubscriptionService:
         if len(clean_ccy) != 3:
             clean_ccy = "TRY"
         plan_str = "yearly" if is_annual_prod else "monthly"
-        raw_order_norm = (order_id or sub_uid or f"{product_id}_{plan_str}").strip()
+        raw_order_norm = (order_id or sub_uid or f"{product_id}_{plan_str}").replace("RC_T0_", "").strip()
         if raw_order_norm.startswith("GPA."):
             raw_order_norm = raw_order_norm.split("..")[0]
         clean_order_id = raw_order_norm[:128]
@@ -140,6 +233,10 @@ class SubscriptionService:
             "is_intro_offer": 1 if (is_intro_offer or is_free_trial) else 0,
             "is_free_trial": 1 if is_free_trial else 0,
         }
+        if fbc:
+            base_event_meta["fbc"] = str(fbc).strip()[:255]
+        if fbclid:
+            base_event_meta["fbclid"] = str(fbclid).strip()[:255]
 
         custom_events: List[Dict[str, Any]] = []
         if is_free_trial or safe_price <= 0.0:
@@ -194,14 +291,26 @@ class SubscriptionService:
             "Europe/Istanbul",
         ]
 
-        form_payload = {
+        has_adv_id = bool(advertiser_id and str(advertiser_id).strip() and not str(advertiser_id).startswith("00000000"))
+        form_payload: Dict[str, str] = {
             "access_token": f"{app_id}|{client_token}",
             "event": "CUSTOM_APP_EVENTS",
-            "advertiser_tracking_enabled": "1" if is_android else "0",
+            "advertiser_tracking_enabled": "1" if (is_android or has_adv_id) else "0",
             "application_tracking_enabled": "1",
             "extinfo": json.dumps(extinfo_list),
             "custom_events": json.dumps(custom_events),
         }
+        if anon_id and str(anon_id).strip():
+            clean_anon = str(anon_id).strip()[:128]
+            form_payload["anon_id"] = clean_anon if clean_anon.startswith("XZ") else f"XZ{clean_anon}"
+        if has_adv_id:
+            form_payload["advertiser_id"] = str(advertiser_id).strip()[:128]
+        if app_user_id and str(app_user_id).strip():
+            form_payload["app_user_id"] = str(app_user_id).strip()[:128]
+        if client_ip_address and str(client_ip_address).strip() and str(client_ip_address).strip() not in ("127.0.0.1", "0.0.0.0", "localhost", "testclient"):
+            form_payload["client_ip_address"] = str(client_ip_address).strip()[:64]
+        if client_user_agent and str(client_user_agent).strip():
+            form_payload["client_user_agent"] = str(client_user_agent).strip()[:512]
 
         url = f"https://graph.facebook.com/{api_ver}/{app_id}/activities"
         encoded_data = urllib.parse.urlencode(form_payload).encode("utf-8")
@@ -619,37 +728,32 @@ class SubscriptionService:
             # Yalnızca yeni abonelik başlangıcında (`INITIAL_PURCHASE`) ve aynı abone için tek seferlik ateşlenir.
             if event_type == "INITIAL_PURCHASE" and ledger_status in ("paid_active", "intro_free_trial", "offer_code_trial"):
                 try:
-                    capi_evt_key = f"META_CAPI:INITIAL_PURCHASE:{sub_uid}"[:128]
+                    base_capi_uid = sub_uid.replace("RC_T0_", "").strip()[:100]
+                    capi_evt_key = f"META_CAPI:INITIAL_PURCHASE:{base_capi_uid}"[:128]
                     already_sent_capi = (
                         db.query(SubscriptionLifecycleEvent)
-                        .filter(SubscriptionLifecycleEvent.event_type == capi_evt_key)
+                        .filter(
+                            SubscriptionLifecycleEvent.event_type.in_(
+                                [capi_evt_key, f"META_CAPI:INITIAL_PURCHASE:{sub_uid}"[:128]]
+                            )
+                        )
                         .first()
                     )
                     if not already_sent_capi:
-                        raw_order_tx = str(
-                            event_data.get("transaction_id")
-                            or event_data.get("original_transaction_id")
-                            or sub_uid
-                        ).strip()
-                        order_tx_clean = (raw_order_tx.split("..")[0] if raw_order_tx.startswith("GPA.") else raw_order_tx)[:128]
+                        order_tx_clean = (base_capi_uid.split("..")[0] if base_capi_uid.startswith("GPA.") else base_capi_uid)[:128]
                         is_free_trial_capi = ledger_status in ("intro_free_trial", "offer_code_trial") or price_in_purchased_currency <= 0.0
                         local_amt = (
                             round(price_in_purchased_currency, 2)
                             if price_in_purchased_currency > 0.0
                             else 0.0
                         )
-                        dev_ver = None
-                        if ledger_row and ledger_row.device_uid:
-                            sig_row = (
-                                db.query(AppInstallSignal)
-                                .filter(AppInstallSignal.device_uid == ledger_row.device_uid)
-                                .order_by(AppInstallSignal.id.desc())
-                                .first()
-                            )
-                            if sig_row and sig_row.app_version:
-                                dev_ver = sig_row.app_version
+                        attr_ctx = cls.resolve_subscriber_attribution_context(
+                            db,
+                            device_uid=ledger_row.device_uid if ledger_row else None,
+                            subscriber_id=sub_uid,
+                        )
                         capi_res = cls.send_meta_server_app_events(
-                            sub_uid=sub_uid,
+                            sub_uid=base_capi_uid,
                             order_id=order_tx_clean,
                             platform_str=platform_str,
                             product_id=prod_id_resolved,
@@ -659,7 +763,14 @@ class SubscriptionService:
                             amount_local=local_amt,
                             currency_code=currency_code,
                             event_timestamp_sec=int(start_dt.timestamp()),
-                            app_version=dev_ver,
+                            app_version=attr_ctx.get("app_version"),
+                            client_ip_address=attr_ctx.get("client_ip_address"),
+                            client_user_agent=attr_ctx.get("client_user_agent"),
+                            fbclid=attr_ctx.get("fbclid"),
+                            fbc=attr_ctx.get("fbc"),
+                            anon_id=attr_ctx.get("anon_id"),
+                            advertiser_id=attr_ctx.get("advertiser_id"),
+                            app_user_id=str(app_user_id or "")[:128] or None,
                         )
                         if capi_res.get("sent"):
                             db.add(

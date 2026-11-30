@@ -60,6 +60,7 @@ import {
   initMetaSdkAndActivateApp,
   logMetaOnboardingCompleted,
   logMetaSubscriptionPurchase,
+  getMetaAttributionIdentifiers,
 } from '../features/analytics/metaAppEvents';
 
 function getSystemLocale(): string {
@@ -1369,6 +1370,7 @@ export default function MishilUnifiedWebView() {
                 transactionId: resolvedTxId,
                 fallbackDedupKey,
               });
+              const metaIds = await getMetaAttributionIdentifiers().catch(() => ({} as { anonId?: string; advertiserId?: string }));
               const purchaseMeta = JSON.stringify({
                 subscriberId: cInfo?.originalAppUserId || undefined,
                 originalAppUserId: cInfo?.originalAppUserId || undefined,
@@ -1384,6 +1386,8 @@ export default function MishilUnifiedWebView() {
                 willRenew: firstEnt ? firstEnt.willRenew !== false : true,
                 originalPurchaseDate: firstEnt?.originalPurchaseDate || undefined,
                 expirationDate: firstEnt?.expirationDate || undefined,
+                metaAnonId: metaIds.anonId || undefined,
+                metaAdvertiserId: metaIds.advertiserId || undefined,
                 isActive: true,
               });
               webviewRef.current?.injectJavaScript(`

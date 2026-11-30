@@ -416,6 +416,35 @@ export async function logMetaSubscriptionPurchase(
   }
 }
 
+export async function getMetaAttributionIdentifiers(): Promise<{
+  anonId?: string;
+  advertiserId?: string;
+}> {
+  const fb = getFbSdkModules();
+  if (!fb || !fb.AppEventsLogger) {
+    return {};
+  }
+  let anonId: string | undefined;
+  let advertiserId: string | undefined;
+  try {
+    if (typeof fb.AppEventsLogger.getAnonymousID === 'function') {
+      const rawAnon = await Promise.resolve(fb.AppEventsLogger.getAnonymousID());
+      if (typeof rawAnon === 'string' && rawAnon.trim()) {
+        anonId = rawAnon.trim();
+      }
+    }
+  } catch {}
+  try {
+    if (typeof fb.AppEventsLogger.getAdvertiserID === 'function') {
+      const rawAdv = await Promise.resolve(fb.AppEventsLogger.getAdvertiserID());
+      if (typeof rawAdv === 'string' && rawAdv.trim() && !rawAdv.trim().startsWith('00000000')) {
+        advertiserId = rawAdv.trim();
+      }
+    }
+  } catch {}
+  return { anonId, advertiserId };
+}
+
 export function __resetMetaAppEventsForTests(): void {
   isMetaInitialized = false;
   cachedTrackingGranted = false;
