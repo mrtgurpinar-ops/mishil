@@ -12205,6 +12205,7 @@ def analytics_dashboard_page(
             data-sleeping="{'1' if b_act_slp else '0'}"
             data-activity-count="{b_tot_act}"
             data-platform="{html.escape(b_plat)}"
+            data-created-date="{b_created_tr_safe}"
             data-last-epoch="{b_last_epoch}"
             data-created-epoch="{b_created_epoch}"
             style="{'background:rgba(16,185,129,0.04);' if b_is_acc_act else 'background:rgba(var(--stage-5-rgb),0.03);'}">
@@ -12223,6 +12224,7 @@ def analytics_dashboard_page(
           <td style="font-weight:800; color:#059669; font-variant-numeric:tabular-nums;" title="Aşı: {b_vax} • Atak: {b_lps}">{b_slp}{b_slp_live_dot}</td>
           <td style="font-weight:800; color:#2563EB; font-variant-numeric:tabular-nums;">{b_rtn}</td>
           <td>{b_plat_badge}</td>
+          <td style="font-variant-numeric:tabular-nums; color:var(--text-secondary); font-weight:600;">{b_created_tr_safe}</td>
           <td style="font-variant-numeric:tabular-nums; color:var(--text-secondary); font-weight:600;" title="Kayıt Tarihi: {b_created_tr_safe}">{b_last_tr_safe}</td>
         </tr>
         """
@@ -12230,7 +12232,7 @@ def analytics_dashboard_page(
     if not baby_directory_rows_html:
         baby_directory_rows_html = """
         <tr id="babyDirectoryEmptyRow">
-          <td colspan="16" style="text-align:center; color:var(--text-muted); padding:20px;">
+          <td colspan="17" style="text-align:center; color:var(--text-muted); padding:20px;">
             Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.
           </td>
         </tr>
@@ -16471,6 +16473,7 @@ def analytics_dashboard_page(
                     <th onclick="toggleBfdColumnSort('data-sleep-count', 'num')" title="Uyku kaydı sayısına göre sırala">🌙 Uyku <span class="bfd-sort-arrow" id="bfdSortArrow_data-sleep-count"></span></th>
                     <th onclick="toggleBfdColumnSort('data-routine-count', 'num')" title="Rutin kaydı sayısına göre sırala">🍼 Rutin <span class="bfd-sort-arrow" id="bfdSortArrow_data-routine-count"></span></th>
                     <th onclick="toggleBfdColumnSort('data-platform', 'text')" title="Platforma (iOS / Android) göre sırala">📱 Platform <span class="bfd-sort-arrow" id="bfdSortArrow_data-platform"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-created-epoch', 'num')" title="Kayıt tarihine göre sırala">📅 Kayıt Tarihi <span class="bfd-sort-arrow" id="bfdSortArrow_data-created-epoch"></span></th>
                     <th onclick="toggleBfdColumnSort('data-last-epoch', 'num')" title="Son görülme zamanına göre sırala">🕒 Son Görülme <span class="bfd-sort-arrow" id="bfdSortArrow_data-last-epoch">▼</span></th>
                   </tr>
                   <!-- 2. BAŞLIK SATIRI: HER SÜTUN BAŞLIĞININ ALTINDA DOĞRUDAN SÜTUN FİLTRESİ -->
@@ -16557,6 +16560,7 @@ def analytics_dashboard_page(
                         <option value="web">📱 Web</option>
                       </select>
                     </th>
+                    <th><input type="search" id="bfdColFilter_createdAt" class="bfd-col-filter" placeholder="Kayıt ara..." oninput="filterBabyFamilyDirectory()" /></th>
                     <th><input type="search" id="bfdColFilter_lastSeen" class="bfd-col-filter" placeholder="Tarih/Saat" oninput="filterBabyFamilyDirectory()" /></th>
                   </tr>
                 </thead>
@@ -16874,7 +16878,7 @@ def analytics_dashboard_page(
           if (actSel) actSel.value = 'all';
           if (srtSel) srtSel.value = 'last_active';
 
-          var colTextIds = ['bfdColFilter_babyName', 'bfdColFilter_birthDate', 'bfdColFilter_inviteCode', 'bfdColFilter_primaryUser', 'bfdColFilter_lastSeen'];
+          var colTextIds = ['bfdColFilter_babyName', 'bfdColFilter_birthDate', 'bfdColFilter_inviteCode', 'bfdColFilter_primaryUser', 'bfdColFilter_createdAt', 'bfdColFilter_lastSeen'];
           for (var i = 0; i < colTextIds.length; i++) {{
             var elT = document.getElementById(colTextIds[i]);
             if (elT) elT.value = '';
@@ -16959,6 +16963,8 @@ def analytics_dashboard_page(
           var cfRtn = (cfRtnEl && cfRtnEl.value) ? cfRtnEl.value : 'all';
           var cfPlatEl = document.getElementById('bfdColFilter_platform');
           var cfPlat = (cfPlatEl && cfPlatEl.value) ? cfPlatEl.value : 'all';
+          var cfCreatedEl = document.getElementById('bfdColFilter_createdAt');
+          var cfCreated = (cfCreatedEl && cfCreatedEl.value ? cfCreatedEl.value : '').toLocaleLowerCase('tr-TR').trim();
           var cfLastEl = document.getElementById('bfdColFilter_lastSeen');
           var cfLast = (cfLastEl && cfLastEl.value ? cfLastEl.value : '').toLocaleLowerCase('tr-TR').trim();
 
@@ -17016,11 +17022,12 @@ def analytics_dashboard_page(
             var bdateOk = (!cfBdate || (r.getAttribute('data-birth-date') || '').toLocaleLowerCase('tr-TR').indexOf(cfBdate) > -1);
             var codeOk = (!cfCode || (r.getAttribute('data-invite-code') || '').toLocaleLowerCase('tr-TR').indexOf(cfCode) > -1);
             var primOk = (!cfPrim || (r.getAttribute('data-primary-user') || '').toLocaleLowerCase('tr-TR').indexOf(cfPrim) > -1);
+            var createdOk = (!cfCreated || (r.getAttribute('data-created-date') || '').toLocaleLowerCase('tr-TR').indexOf(cfCreated) > -1);
 
             var txt = (r.textContent || '').toLocaleLowerCase('tr-TR');
             var lastOk = (!cfLast || txt.indexOf(cfLast) > -1);
             var queryOk = (!q || txt.indexOf(q) > -1);
-            var showRow = (platOk && statusOk && retOk && famOk && ex1Ok && ex2Ok && ageOk && genderOk && actOk && slpOk && rtnOk && nameOk && bdateOk && codeOk && primOk && lastOk && queryOk);
+            var showRow = (platOk && statusOk && retOk && famOk && ex1Ok && ex2Ok && ageOk && genderOk && actOk && slpOk && rtnOk && nameOk && bdateOk && codeOk && primOk && createdOk && lastOk && queryOk);
             r.style.display = showRow ? '' : 'none';
             if (showRow) visCnt += 1;
           }}
@@ -17112,7 +17119,7 @@ def analytics_dashboard_page(
           var tbody = document.getElementById('babyFamilyDirectoryTbody');
           if (!tbody || !Array.isArray(bfd.items)) return;
           if (bfd.items.length === 0) {{
-            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="16" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
+            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="17" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
             var visBadge0 = document.getElementById('bfdVisibleCountBadge');
             if (visBadge0) visBadge0.textContent = 'Gösterilen: 0 / 0';
             return;
@@ -17220,6 +17227,7 @@ def analytics_dashboard_page(
               'data-sleeping="' + (r.active_sleep_actor ? '1' : '0') + '" ' +
               'data-activity-count="' + totAct + '" ' +
               'data-platform="' + escapeHtmlJs(rPlat) + '" ' +
+              'data-created-date="' + escapeHtmlJs(r.created_at_tr || '—') + '" ' +
               'data-last-epoch="' + Number(r.last_active_epoch || 0) + '" ' +
               'data-created-epoch="' + Number(r.created_epoch || 0) + '" ' +
               'style="' + (isAccAct ? 'background:rgba(16,185,129,0.04);' : 'background:rgba(var(--stage-5-rgb),0.03);') + '">' +
@@ -17238,6 +17246,7 @@ def analytics_dashboard_page(
               '<td style="font-weight:800; color:#059669; font-variant-numeric:tabular-nums;">' + slpCntVal + liveSlpDot + '</td>' +
               '<td style="font-weight:800; color:#2563EB; font-variant-numeric:tabular-nums;">' + rtnCntVal + '</td>' +
               '<td>' + platBadge + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums; color:var(--text-secondary); font-weight:600;">' + escapeHtmlJs(r.created_at_tr || '—') + '</td>' +
               '<td style="font-variant-numeric:tabular-nums; color:var(--text-secondary); font-weight:600;" title="Kayıt Tarihi: ' + escapeHtmlJs(r.created_at_tr || '—') + '">' + escapeHtmlJs(r.last_active_tr || '—') + '</td>' +
             '</tr>';
           }}

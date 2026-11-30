@@ -2308,14 +2308,17 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdFamilyTypeSelect"' in dash_html
     assert 'id="bfdAgeBucketSelect"' in dash_html
     assert 'id="bfdSortSelect"' in dash_html
-    # v4.58.20: 16 atomik tekil sütun başlığı, sıralama (toggleBfdColumnSort) ve sütun altı filtre kontrolleri
+    # v4.58.23: 17 atomik tekil sütun başlığı (16. sütun: 📅 Kayıt Tarihi, 17. sütun: 🕒 Son Görülme), sıralama (toggleBfdColumnSort) ve sütun altı filtre kontrolleri
     assert "toggleBfdColumnSort('data-baby-name', 'text')" in dash_html
     assert "toggleBfdColumnSort('data-birth-sort', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-is-active', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-status-rank', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-days-until-purge', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-platform', 'text')" in dash_html
+    assert "toggleBfdColumnSort('data-created-epoch', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-last-epoch', 'num')" in dash_html
+    assert "📅 Kayıt Tarihi" in dash_html
+    assert 'id="bfdSortArrow_data-created-epoch"' in dash_html
     assert 'id="bfdColFilter_babyName"' in dash_html
     assert 'id="bfdColFilter_birthDate"' in dash_html
     assert 'id="bfdColFilter_ageBucket"' in dash_html
@@ -2330,7 +2333,20 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdColFilter_sleep"' in dash_html
     assert 'id="bfdColFilter_routine"' in dash_html
     assert 'id="bfdColFilter_platform"' in dash_html
+    assert 'id="bfdColFilter_createdAt"' in dash_html
     assert 'id="bfdColFilter_lastSeen"' in dash_html
+    assert 'data-created-date="' in dash_html
+    assert 'colspan="17"' in dash_html
+    import re
+    bfd_sort_row_m = re.search(r'<tr class="bfd-th-sort-row">(.*?)</tr>', dash_html, re.S)
+    assert bfd_sort_row_m is not None
+    assert bfd_sort_row_m.group(1).count("<th") == 17
+    bfd_filter_row_m = re.search(r'<tr class="bfd-th-filter-row">(.*?)</tr>', dash_html, re.S)
+    assert bfd_filter_row_m is not None
+    assert bfd_filter_row_m.group(1).count("<th") == 17
+    bfd_body_row_m = re.search(r'<tr class="baby-directory-row"[^>]*>(.*?)</tr>', dash_html, re.S)
+    assert bfd_body_row_m is not None
+    assert bfd_body_row_m.group(1).count("<td") == 17
 
 
 def test_group_b_webhook_family_vip_and_cockpit_one_click_toggle(client, db_session):
