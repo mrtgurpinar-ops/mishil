@@ -25008,6 +25008,9 @@
           var _isFreeTrial = (_pType === 'TRIAL' || String(_m.introOfferType || '').toLowerCase() === 'free_trial');
           var _isPaidIntro = !_isFreeTrial && (_pType === 'INTRO' || _pType === 'INTRODUCTORY' || String(_m.introOfferType || '').toLowerCase() === 'paid_intro');
           var _status = _m.status || (_isFreeTrial ? 'intro_free_trial' : ((_pType === 'NORMAL' || _isPaidIntro) ? 'paid_active' : (_pType === 'PROMOTIONAL' ? 'offer_code_trial' : 'paid_active')));
+          var _abTriggerVariant = (typeof _resolveAbEventPrefix === 'function' && _resolveAbEventPrefix() === 'ab_b_')
+            ? 'group_b'
+            : ((String(_m.abVariant || '').toLowerCase() === 'group_b' || _isFreeTrial) ? 'group_b' : 'group_a');
           fetch(apiBase + '/api/v1/analytics/subscriber-sync', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -25019,6 +25022,7 @@
               plan: _plan,
               status: _status,
               offer_type: _isFreeTrial ? 'free_trial_1m' : (_isPaidIntro ? 'intro_1m_discounted' : undefined),
+              ab_variant: _abTriggerVariant,
               auto_renew_enabled: _m.willRenew !== false,
               started_date: (_m.originalPurchaseDate || localStorage.getItem('mishil_vip_welcome_started_at') || new Date().toISOString()).slice(0, 10),
               maturity_or_renewal_date: _m.expirationDate ? String(_m.expirationDate).slice(0, 10) : undefined,

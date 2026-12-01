@@ -109,6 +109,7 @@ def run_safe_schema_migrations(db_engine) -> None:
         "subscriber_ledger": [
             ("rc_app_user_id", "VARCHAR(128)"),
             ("device_uid", "VARCHAR(128)"),
+            ("ab_trigger_group", "VARCHAR(32)"),
         ],
         "subscriptions": [
             ("current_period_end", "TIMESTAMP"),

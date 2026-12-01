@@ -451,6 +451,7 @@ class SubscriberLedger(Base):
     subscriber_id = Column(String(128), unique=True, index=True, nullable=False)  # Apple Subscriber ID veya Google Token Hash
     rc_app_user_id = Column(String(128), index=True, nullable=True)  # RevenueCat originalAppUserId / app_user_id köprüsü
     device_uid = Column(String(128), index=True, nullable=True)  # Doğrulanmış cihaz UID köprüsü
+    ab_trigger_group = Column(String(32), index=True, nullable=True)  # 'group_a' | 'group_b' (Paywall A/B tetikleyici)
     platform = Column(String(32), index=True, nullable=False, default="ios")
     product_id = Column(String(64), index=True, nullable=False)  # 'misil_monthly', 'misil_annual'
     plan_label = Column(String(100), nullable=False)  # 'Aylık Esnek', 'Yıllık VIP'
@@ -506,6 +507,38 @@ class StoreSyncState(Base):
     state_key = Column(String(64), unique=True, index=True, nullable=False, default="primary_store_baseline")
     snapshot_json = Column(JSON, nullable=False, default=dict)
     last_synced_at_str = Column(String(64), nullable=True)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class MetaAdDailyMetric(Base):
+    """Meta Marketing API (v21.0) günlük kampanya performans ve harcama (TRY) veri ambarı."""
+    __tablename__ = "meta_ad_daily_metrics"
+    __table_args__ = (
+        UniqueConstraint("metric_date", "campaign_id", name="uq_meta_ad_daily_date_campaign"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    metric_date = Column(String(16), index=True, nullable=False)  # 'YYYY-MM-DD' (TSİ)
+    campaign_id = Column(String(64), index=True, nullable=False)
+    campaign_name = Column(String(255), nullable=False, default="")
+    campaign_status = Column(String(32), nullable=False, default="unknown")  # ACTIVE | PAUSED | ARCHIVED | unknown
+    platform = Column(String(16), index=True, nullable=False, default="unknown")  # ios | android | mixed | unknown
+    platform_source = Column(String(32), nullable=False, default="unknown")  # promoted_object | name_fallback | unknown
+    currency = Column(String(8), nullable=False, default="TRY")
+    daily_budget_try = Column(Float, default=0.0, nullable=False)
+    spend_try = Column(Float, default=0.0, nullable=False)
+    impressions = Column(Integer, default=0, nullable=False)
+    clicks = Column(Integer, default=0, nullable=False)
+    link_clicks = Column(Integer, default=0, nullable=False)
+    installs = Column(Integer, default=0, nullable=False)
+    purchases = Column(Integer, default=0, nullable=False)
+    purchase_value_try = Column(Float, default=0.0, nullable=False)
+    complete_registrations = Column(Integer, default=0, nullable=False)
     updated_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

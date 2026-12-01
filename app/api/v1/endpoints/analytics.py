@@ -47,6 +47,7 @@ from app.db.models import (
     SubscriberLedger,
     SubscriptionLifecycleEvent,
     StoreSyncState,
+    MetaAdDailyMetric,
     User,
     Baby,
     FamilyGroup,
@@ -61,8 +62,15 @@ from app.db.models import (
     Base,
 )
 from app.core.logging import get_logger
+from app.services.meta_ads_service import (
+    DEFAULT_META_AD_ACCOUNT_ID,
+    fetch_meta_campaign_daily_metrics,
+    redact_meta_text,
+    safe_ratio as _meta_safe_ratio,
+)
 
 logger = get_logger("analytics")
+META_ADS_SYNC_STATE_KEY = "meta_ads_sync"
 
 router = APIRouter(prefix="/analytics", tags=["Kümülatif Büyüme, Mağaza API & Görsel Kurucu Kokpiti"])
 
@@ -205,8 +213,11 @@ FX_RATES_TO_TRY: Dict[str, float] = {
     "ZAR": 2.38,
 }
 
-# App Store Connect Sales & Trends ve RevenueCat V2 USD/TRY referans paritesi (149.99 ₺ ≈ $3.50, 599.99 ₺ ≈ $14.00)
-APPLE_TRENDS_USD_TRY_RATE: float = float(os.environ.get("MISIL_APPLE_USD_TRY", "42.85"))
+# App Store Connect Sales & Trends ve RevenueCat V2 USD/TRY ortak referans paritesi
+# (MISIL_APPLE_USD_TRY tanımlı değilse FX_RATES_TO_TRY["USD"] / MISIL_FX_USD_TRY ile aynı tek kaynaktan beslenir)
+APPLE_TRENDS_USD_TRY_RATE: float = float(
+    os.environ.get("MISIL_APPLE_USD_TRY", os.environ.get("MISIL_FX_USD_TRY", "42.85"))
+)
 
 
 def _convert_try_to_usd(amount_try: float) -> float:
@@ -214,8 +225,11 @@ def _convert_try_to_usd(amount_try: float) -> float:
 
 
 # Doğrulanmış App Store / Google Play katalog tarife referansı (Brüt TRY, Net Hakediş TRY)
-# Apple Small Business Program (%15 komisyon, Türkiye %20 KDV düşüldükten sonra net oran: 0.67292)
-# Google Play Abonelik Programı (%15 komisyon, Türkiye %20 KDV düşüldükten sonra net oran: 0.727)
+# - Apple TR Small Business Program (%15 komisyon): Türkiye %20 KDV + %5 DST faktörü sonrası net oran:
+#   (1 / 1.20) * 0.95 * 0.85 = 0.67292 (49.99 ₺ -> 33.64 ₺, 149.99 ₺ -> 100.93 ₺, 599.99 ₺ -> 403.75 ₺).
+#   Eski %30 komisyon dönemindeki TSV satırları (0.55417 -> 27.70 ₺ / 83.12 ₺) tarihsel olarak korunur.
+# - Google Play TR (%15 abonelik kademesi): orders/{orderId} (developerRevenueInBuyerCurrency) gerçek
+#   gözlem tabanı 0.727 (49.99 ₺ -> 36.34 ₺, 149.99 ₺ -> 109.04 ₺); gerçek API değeri varsa ham tutar önceliklidir.
 IOS_SBP_15_PROCEEDS_RATIO: float = 0.67292
 ANDROID_15_PROCEEDS_RATIO: float = 0.727
 DEFAULT_PLAN_PRICING_TRY: Dict[str, tuple] = {
@@ -2079,14 +2093,79 @@ def _reconcile_ios_ledger_and_cancellations(
         return changed
 
     # 0b) Apple TSV (SUBSCRIBER 1_3) resmi kaydı ulaştığında, o gün için açılmış geçici RC_T0_* köprü kaydını
-    # 2 aşamalı 1-e-1 eşleşmeyle (1: aynı started_date, 2: Reactivate/Downgrade converted_or_renewed_date / vade) tekilleştir
+    # 3 aşamalı güvenli 1-e-1 eşleşmeyle tekilleştir:
+    #   Aşama 0: Kalıcı kimlik (rc_app_user_id veya device_uid) eşleşmesi (±2 gün PST/TSİ toleranslı)
+    #   Aşama 1: Aynı started_date + aynı product_id + aynı ülke + aynı ücretli/deneme polaritesi (kimlik çelişkisiz)
+    #   Aşama 2: Reactivate/Downgrade (converted_or_renewed_date veya maturity_or_renewal_date + aynı ülke/polarite, kimlik çelişkisiz)
+    # Not: Apple resmi SUBSCRIBER TSV dosyası rc_app_user_id taşımadığı için Aşama 1-2 yalnızca boş kimlikli resmi
+    # satırları 1-e-1 (consumed_official_sids) eşler; iki tarafta da farklı kimlik varsa asla birleştirmez.
     official_ios_rows = [r for r in ios_rows if not str(r.subscriber_id or "").startswith("RC_T0_")]
     bridge_ios_rows = [r for r in ios_rows if str(r.subscriber_id or "").startswith("RC_T0_")]
     consumed_official_sids = set()
     bridge_dups: List[Tuple[SubscriberLedger, SubscriberLedger]] = []
-    unmatched_bridges: List[SubscriberLedger] = []
 
+    def _has_identity_conflict(br_row: SubscriberLedger, off_row: SubscriberLedger) -> bool:
+        b_rc = str(getattr(br_row, "rc_app_user_id", "") or "").strip()
+        o_rc = str(getattr(off_row, "rc_app_user_id", "") or "").strip()
+        if b_rc and o_rc and b_rc != o_rc:
+            return True
+        b_dev = str(getattr(br_row, "device_uid", "") or "").strip()
+        o_dev = str(getattr(off_row, "device_uid", "") or "").strip()
+        if b_dev and o_dev and b_dev != o_dev:
+            return True
+        return False
+
+    def _same_country_and_polarity(br_row: SubscriberLedger, off_row: SubscriberLedger) -> bool:
+        b_cc = str(getattr(br_row, "country", "") or "TR").strip().upper() or "TR"
+        o_cc = str(getattr(off_row, "country", "") or "TR").strip().upper() or "TR"
+        if b_cc != o_cc:
+            return False
+        b_paid = float(getattr(br_row, "customer_price_try", 0.0) or 0.0) > 0.0
+        o_paid = float(getattr(off_row, "customer_price_try", 0.0) or 0.0) > 0.0
+        return b_paid == o_paid
+
+    unmatched_stage0: List[SubscriberLedger] = []
     for br in bridge_ios_rows:
+        br_pid = br.product_id or "misil_monthly"
+        br_rc = str(getattr(br, "rc_app_user_id", "") or "").strip()
+        br_dev = str(getattr(br, "device_uid", "") or "").strip()
+        id_off = None
+        if br_rc or br_dev:
+            br_st_s = (br.started_date or "")[:10]
+            try:
+                br_st_d = datetime.strptime(br_st_s, "%Y-%m-%d").date() if len(br_st_s) == 10 else None
+            except Exception:
+                br_st_d = None
+            for off_r in official_ios_rows:
+                if off_r.subscriber_id in consumed_official_sids:
+                    continue
+                if (off_r.product_id or "misil_monthly") != br_pid:
+                    continue
+                if not _same_country_and_polarity(br, off_r) or _has_identity_conflict(br, off_r):
+                    continue
+                off_rc = str(getattr(off_r, "rc_app_user_id", "") or "").strip()
+                off_dev = str(getattr(off_r, "device_uid", "") or "").strip()
+                same_id = bool((br_rc and off_rc == br_rc) or (br_dev and off_dev == br_dev))
+                if not same_id:
+                    continue
+                off_st_s = (off_r.started_date or "")[:10]
+                try:
+                    off_st_d = datetime.strptime(off_st_s, "%Y-%m-%d").date() if len(off_st_s) == 10 else None
+                except Exception:
+                    off_st_d = None
+                if (br_st_d and off_st_d and abs((off_st_d - br_st_d).days) <= 2) or (
+                    br.maturity_or_renewal_date and off_r.maturity_or_renewal_date == br.maturity_or_renewal_date
+                ):
+                    id_off = off_r
+                    break
+        if id_off is not None:
+            consumed_official_sids.add(id_off.subscriber_id)
+            bridge_dups.append((br, id_off))
+        else:
+            unmatched_stage0.append(br)
+
+    unmatched_bridges: List[SubscriberLedger] = []
+    for br in unmatched_stage0:
         br_pid = br.product_id or "misil_monthly"
         br_st = br.started_date or ""
         exact_off = next(
@@ -2095,6 +2174,8 @@ def _reconcile_ios_ledger_and_cancellations(
                 if off_r.subscriber_id not in consumed_official_sids
                 and (off_r.product_id or "misil_monthly") == br_pid
                 and (off_r.started_date or "") == br_st
+                and _same_country_and_polarity(br, off_r)
+                and not _has_identity_conflict(br, off_r)
             ),
             None,
         )
@@ -2114,6 +2195,8 @@ def _reconcile_ios_ledger_and_cancellations(
                 off_r for off_r in official_ios_rows
                 if off_r.subscriber_id not in consumed_official_sids
                 and (off_r.product_id or "misil_monthly") == br_pid
+                and _same_country_and_polarity(br, off_r)
+                and not _has_identity_conflict(br, off_r)
                 and (
                     (br_st and off_r.converted_or_renewed_date == br_st)
                     or (br_conv and off_r.converted_or_renewed_date == br_conv)
@@ -2416,6 +2499,181 @@ def _reconcile_ios_ledger_and_cancellations(
                 changed = True
 
     return changed
+
+
+def sync_meta_ads_to_db(
+    db: Session,
+    *,
+    days_back: int = 10,
+    force_backfill: bool = False,
+    fetcher: Any = None,
+) -> Dict[str, Any]:
+    """
+    Meta Marketing API v21.0 günlük kampanya performans verilerini `meta_ad_daily_metrics`
+    tablosuna idempotent olarak yazar ve `StoreSyncState(state_key="meta_ads_sync")` durumunu günceller.
+    - Ağ çağrısı öncesi DB kilidi tutulmaz; kısmi hata veya token hatasında mevcut satırlar korunur.
+    - Token ve `paging.next` URL'si asla DB'ye veya dönen özet sözlüğüne yazılmaz.
+    """
+    tz_tr = timezone(timedelta(hours=3))
+    now_tr_str = datetime.now(tz_tr).strftime("%d.%m.%Y %H:%M TSİ")
+
+    existing_state = (
+        db.query(StoreSyncState)
+        .filter(StoreSyncState.state_key == META_ADS_SYNC_STATE_KEY)
+        .first()
+    )
+    prev_snap = (
+        dict(existing_state.snapshot_json)
+        if (existing_state and isinstance(existing_state.snapshot_json, dict))
+        else {}
+    )
+    prev_backfill_done = bool(prev_snap.get("backfill_completed", False))
+    should_backfill = bool(force_backfill or not prev_backfill_done)
+
+    fetch_fn = fetcher or fetch_meta_campaign_daily_metrics
+    try:
+        res = fetch_fn(
+            days_back=max(10, int(days_back or 10)),
+            is_backfill=should_backfill,
+            backfill_days=90,
+            time_budget_sec=10.0,
+        )
+    except Exception as exc:
+        err_msg = redact_meta_text(str(exc))[:180]
+        logger.warning("Meta Ads sync unexpected error: %s", err_msg)
+        res = {
+            "configured": True,
+            "connected": False,
+            "rows": [],
+            "campaigns_count": prev_snap.get("campaigns_count", 0),
+            "active_campaigns_count": prev_snap.get("active_campaigns_count", 0),
+            "account_id": prev_snap.get("account_id", DEFAULT_META_AD_ACCOUNT_ID),
+            "account_name": prev_snap.get("account_name", "Levitas"),
+            "currency": prev_snap.get("currency", "TRY"),
+            "completed_all_chunks": False,
+            "error_class": type(exc).__name__,
+            "error_code": None,
+            "error_summary": err_msg,
+        }
+
+    upserted_rows = 0
+    rows_list = res.get("rows") or []
+    if res.get("connected") and isinstance(rows_list, list) and rows_list:
+        dates_in_batch = sorted({str(r.get("metric_date") or "")[:10] for r in rows_list if r.get("metric_date")})
+        existing_map: Dict[Tuple[str, str], MetaAdDailyMetric] = {}
+        if dates_in_batch:
+            existing_db_rows = (
+                db.query(MetaAdDailyMetric)
+                .filter(MetaAdDailyMetric.metric_date.in_(dates_in_batch))
+                .all()
+            )
+            for er in existing_db_rows:
+                existing_map[(str(er.metric_date), str(er.campaign_id))] = er
+
+        for item in rows_list:
+            m_dt = str(item.get("metric_date") or "").strip()[:10]
+            cid = str(item.get("campaign_id") or "").strip()[:64]
+            if len(m_dt) != 10 or not cid:
+                continue
+            key = (m_dt, cid)
+            rec = existing_map.get(key)
+            if rec is not None:
+                rec.campaign_name = str(item.get("campaign_name") or rec.campaign_name or "")[:255]
+                rec.campaign_status = str(item.get("campaign_status") or rec.campaign_status or "unknown")[:32]
+                rec.platform = str(item.get("platform") or rec.platform or "unknown")[:16]
+                rec.platform_source = str(item.get("platform_source") or rec.platform_source or "unknown")[:32]
+                rec.currency = str(item.get("currency") or rec.currency or "TRY")[:8]
+                rec.daily_budget_try = round(float(item.get("daily_budget_try") or 0.0), 2)
+                rec.spend_try = round(float(item.get("spend_try") or 0.0), 2)
+                rec.impressions = max(0, int(item.get("impressions") or 0))
+                rec.clicks = max(0, int(item.get("clicks") or 0))
+                rec.link_clicks = max(0, int(item.get("link_clicks") or 0))
+                rec.installs = max(0, int(item.get("installs") or 0))
+                rec.purchases = max(0, int(item.get("purchases") or 0))
+                rec.purchase_value_try = round(float(item.get("purchase_value_try") or 0.0), 2)
+                rec.complete_registrations = max(0, int(item.get("complete_registrations") or 0))
+            else:
+                new_rec = MetaAdDailyMetric(
+                    metric_date=m_dt,
+                    campaign_id=cid,
+                    campaign_name=str(item.get("campaign_name") or "")[:255],
+                    campaign_status=str(item.get("campaign_status") or "unknown")[:32],
+                    platform=str(item.get("platform") or "unknown")[:16],
+                    platform_source=str(item.get("platform_source") or "unknown")[:32],
+                    currency=str(item.get("currency") or "TRY")[:8],
+                    daily_budget_try=round(float(item.get("daily_budget_try") or 0.0), 2),
+                    spend_try=round(float(item.get("spend_try") or 0.0), 2),
+                    impressions=max(0, int(item.get("impressions") or 0)),
+                    clicks=max(0, int(item.get("clicks") or 0)),
+                    link_clicks=max(0, int(item.get("link_clicks") or 0)),
+                    installs=max(0, int(item.get("installs") or 0)),
+                    purchases=max(0, int(item.get("purchases") or 0)),
+                    purchase_value_try=round(float(item.get("purchase_value_try") or 0.0), 2),
+                    complete_registrations=max(0, int(item.get("complete_registrations") or 0)),
+                )
+                db.add(new_rec)
+                existing_map[key] = new_rec
+            upserted_rows += 1
+
+    # Güncel kampanya meta bilgilerini (status + daily_budget) tüm eski satırların üstüne yazmadan
+    # hafif state snapshot'ına güvenli biçimde kaydet (token/URL içermez)
+    campaigns_meta_clean = []
+    for cm in (res.get("campaigns_meta") or []):
+        if isinstance(cm, dict) and cm.get("campaign_id"):
+            campaigns_meta_clean.append({
+                "campaign_id": str(cm["campaign_id"])[:64],
+                "campaign_name": str(cm.get("campaign_name") or "")[:255],
+                "campaign_status": str(cm.get("campaign_status") or "unknown")[:32],
+                "daily_budget_try": round(float(cm.get("daily_budget_try") or 0.0), 2),
+                "platform": str(cm.get("platform") or "unknown")[:16],
+                "platform_source": str(cm.get("platform_source") or "unknown")[:32],
+            })
+
+    completed_all = bool(res.get("connected") and res.get("completed_all_chunks"))
+    new_snap = {
+        "configured": bool(res.get("configured", False)),
+        "connected": bool(res.get("connected", False)),
+        "backfill_completed": bool(prev_backfill_done or (should_backfill and completed_all)),
+        "account_id": str(res.get("account_id") or prev_snap.get("account_id") or DEFAULT_META_AD_ACCOUNT_ID)[:32],
+        "account_name": str(res.get("account_name") or prev_snap.get("account_name") or "Levitas")[:80],
+        "currency": str(res.get("currency") or prev_snap.get("currency") or "TRY")[:8],
+        "campaigns_count": int(res.get("campaigns_count") or prev_snap.get("campaigns_count") or 0),
+        "active_campaigns_count": int(res.get("active_campaigns_count") or prev_snap.get("active_campaigns_count") or 0),
+        "campaigns_meta": campaigns_meta_clean if campaigns_meta_clean else (prev_snap.get("campaigns_meta") or []),
+        "last_synced_at": now_tr_str if completed_all else str(prev_snap.get("last_synced_at") or ""),
+        "last_attempt_at": now_tr_str,
+        "last_upserted_rows": upserted_rows,
+        "last_error_class": None if completed_all else (res.get("error_class") or prev_snap.get("last_error_class")),
+        "last_error_code": None if completed_all else (res.get("error_code") if res.get("error_code") is not None else prev_snap.get("last_error_code")),
+        "last_error_summary": None if completed_all else redact_meta_text(res.get("error_summary") or "")[:180],
+    }
+
+    if existing_state is not None:
+        existing_state.snapshot_json = new_snap
+        if completed_all:
+            existing_state.last_synced_at_str = now_tr_str
+    else:
+        db.add(
+            StoreSyncState(
+                state_key=META_ADS_SYNC_STATE_KEY,
+                snapshot_json=new_snap,
+                last_synced_at_str=now_tr_str if completed_all else None,
+            )
+        )
+    db.commit()
+    return {
+        "configured": new_snap["configured"],
+        "connected": new_snap["connected"],
+        "completed_all_chunks": completed_all,
+        "upserted_rows": upserted_rows,
+        "campaigns_count": new_snap["campaigns_count"],
+        "active_campaigns_count": new_snap["active_campaigns_count"],
+        "account_id": new_snap["account_id"],
+        "currency": new_snap["currency"],
+        "last_synced_at": new_snap["last_synced_at"],
+        "error_class": new_snap["last_error_class"],
+        "error_code": new_snap["last_error_code"],
+    }
 
 
 def sync_live_store_apis(days_back: int = 5) -> Dict[str, Any]:
@@ -3590,6 +3848,19 @@ def _sync_live_store_apis_inner(days_back: int = 5) -> Dict[str, Any]:
     except Exception as fin_sync_exc:
         logger.debug("Financial daily series & RC V2 bridge sync info: %s", fin_sync_exc)
 
+    # Adım 4: Meta Marketing API v21.0 (Levitas act_1112385351539155) Günlük Kampanya Senkronu
+    meta_ads_sync_res: Dict[str, Any] = {"configured": False, "connected": False}
+    try:
+        db_meta = SessionLocal()
+        try:
+            meta_ads_sync_res = sync_meta_ads_to_db(db_meta, days_back=max(10, int(days_back or 10)))
+            if meta_ads_sync_res.get("connected"):
+                synced_sources.append(f"Meta Marketing API v21.0 (act_{meta_ads_sync_res.get('account_id', DEFAULT_META_AD_ACCOUNT_ID)})")
+        finally:
+            db_meta.close()
+    except Exception as meta_sync_exc:
+        logger.warning("Meta Ads live sync non-fatal warning: %s", redact_meta_text(str(meta_sync_exc))[:180])
+
     # Kısa süreli kilit altında bellek içi ve DB StoreSyncState güncellemesi
     with _BASELINE_LOCK:
         if apple_connected:
@@ -3686,6 +3957,7 @@ def _sync_live_store_apis_inner(days_back: int = 5) -> Dict[str, Any]:
         "sources": _mask_sensitive_sync_value(synced_sources),
         "apple_connected": apple_connected,
         "google_connected": google_connected,
+        "meta_connected": bool(meta_ads_sync_res.get("connected")),
         "synced_at": synced_at_str,
     }
 
@@ -3905,6 +4177,9 @@ def ensure_historical_seed(db: Session) -> None:
                             db.commit()
                         if "device_uid" not in sl_cols:
                             db.execute(text("ALTER TABLE subscriber_ledger ADD COLUMN device_uid VARCHAR(128)"))
+                            db.commit()
+                        if "ab_trigger_group" not in sl_cols:
+                            db.execute(text("ALTER TABLE subscriber_ledger ADD COLUMN ab_trigger_group VARCHAR(32)"))
                             db.commit()
                 except Exception as schema_exc:
                     logger.warning("Schema migration check warning: %s", schema_exc)
@@ -6718,6 +6993,7 @@ def _build_analytics_summary(
     offer_code_cnt = 0
     intro_trial_cnt = 0
     cancelled_cnt = 0
+    expired_paid_subs_cnt = 0
     healed_trial_pricing = False
 
     plat_fin: Dict[str, Dict[str, float]] = {
@@ -6726,7 +7002,7 @@ def _build_analytics_summary(
             "paid_mrr_gross": 0.0, "paid_mrr_net": 0.0,
             "pipeline_gross": 0.0, "pipeline_net": 0.0,
             "pipeline_mrr_gross": 0.0, "pipeline_mrr_net": 0.0,
-            "paid_cnt": 0, "auto_renew_paid_cnt": 0, "non_renew_paid_cnt": 0,
+            "paid_cnt": 0, "auto_renew_paid_cnt": 0, "non_renew_paid_cnt": 0, "expired_paid_cnt": 0,
             "trial_cnt": 0, "code_cnt": 0, "cancelled_cnt": 0,
         },
         "android": {
@@ -6734,13 +7010,77 @@ def _build_analytics_summary(
             "paid_mrr_gross": 0.0, "paid_mrr_net": 0.0,
             "pipeline_gross": 0.0, "pipeline_net": 0.0,
             "pipeline_mrr_gross": 0.0, "pipeline_mrr_net": 0.0,
-            "paid_cnt": 0, "auto_renew_paid_cnt": 0, "non_renew_paid_cnt": 0,
+            "paid_cnt": 0, "auto_renew_paid_cnt": 0, "non_renew_paid_cnt": 0, "expired_paid_cnt": 0,
             "trial_cnt": 0, "code_cnt": 0, "cancelled_cnt": 0,
         },
     }
 
     renewal_by_date: Dict[str, Dict[str, Any]] = {}
     cohort_by_start_date: Dict[str, Dict[str, Any]] = {}
+
+    # A/B Paywall 1 Yıllık Tetikleyici Grup Çözümleyici Haritası (device_uid -> (variant, earliest_signal_date_str))
+    _ab_mode_state_early = _get_ab_intro_campaign_mode_state(db)
+    _ab_active_mode_early = str(_ab_mode_state_early.get("active_mode") or "group_a").strip().lower()
+    _AB_EXPERIMENT_LAUNCH_DATE = "2026-11-20"
+    _device_ab_signal_map: Dict[str, Tuple[str, str]] = {}
+    _has_any_ab_b_signal_global = False
+    _has_any_ab_a_signal_global = False
+    for _sig_ab in signals:
+        _et_ab = str(getattr(_sig_ab, "event_type", "") or "")
+        _du_ab = str(getattr(_sig_ab, "device_uid", "") or "").strip()
+        _sig_dt_obj = getattr(_sig_ab, "created_at", None)
+        if _sig_dt_obj is not None:
+            if _sig_dt_obj.tzinfo is None:
+                _sig_dt_obj = _sig_dt_obj.replace(tzinfo=timezone.utc)
+            _sig_dt_tr_str = _sig_dt_obj.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d")
+        else:
+            _sig_dt_tr_str = today_str
+        if _et_ab in ("ab_b_vip_started", "ab_b_paywall_cta", "ab_b_paywall_viewed", "ab_b_onb_cohort"):
+            _has_any_ab_b_signal_global = True
+            if _du_ab:
+                prev_entry = _device_ab_signal_map.get(_du_ab)
+                if prev_entry is None or prev_entry[0] != "group_b" or _sig_dt_tr_str < prev_entry[1]:
+                    _device_ab_signal_map[_du_ab] = ("group_b", _sig_dt_tr_str)
+        elif _et_ab in ("ab_a_vip_started", "ab_a_paywall_cta", "ab_a_paywall_viewed", "ab_a_onb_cohort"):
+            _has_any_ab_a_signal_global = True
+            if _du_ab:
+                prev_entry = _device_ab_signal_map.get(_du_ab)
+                if prev_entry is None:
+                    _device_ab_signal_map[_du_ab] = ("group_a", _sig_dt_tr_str)
+                elif prev_entry[0] == "group_a" and _sig_dt_tr_str < prev_entry[1]:
+                    _device_ab_signal_map[_du_ab] = ("group_a", _sig_dt_tr_str)
+
+    def _resolve_ab_trigger_group(ledger_row: Any, base_variant_grp: str) -> Optional[str]:
+        if base_variant_grp == "group_a_paid_intro":
+            return "group_a"
+        if base_variant_grp == "group_b_free_trial_1m":
+            return "group_b"
+        if base_variant_grp != "annual_anchor":
+            return None
+        # Deney başlangıç tarihinden (2026-11-20) önceki tarihsel yıllık kayıtlar
+        # (sütun dolu olsa veya sonradan sinyal gelse dahi) geriye dönük A/B grubuna yazılmaz
+        st_dt_str = str(getattr(ledger_row, "started_date", "") or "").strip()[:10]
+        if len(st_dt_str) != 10 or st_dt_str < _AB_EXPERIMENT_LAUNCH_DATE:
+            return None
+        # 1) Kalıcı veritabanı sütunu (subscriber-sync'ten gelen kesin tetikleyici)
+        explicit_grp = str(getattr(ledger_row, "ab_trigger_group", None) or "").strip().lower()
+        if explicit_grp in ("group_a", "group_b"):
+            return explicit_grp
+        # 2) Cihaz UID üzerinden tarih-doğrulamalı A/B Paywall sinyali eşleşmesi (sinyal satın alma gününden sonra oluşmamış olmalı)
+        row_duid = str(getattr(ledger_row, "device_uid", None) or "").strip()
+        if row_duid and row_duid in _device_ab_signal_map:
+            sig_var, sig_earliest_dt = _device_ab_signal_map[row_duid]
+            if not sig_earliest_dt or sig_earliest_dt <= st_dt_str:
+                return sig_var
+        # 3) A/B Hard Paywall dönemi (2026-11-20+) sinyalsiz 1 yıllık kayıtlar için tekil-mod deterministik tetikleyici
+        # (Her iki grupta da canlı trafik varken cihaz/tetikleyici bağı olmayan kayıtlar sahte yanlılık üretmemek için atıfsız bırakılır)
+        if _ab_active_mode_early == "group_b" and not _has_any_ab_a_signal_global:
+            return "group_b"
+        if _ab_active_mode_early == "group_a" and not _has_any_ab_b_signal_global:
+            return "group_a"
+        if _ab_active_mode_early == "ab_split_50_50" and row_duid:
+            return _assign_deterministic_ab_variant(row_duid)
+        return None
 
     for r in ledger_rows_db:
         r_plat = "android" if (r.platform or "ios").lower() == "android" else "ios"
@@ -6786,6 +7126,7 @@ def _build_analytics_summary(
         lifecycle_stage = r.status
         lifecycle_badge = "⏳ 7 Günlük Deneme"
         trial_progress_pct = 100
+        is_expired_paid_row = False
 
         if r.status == "cancelled":
             lifecycle_stage = "cancelled"
@@ -6794,23 +7135,39 @@ def _build_analytics_summary(
         elif r.status == "paid_active":
             paid_subs_cnt += 1
             pf_bucket["paid_cnt"] += 1
+            mat_dt_paid = str(r.maturity_or_renewal_date or "").strip()[:10]
+            is_expired_paid_row = bool(
+                not r.auto_renew_enabled
+                and len(mat_dt_paid) == 10
+                and mat_dt_paid < today_str
+            )
             if r.auto_renew_enabled:
                 auto_renewing_paid_subs_cnt += 1
                 pf_bucket["auto_renew_paid_cnt"] += 1
             else:
                 non_renewing_paid_subs_cnt += 1
                 pf_bucket["non_renew_paid_cnt"] += 1
-            lifecycle_stage = "paid_active"
-            if r.offer_type == "intro_1m_discounted":
+            if is_expired_paid_row:
+                expired_paid_subs_cnt += 1
+                pf_bucket["expired_paid_cnt"] += 1
+                lifecycle_stage = "expired_paid"
                 lifecycle_badge = (
-                    "🔥 Grup A • İlk Ay 49.99 ₺ (İlk Ay İndirimli Aktif)"
-                    if r.auto_renew_enabled
-                    else "🔥 Grup A • İlk Ay 49.99 ₺ • İlk Ay İndirimli (Yenileme Kapalı)"
+                    "⌛ Süresi Dolmuş Yıllık VIP (Yenileme Kapalı)"
+                    if _is_annual_product(r.product_id)
+                    else "⌛ Süresi Dolmuş Ücretli (Yenileme Kapalı)"
                 )
-            elif _is_annual_product(r.product_id):
-                lifecycle_badge = "👑 Yıllık VIP Aktif" if r.auto_renew_enabled else "👑 Yıllık VIP (Yenileme Kapalı)"
             else:
-                lifecycle_badge = "💳 Ücretli Aktif" if r.auto_renew_enabled else "💳 Ücretli Aktif (Yenileme Kapalı)"
+                lifecycle_stage = "paid_active"
+                if r.offer_type == "intro_1m_discounted":
+                    lifecycle_badge = (
+                        "🔥 Grup A • İlk Ay 49.99 ₺ (İlk Ay İndirimli Aktif)"
+                        if r.auto_renew_enabled
+                        else "🔥 Grup A • İlk Ay 49.99 ₺ • İlk Ay İndirimli (Yenileme Kapalı)"
+                    )
+                elif _is_annual_product(r.product_id):
+                    lifecycle_badge = "👑 Yıllık VIP Aktif" if r.auto_renew_enabled else "👑 Yıllık VIP (Yenileme Kapalı)"
+                else:
+                    lifecycle_badge = "💳 Ücretli Aktif" if r.auto_renew_enabled else "💳 Ücretli Aktif (Yenileme Kapalı)"
             trial_progress_pct = 100
             if r.auto_renew_enabled:
                 if r.offer_type == "intro_1m_discounted":
@@ -6973,6 +7330,26 @@ def _build_analytics_summary(
         else:
             ab_variant_grp = "standard_monthly"
 
+        is_annual_prod_row = _is_annual_product(r.product_id)
+        ab_trigger_grp = _resolve_ab_trigger_group(r, ab_variant_grp)
+        eff_ratio_pct = round((r_net / r_gross) * 100.0, 1) if (r_gross > 0 and r_net > 0) else 0.0
+        sid_str_r = str(r.subscriber_id or "")
+        if r_gross <= 0:
+            proc_src = "free_or_zero"
+            proc_src_lbl = "Ücretsiz / Deneme"
+        elif r_plat == "android":
+            proc_src = "google_play_orders_api_or_15pct"
+            proc_src_lbl = f"Google Play %{eff_ratio_pct:.1f}"
+        elif sid_str_r.startswith("RC_T0_"):
+            proc_src = "rc_t0_bridge_est_15pct"
+            proc_src_lbl = f"T-0 Tahmini %{eff_ratio_pct:.1f}"
+        elif eff_ratio_pct < 60.0:
+            proc_src = "apple_tsv_30pct"
+            proc_src_lbl = f"Apple TSV %30 ({eff_ratio_pct:.1f}%)"
+        else:
+            proc_src = "apple_tsv_15pct"
+            proc_src_lbl = f"Apple TSV %15 ({eff_ratio_pct:.1f}%)"
+
         subscriber_ledger_list.append({
             "subscriber_id": r.subscriber_id,
             "subscriber_short": f"#{r.subscriber_id[-6:]}",
@@ -6980,13 +7357,16 @@ def _build_analytics_summary(
             "device_uid": getattr(r, "device_uid", None) or "",
             "platform": r.platform,
             "product_id": r.product_id,
+            "is_annual_product": is_annual_prod_row,
             "plan_label": r.plan_label,
             "status": r.status,
+            "is_expired_paid": is_expired_paid_row,
             "lifecycle_stage": lifecycle_stage,
             "lifecycle_badge": lifecycle_badge,
             "trial_progress_pct": trial_progress_pct,
             "offer_type": r.offer_type,
             "ab_variant_group": ab_variant_grp,
+            "ab_trigger_group": ab_trigger_grp,
             "offer_code_name": r.offer_code_name or "-",
             "started_date": r.started_date or "-",
             "converted_or_renewed_date": r.converted_or_renewed_date or "-",
@@ -6994,6 +7374,9 @@ def _build_analytics_summary(
             "auto_renew_enabled": r.auto_renew_enabled,
             "customer_price_try": round(float(r.customer_price_try or 0.0), 2),
             "developer_proceeds_try": round(float(r.developer_proceeds_try or 0.0), 2),
+            "effective_proceeds_ratio_pct": eff_ratio_pct,
+            "proceeds_source": proc_src,
+            "proceeds_source_label": proc_src_lbl,
             "expected_next_price_try": round(float(r.expected_next_price_try or 0.0), 2),
             "expected_next_proceeds_try": round(float(r.expected_next_proceeds_try or 0.0), 2),
             "country": r.country,
@@ -7065,7 +7448,19 @@ def _build_analytics_summary(
     sb["apple_latest_report_date"] = apple_anchor_str
     sb["apple_report_lag_days"] = apple_lag_days
 
-    def _in_period_window(dt_val: str, plat_val: str, target_period: str) -> bool:
+    # Dün (yesterday_str) tarihinde canlı iOS RC_T0_* köprü satırı varsa (Apple TSV 2+ gün gerideyken)
+    # "Dün" penceresi gerçek takvim dünüyle (yesterday_str) hizalanır; böylece T-0 iOS satışları hem Dün hem Bugün'den düşmez
+    has_ios_yesterday_t0 = any(
+        (r.platform or "ios").lower() != "android"
+        and str(r.subscriber_id or "").startswith("RC_T0_")
+        and (
+            ((r.converted_or_renewed_date or r.started_date or "").strip()[:10] == yesterday_str)
+            or ((r.started_date or "").strip()[:10] == yesterday_str)
+        )
+        for r in ledger_rows_db
+    )
+
+    def _in_period_window(dt_val: str, plat_val: str, target_period: str, is_t0_bridge: bool = False) -> bool:
         if not dt_val or len(dt_val) < 10:
             return target_period == "all"
         d_clean = dt_val[:10]
@@ -7075,8 +7470,12 @@ def _build_analytics_summary(
         if target_period == "today":
             return d_clean == today_str
         if target_period == "yesterday":
-            # Apple Connect'te "Yesterday (Dün)" son kesinleşen tekil rapor gününü (T-1: apple_anchor_str) ifade eder
-            return (d_clean == apple_anchor_str) if is_ios_plat else (d_clean == yesterday_str)
+            if not is_ios_plat:
+                return d_clean == yesterday_str
+            if is_t0_bridge or has_ios_yesterday_t0:
+                return d_clean == yesterday_str
+            # Apple Connect'te "Yesterday (Dün)" canlı T-0 satışı yoksa son kesinleşen tekil rapor gününü (T-1: apple_anchor_str) ifade eder
+            return d_clean == apple_anchor_str
         if target_period == "7d":
             # Apple Connect Trends "Last 7 Days" son kesinleşen rapor gününden geriye 7 günü [T-7..T-1] + T-0 canlı köprüyü kapsar
             start_b = apple_7d_start_str if is_ios_plat else cutoff_7d_date
@@ -7114,6 +7513,9 @@ def _build_analytics_summary(
         n_try = 0.0
         ios_g = 0.0
         ios_n = 0.0
+        ios_t0_g = 0.0
+        ios_t0_n = 0.0
+        ios_t0_cnt = 0
         and_g = 0.0
         and_n = 0.0
         p_cnt = 0
@@ -7123,10 +7525,11 @@ def _build_analytics_summary(
         tx_items: List[str] = []
         for lr in ledger_rows_db:
             l_pl = "android" if (lr.platform or "ios").lower() == "android" else "ios"
+            is_t0_lr = l_pl == "ios" and str(lr.subscriber_id or "").startswith("RC_T0_")
             c_p_raw = float(lr.customer_price_try or 0.0)
             tx_d = (lr.converted_or_renewed_date or lr.started_date or "").strip()[:10]
             st_d = (lr.started_date or "").strip()[:10]
-            if c_p_raw > 0 and _in_period_window(tx_d, l_pl, win_key):
+            if c_p_raw > 0 and _in_period_window(tx_d, l_pl, win_key, is_t0_bridge=is_t0_lr):
                 c_p, d_p = _resolve_single_window_tx_amount(lr, win_key, l_pl)
                 g_try = round(g_try + c_p, 2)
                 n_try = round(n_try + d_p, 2)
@@ -7137,8 +7540,12 @@ def _build_analytics_summary(
                 else:
                     ios_g = round(ios_g + c_p, 2)
                     ios_n = round(ios_n + d_p, 2)
+                    if is_t0_lr:
+                        ios_t0_g = round(ios_t0_g + c_p, 2)
+                        ios_t0_n = round(ios_t0_n + d_p, 2)
+                        ios_t0_cnt += 1
                 tx_items.append(f"{tx_d}: #{lr.subscriber_id[-6:]} ({lr.plan_label} • {c_p:.2f} ₺ Brüt / {d_p:.2f} ₺ Net)")
-            if _in_period_window(st_d, l_pl, win_key):
+            if _in_period_window(st_d, l_pl, win_key, is_t0_bridge=is_t0_lr):
                 if lr.status == "intro_free_trial" and lr.auto_renew_enabled:
                     tr_cnt += 1
                 elif lr.status == "offer_code_trial":
@@ -7154,6 +7561,9 @@ def _build_analytics_summary(
             "ios_net_try": round(ios_n, 2),
             "ios_gross_usd": _convert_try_to_usd(ios_g),
             "ios_net_usd": _convert_try_to_usd(ios_n),
+            "ios_t0_bridge_count": ios_t0_cnt,
+            "ios_t0_bridge_gross_try": round(ios_t0_g, 2),
+            "ios_t0_bridge_net_try": round(ios_t0_n, 2),
             "android_gross_try": round(and_g, 2),
             "android_net_try": round(and_n, 2),
             "paid_count": p_cnt,
@@ -7177,7 +7587,10 @@ def _build_analytics_summary(
     elif period == "7d":
         period_win_label = f"Son 7 Gün (Apple Connect Trends T-1 Penceresi: {apple_7d_start_str} ➔ {apple_anchor_str} + T-0 Canlı)"
     elif period == "yesterday":
-        period_win_label = f"Dün / Apple Son Kesinleşen Rapor Günü (T-1: {apple_anchor_str} • Android: {yesterday_str})"
+        if has_ios_yesterday_t0:
+            period_win_label = f"Dün TSİ ({yesterday_str} • iOS T-0 Canlı Köprü + Android • Son Apple TSV: {apple_anchor_str})"
+        else:
+            period_win_label = f"Dün / Apple Son Kesinleşen Rapor Günü (T-1: {apple_anchor_str} • Android: {yesterday_str})"
     else:
         period_win_label = f"Bugün TSİ ({today_str} T-0 Canlı Köprü • Apple Resmi TSV 1 Gün Gecikmeli: {apple_anchor_str})"
 
@@ -7248,9 +7661,13 @@ def _build_analytics_summary(
 
     for lr in ledger_rows_db:
         l_pl_c = "android" if (lr.platform or "ios").lower() == "android" else "ios"
+        is_t0_c = l_pl_c == "ios" and str(lr.subscriber_id or "").startswith("RC_T0_")
         st_d_c = (lr.started_date or "").strip()[:10]
         tx_d_c = (lr.converted_or_renewed_date or lr.started_date or "").strip()[:10]
-        if period != "all" and not (_in_period_window(st_d_c, l_pl_c, period) or _in_period_window(tx_d_c, l_pl_c, period)):
+        if period != "all" and not (
+            _in_period_window(st_d_c, l_pl_c, period, is_t0_bridge=is_t0_c)
+            or _in_period_window(tx_d_c, l_pl_c, period, is_t0_bridge=is_t0_c)
+        ):
             continue
         cc = str(lr.country or "TR").strip().upper() or "TR"
         ca = country_agg[cc]
@@ -7263,15 +7680,20 @@ def _build_analytics_summary(
         exp_n = float(lr.expected_next_proceeds_try or 0.0)
         is_ann_lr = _is_annual_product(lr.product_id)
 
-        if lr.status == "paid_active" and c_p > 0 and _in_period_window(tx_d_c, l_pl_c, period):
+        # Muhasebe denkliği (P0-2): Geçmişte tahsilat yapmış ama sonradan iptal/süresi dolmuş satırların
+        # tahsil edilen brüt/net geliri Kart 1 ile birebir örtüşecek şekilde ülke toplamında da korunur.
+        has_realized_tx_in_win = c_p > 0 and _in_period_window(tx_d_c, l_pl_c, period, is_t0_bridge=is_t0_c)
+        if has_realized_tx_in_win:
+            ca["realized_gross_try"] = round(ca["realized_gross_try"] + c_p, 2)
+            ca["realized_net_try"] = round(ca["realized_net_try"] + d_p, 2)
+
+        if lr.status == "paid_active" and has_realized_tx_in_win:
             ca["paid_subs_count"] += 1
             ca["active_vip_count"] += 1
             if is_ann_lr:
                 ca["paid_annual_count"] += 1
             else:
                 ca["paid_monthly_count"] += 1
-            ca["realized_gross_try"] = round(ca["realized_gross_try"] + c_p, 2)
-            ca["realized_net_try"] = round(ca["realized_net_try"] + d_p, 2)
             if lr.auto_renew_enabled:
                 m_div = 12.0 if is_ann_lr else 1.0
                 mrr_base_g = exp_g if exp_g > 0 else c_p
@@ -7290,13 +7712,19 @@ def _build_analytics_summary(
         elif lr.status == "cancelled" or not lr.auto_renew_enabled:
             ca["cancelled_subs_count"] += 1
 
+    # Dönem paydası (P1-1): Seçili dönem brütü üzerinden ülke payları %100'e tamamlanır
+    period_country_denom_gross = realized_gross_try if period == "all" else float(win_selected.get("gross_try", 0.0) or 0.0)
     country_revenue_breakdown: List[Dict[str, Any]] = []
     for cc, ca in country_agg.items():
         g_t = ca["realized_gross_try"]
         n_t = ca["realized_net_try"]
         ca["realized_gross_usd"] = _convert_try_to_usd(g_t)
         ca["realized_net_usd"] = _convert_try_to_usd(n_t)
-        ca["share_of_revenue_pct"] = round((g_t / realized_gross_try) * 100.0, 1) if realized_gross_try > 0 else 0.0
+        ca["share_of_revenue_pct"] = (
+            round((g_t / period_country_denom_gross) * 100.0, 1)
+            if period_country_denom_gross > 0
+            else 0.0
+        )
         plan_parts: List[str] = []
         if ca["paid_annual_count"] > 0:
             plan_parts.append(f"{ca['paid_annual_count']} Yıllık (599.99 ₺)")
@@ -7380,6 +7808,9 @@ def _build_analytics_summary(
         "paid_subs_count": paid_subs_cnt,
         "auto_renewing_paid_subs_count": auto_renewing_paid_subs_cnt,
         "non_renewing_paid_subs_count": non_renewing_paid_subs_cnt,
+        "expired_paid_subs_count": expired_paid_subs_cnt,
+        "currently_entitled_paid_subs_count": max(0, paid_subs_cnt - expired_paid_subs_cnt),
+        "fx_usd_try_rate": APPLE_TRENDS_USD_TRY_RATE,
         "ios_proceeds_ratio_pct": round(get_dynamic_proceeds_ratio("ios") * 100.0, 1),
         "android_proceeds_ratio_pct": round(get_dynamic_proceeds_ratio("android") * 100.0, 1),
         "commission_program_badge": "🏷️ %15 Komisyon Programı Aktif (Apple SBP %15 & Google Play %15)",
@@ -7527,7 +7958,219 @@ def _build_analytics_summary(
     recent_ios_dl = max(0, apple_downloads - (r3_search + r3_ref + r3_browse + (offer_code_cnt if period == "all" else 0)))
     android_bridge_uniq = max(len([c for c in active_bridge_pool if c.os_family == "android"]), ig_android_count)
 
-    total_all_spend_usd = round(sum(float(c.spend_usd or 0.0) for c in cfg_rows), 2)
+    # ========================================================================
+    # FAZ 3B: CANLI META MARKETING API (v21.0 • TRY) GÜNLÜK & KAMPANYA AGREGASYONU
+    # (Sadece DB MetaAdDailyMetric + StoreSyncState okur; GET yolunda ağ çağrısı yapmaz)
+    # ========================================================================
+    meta_sync_state_row = (
+        db.query(StoreSyncState)
+        .filter(StoreSyncState.state_key == META_ADS_SYNC_STATE_KEY)
+        .first()
+    )
+    meta_sync_snap = (
+        dict(meta_sync_state_row.snapshot_json)
+        if (meta_sync_state_row and isinstance(meta_sync_state_row.snapshot_json, dict))
+        else {}
+    )
+    all_meta_daily_rows = db.query(MetaAdDailyMetric).all()
+    has_live_meta_api_data = len(all_meta_daily_rows) > 0
+
+    def _in_meta_period(dt_s: str, target_p: str) -> bool:
+        if not dt_s or len(dt_s) < 10:
+            return target_p == "all"
+        d_c = dt_s[:10]
+        if target_p == "all":
+            return True
+        if target_p == "today":
+            return d_c == today_str
+        if target_p == "yesterday":
+            return d_c == yesterday_str
+        if target_p == "7d":
+            return cutoff_7d_date <= d_c <= today_str
+        return True
+
+    period_meta_rows = [r for r in all_meta_daily_rows if _in_meta_period(str(r.metric_date or ""), period)]
+    meta_campaigns_meta_map: Dict[str, Dict[str, Any]] = {}
+    for cm_it in (meta_sync_snap.get("campaigns_meta") or []):
+        if isinstance(cm_it, dict) and cm_it.get("campaign_id"):
+            meta_campaigns_meta_map[str(cm_it["campaign_id"])] = cm_it
+
+    meta_live_spend_try = round(sum(float(r.spend_try or 0.0) for r in period_meta_rows), 2)
+    meta_live_spend_usd = round(meta_live_spend_try / max(1.0, APPLE_TRENDS_USD_TRY_RATE), 2) if meta_live_spend_try > 0 else 0.0
+    meta_live_impressions = sum(int(r.impressions or 0) for r in period_meta_rows)
+    meta_api_clicks = sum(int(r.clicks or 0) for r in period_meta_rows)
+    meta_live_link_clicks = sum(int(r.link_clicks or 0) for r in period_meta_rows)
+    meta_live_installs = sum(int(r.installs or 0) for r in period_meta_rows)
+    meta_live_purchases = sum(int(r.purchases or 0) for r in period_meta_rows)
+    meta_live_purchase_val_try = round(sum(float(r.purchase_value_try or 0.0) for r in period_meta_rows), 2)
+    meta_live_regs = sum(int(r.complete_registrations or 0) for r in period_meta_rows)
+
+    meta_by_platform: Dict[str, Dict[str, Any]] = {}
+    for p_k in ("ios", "android", "mixed", "unknown"):
+        p_rows = [r for r in period_meta_rows if (r.platform or "unknown").lower() == p_k]
+        p_sp = round(sum(float(r.spend_try or 0.0) for r in p_rows), 2)
+        p_imp = sum(int(r.impressions or 0) for r in p_rows)
+        p_clk = sum(int(r.clicks or 0) for r in p_rows)
+        p_lc = sum(int(r.link_clicks or 0) for r in p_rows)
+        p_ins = sum(int(r.installs or 0) for r in p_rows)
+        p_pur = sum(int(r.purchases or 0) for r in p_rows)
+        p_pv = round(sum(float(r.purchase_value_try or 0.0) for r in p_rows), 2)
+        meta_by_platform[p_k] = {
+            "spend_try": p_sp,
+            "impressions": p_imp,
+            "clicks": p_clk,
+            "link_clicks": p_lc,
+            "installs": p_ins,
+            "purchases": p_pur,
+            "purchase_value_try": p_pv,
+            "cpi_try": _meta_safe_ratio(p_sp, p_ins),
+            "cpa_try": _meta_safe_ratio(p_sp, p_pur),
+            "ctr_pct": _meta_safe_ratio(p_clk, p_imp, 100.0, 2),
+        }
+
+    camp_rollup_map: Dict[str, Dict[str, Any]] = {}
+    for r in period_meta_rows:
+        cid = str(r.campaign_id)
+        cm_live = meta_campaigns_meta_map.get(cid)
+        bucket = camp_rollup_map.get(cid)
+        if bucket is None:
+            bucket = {
+                "campaign_id": cid,
+                "campaign_name": (cm_live.get("campaign_name") if cm_live else None) or str(r.campaign_name or cid),
+                "campaign_status": (cm_live.get("campaign_status") if cm_live else None) or str(r.campaign_status or "unknown"),
+                "platform": (cm_live.get("platform") if cm_live else None) or str(r.platform or "unknown"),
+                "platform_source": (cm_live.get("platform_source") if cm_live else None) or str(r.platform_source or "unknown"),
+                "daily_budget_try": round(float((cm_live.get("daily_budget_try") if cm_live else None) or r.daily_budget_try or 0.0), 2),
+                "spend_try": 0.0,
+                "impressions": 0,
+                "clicks": 0,
+                "link_clicks": 0,
+                "installs": 0,
+                "purchases": 0,
+                "purchase_value_try": 0.0,
+                "complete_registrations": 0,
+                "days_count": 0,
+            }
+            camp_rollup_map[cid] = bucket
+        bucket["spend_try"] = round(bucket["spend_try"] + float(r.spend_try or 0.0), 2)
+        bucket["impressions"] += int(r.impressions or 0)
+        bucket["clicks"] += int(r.clicks or 0)
+        bucket["link_clicks"] += int(r.link_clicks or 0)
+        bucket["installs"] += int(r.installs or 0)
+        bucket["purchases"] += int(r.purchases or 0)
+        bucket["purchase_value_try"] = round(bucket["purchase_value_try"] + float(r.purchase_value_try or 0.0), 2)
+        bucket["complete_registrations"] += int(r.complete_registrations or 0)
+        bucket["days_count"] += 1
+
+    # Dönemde harcaması olmasa bile aktif kampanyaları tabloda göster (0 harcama ile)
+    for cid, cm_live in meta_campaigns_meta_map.items():
+        if cid not in camp_rollup_map and str(cm_live.get("campaign_status") or "").upper() == "ACTIVE":
+            camp_rollup_map[cid] = {
+                "campaign_id": cid,
+                "campaign_name": str(cm_live.get("campaign_name") or cid),
+                "campaign_status": str(cm_live.get("campaign_status") or "ACTIVE"),
+                "platform": str(cm_live.get("platform") or "unknown"),
+                "platform_source": str(cm_live.get("platform_source") or "unknown"),
+                "daily_budget_try": round(float(cm_live.get("daily_budget_try") or 0.0), 2),
+                "spend_try": 0.0,
+                "impressions": 0,
+                "clicks": 0,
+                "link_clicks": 0,
+                "installs": 0,
+                "purchases": 0,
+                "purchase_value_try": 0.0,
+                "complete_registrations": 0,
+                "days_count": 0,
+            }
+
+    meta_campaigns_list: List[Dict[str, Any]] = []
+    for c_row in camp_rollup_map.values():
+        c_row["cpi_try"] = _meta_safe_ratio(c_row["spend_try"], c_row["installs"])
+        c_row["cpa_try"] = _meta_safe_ratio(c_row["spend_try"], c_row["purchases"])
+        c_row["ctr_pct"] = _meta_safe_ratio(c_row["clicks"], c_row["impressions"], 100.0, 2)
+        c_row["link_ctr_pct"] = _meta_safe_ratio(c_row["link_clicks"], c_row["impressions"], 100.0, 2)
+        c_row["cpc_try"] = _meta_safe_ratio(c_row["spend_try"], c_row["clicks"])
+        c_row["cpm_try"] = _meta_safe_ratio(c_row["spend_try"], c_row["impressions"], 1000.0, 2)
+        c_row["meta_attributed_roas"] = _meta_safe_ratio(c_row["purchase_value_try"], c_row["spend_try"])
+        meta_campaigns_list.append(c_row)
+    meta_campaigns_list.sort(
+        key=lambda x: (0 if str(x.get("campaign_status") or "").upper() == "ACTIVE" else 1, -float(x.get("spend_try") or 0.0), x.get("campaign_name") or "")
+    )
+
+    # P0-1: Meta dönem harcamasını aynı dönemin gerçekleşen mağaza net geliriyle kıyasla (all -> kümülatif, 7d/yesterday/today -> dönem neti)
+    realized_net_try_for_meta = float(
+        (
+            financial_ledger.get("realized_net_proceeds_try", 0.0)
+            if period == "all"
+            else financial_ledger.get("period_realized_net_proceeds_try", 0.0)
+        )
+        or 0.0
+    )
+    meta_store_net_roas = _meta_safe_ratio(realized_net_try_for_meta, meta_live_spend_try)
+    meta_attr_roas = _meta_safe_ratio(meta_live_purchase_val_try, meta_live_spend_try)
+    meta_net_profit_try = round(realized_net_try_for_meta - meta_live_spend_try, 2) if meta_live_spend_try > 0 else None
+
+    meta_ads_live: Dict[str, Any] = {
+        "source": "meta_api" if has_live_meta_api_data else "manual",
+        "has_live_api_data": has_live_meta_api_data,
+        "configured": bool(meta_sync_snap.get("configured", has_live_meta_api_data)),
+        "connected": bool(meta_sync_snap.get("connected", has_live_meta_api_data)),
+        "backfill_completed": bool(meta_sync_snap.get("backfill_completed", False)),
+        "account_id": str(meta_sync_snap.get("account_id") or DEFAULT_META_AD_ACCOUNT_ID),
+        "account_name": str(meta_sync_snap.get("account_name") or "Levitas"),
+        "currency": str(meta_sync_snap.get("currency") or "TRY"),
+        "period": period,
+        "store_net_period_scope": period,
+        "store_net_revenue_used_try": round(realized_net_try_for_meta, 2),
+        "last_synced_at": str(meta_sync_snap.get("last_synced_at") or ""),
+        "last_attempt_at": str(meta_sync_snap.get("last_attempt_at") or ""),
+        "last_error_class": meta_sync_snap.get("last_error_class"),
+        "last_error_code": meta_sync_snap.get("last_error_code"),
+        "last_error_summary": redact_meta_text(meta_sync_snap.get("last_error_summary") or "") if meta_sync_snap.get("last_error_summary") else None,
+        "campaigns_count": int(meta_sync_snap.get("campaigns_count") or len(meta_campaigns_list)),
+        "active_campaigns_count": int(
+            meta_sync_snap.get("active_campaigns_count")
+            or sum(1 for c in meta_campaigns_list if str(c.get("campaign_status") or "").upper() == "ACTIVE")
+        ),
+        "total_db_rows": len(all_meta_daily_rows),
+        "period_rows": len(period_meta_rows),
+        "spend_try": meta_live_spend_try,
+        "spend_usd_equiv": meta_live_spend_usd,
+        "impressions": meta_live_impressions,
+        "clicks": meta_api_clicks,
+        "link_clicks": meta_live_link_clicks,
+        "installs": meta_live_installs,
+        "purchases": meta_live_purchases,
+        "purchase_value_try": meta_live_purchase_val_try,
+        "complete_registrations": meta_live_regs,
+        "cpi_try": _meta_safe_ratio(meta_live_spend_try, meta_live_installs),
+        "cpa_try": _meta_safe_ratio(meta_live_spend_try, meta_live_purchases),
+        "ctr_pct": _meta_safe_ratio(meta_api_clicks, meta_live_impressions, 100.0, 2),
+        "link_ctr_pct": _meta_safe_ratio(meta_live_link_clicks, meta_live_impressions, 100.0, 2),
+        "cpc_try": _meta_safe_ratio(meta_live_spend_try, meta_api_clicks),
+        "cpm_try": _meta_safe_ratio(meta_live_spend_try, meta_live_impressions, 1000.0, 2),
+        "store_net_roas": meta_store_net_roas,
+        "meta_attributed_roas": meta_attr_roas,
+        "net_profit_try_vs_meta": meta_net_profit_try,
+        "by_platform": meta_by_platform,
+        "campaigns": meta_campaigns_list,
+    }
+
+    # Öncelik kuralı: Canlı Meta API satırları varsa eski manuel Meta CampaignConfig toplam harcamaya çift eklenmez;
+    # Apple ASA USD kendi ayrı biriminde korunur.
+    if has_live_meta_api_data:
+        non_meta_manual_spend_usd = round(
+            sum(
+                float(c.spend_usd or 0.0)
+                for c in cfg_rows
+                if "meta" not in str(c.channel_key or "").lower()
+            ),
+            2,
+        )
+        total_all_spend_usd = round(non_meta_manual_spend_usd + meta_live_spend_usd, 2)
+    else:
+        total_all_spend_usd = round(sum(float(c.spend_usd or 0.0) for c in cfg_rows), 2)
+
     blended_cpi_usd = (
         round(total_all_spend_usd / total_cumulative_downloads, 2)
         if total_cumulative_downloads > 0 and total_all_spend_usd > 0
@@ -7535,7 +8178,33 @@ def _build_analytics_summary(
     )
     asa_cpi_usd = round(asa_spend_usd / r3_search, 2) if r3_search > 0 and asa_spend_usd > 0 else 0.0
     asa_cr_pct = round((r3_search / asa_clicks_val) * 100, 1) if asa_clicks_val > 0 else 0.0
-    meta_cpi_usd = round(meta_spend_usd / r3_ref, 2) if r3_ref > 0 and meta_spend_usd > 0 else None
+    meta_cpi_usd = (
+        round(meta_live_spend_usd / meta_live_installs, 2)
+        if (has_live_meta_api_data and meta_live_installs > 0 and meta_live_spend_usd > 0)
+        else (round(meta_spend_usd / r3_ref, 2) if r3_ref > 0 and meta_spend_usd > 0 else None)
+    )
+
+    aso_meta_impressions_str = f"{meta_live_impressions:,}" if has_live_meta_api_data else "-"
+    aso_meta_clicks_str = (
+        f"{meta_live_link_clicks:,} Link Tıkı • {meta_live_spend_try:,.2f} ₺ (CPI: {meta_ads_live['cpi_try']:.2f} ₺)"
+        if (has_live_meta_api_data and meta_ads_live["cpi_try"] is not None)
+        else (
+            f"{meta_live_link_clicks:,} Link Tıkı • {meta_live_spend_try:,.2f} ₺"
+            if has_live_meta_api_data
+            else f"{ig_unique_count} Profil Tıkı • {ios_att_sdk_status_badge}"
+        )
+    )
+    aso_meta_downloads_val = meta_live_installs if has_live_meta_api_data else r3_ref
+    aso_meta_cvr_val = (
+        min(100.0, round((meta_live_installs / meta_live_link_clicks) * 100, 1))
+        if (has_live_meta_api_data and meta_live_link_clicks > 0)
+        else (min(100.0, round((r3_ref / effective_unique_bridge_clicks) * 100, 1)) if effective_unique_bridge_clicks > 0 else 0.0)
+    )
+    aso_meta_vip_str = (
+        f"💳 {meta_live_purchases} Meta Satın Alma • {matched_meta_installs + matched_ig_installs} Cihaz Eşleşme"
+        if has_live_meta_api_data
+        else f"{matched_meta_installs + matched_ig_installs} Doğrulanmış Cihaz Eşleşmesi"
+    )
 
     aso_attribution_matrix = [
         {
@@ -7550,13 +8219,13 @@ def _build_analytics_summary(
         },
         {
             "channel": "📲 Sosyal Yönlendirme & Meta Reklamları",
-            "source_badge": "Instagram Profil & Meta Reklam",
-            "impressions": "-",
-            "page_views_or_clicks": f"{ig_unique_count} Profil Tıkı • {ios_att_sdk_status_badge}",
-            "downloads": r3_ref,
-            "cvr_pct": min(100.0, round((r3_ref / effective_unique_bridge_clicks) * 100, 1)) if effective_unique_bridge_clicks > 0 else 0.0,
-            "cvr_basis": "Sosyal Tık ➔ iOS İndirme",
-            "vip_attributed": f"{matched_meta_installs + matched_ig_installs} Doğrulanmış Cihaz Eşleşmesi",
+            "source_badge": "Meta Marketing API (Canlı)" if has_live_meta_api_data else "Instagram Profil & Meta Reklam",
+            "impressions": aso_meta_impressions_str,
+            "page_views_or_clicks": aso_meta_clicks_str,
+            "downloads": aso_meta_downloads_val,
+            "cvr_pct": aso_meta_cvr_val,
+            "cvr_basis": "Link Tıkı ➔ Meta Kurulum" if has_live_meta_api_data else "Sosyal Tık ➔ iOS İndirme",
+            "vip_attributed": aso_meta_vip_str,
         },
         {
             "channel": "🎟️ Promosyon Kodu (VIP Kodları)",
@@ -7819,9 +8488,10 @@ def _build_analytics_summary(
         filtered_subscriber_ledger_list = []
         for s_item in subscriber_ledger_list:
             s_plat_k = "android" if (s_item.get("platform") or "ios").lower() == "android" else "ios"
+            is_t0_k = s_plat_k == "ios" and str(s_item.get("subscriber_id") or "").startswith("RC_T0_")
             st_d_k = str(s_item.get("started_date") or "").strip()[:10]
             tx_d_k = str(s_item.get("converted_or_renewed_date") or s_item.get("started_date") or "").strip()[:10]
-            if _in_period_window(st_d_k, s_plat_k, period) or _in_period_window(tx_d_k, s_plat_k, period):
+            if _in_period_window(st_d_k, s_plat_k, period, is_t0_bridge=is_t0_k) or _in_period_window(tx_d_k, s_plat_k, period, is_t0_bridge=is_t0_k):
                 filtered_subscriber_ledger_list.append(s_item)
         subscriber_ledger_list = filtered_subscriber_ledger_list
 
@@ -7853,15 +8523,36 @@ def _build_analytics_summary(
         ab_a_vip_u = _count_distinct_signal_devices([s for s in plat_sigs if s.event_type == "ab_a_vip_started"])
         ab_b_vip_u = _count_distinct_signal_devices([s for s in plat_sigs if s.event_type == "ab_b_vip_started"])
 
-        grp_a_subs = [s for s in plat_subs if s.get("ab_variant_group") == "group_a_paid_intro"]
-        grp_b_subs = [s for s in plat_subs if s.get("ab_variant_group") == "group_b_free_trial_1m"]
+        grp_a_monthly_subs = [s for s in plat_subs if s.get("ab_variant_group") == "group_a_paid_intro"]
+        grp_a_annual_subs = [
+            s for s in plat_subs
+            if s.get("ab_variant_group") == "annual_anchor" and s.get("ab_trigger_group") == "group_a"
+        ]
+        grp_a_subs = grp_a_monthly_subs + grp_a_annual_subs
+
+        grp_b_monthly_subs = [s for s in plat_subs if s.get("ab_variant_group") == "group_b_free_trial_1m"]
+        grp_b_annual_subs = [
+            s for s in plat_subs
+            if s.get("ab_variant_group") == "annual_anchor" and s.get("ab_trigger_group") == "group_b"
+        ]
+        grp_b_subs = grp_b_monthly_subs + grp_b_annual_subs
+
         ann_subs = [s for s in plat_subs if s.get("ab_variant_group") == "annual_anchor"]
+        unattributed_ann_subs = [
+            s for s in ann_subs
+            if s.get("ab_trigger_group") not in ("group_a", "group_b")
+        ]
         legacy_7d_subs = [s for s in plat_subs if s.get("ab_variant_group") == "legacy_7d_trial"]
         code_subs = [s for s in plat_subs if s.get("ab_variant_group") == "offer_code_vip"]
         std_m_subs = [s for s in plat_subs if s.get("ab_variant_group") == "standard_monthly"]
 
         def _summarize_variant_cohort(rows: List[Dict[str, Any]], pw_u: int, cta_u: int, can_u: int, sig_vip_u: int, is_annual_v: bool = False) -> Dict[str, Any]:
             started_c = len(rows)
+            annual_started_c = sum(
+                1 for r_it in rows
+                if bool(r_it.get("is_annual_product")) or _is_annual_product(r_it.get("product_id"))
+            )
+            monthly_started_c = max(0, started_c - annual_started_c)
             active_paid_c = sum(1 for r_it in rows if r_it.get("status") == "paid_active")
             auto_renew_c = sum(
                 1 for r_it in rows
@@ -7875,14 +8566,39 @@ def _build_analytics_summary(
                 1 for r_it in rows
                 if r_it.get("status") == "cancelled" or (r_it.get("status") != "paid_active" and not bool(r_it.get("auto_renew_enabled", True)))
             )
+            hard_cancelled_c = sum(1 for r_it in rows if r_it.get("status") == "cancelled")
+            will_not_renew_c = sum(
+                1 for r_it in rows
+                if r_it.get("status") != "cancelled" and not bool(r_it.get("auto_renew_enabled", True))
+            )
+            post_purchase_cancelled_c = hard_cancelled_c + will_not_renew_c
+            ios_post_cancel_c = sum(
+                1 for r_it in rows
+                if r_it.get("platform") == "ios" and (r_it.get("status") == "cancelled" or not bool(r_it.get("auto_renew_enabled", True)))
+            )
+            and_post_cancel_c = sum(
+                1 for r_it in rows
+                if r_it.get("platform") == "android" and (r_it.get("status") == "cancelled" or not bool(r_it.get("auto_renew_enabled", True)))
+            )
+            annual_cancelled_c = sum(
+                1 for r_it in rows
+                if (bool(r_it.get("is_annual_product")) or _is_annual_product(r_it.get("product_id")))
+                and (r_it.get("status") == "cancelled" or not bool(r_it.get("auto_renew_enabled", True)))
+            )
+            annual_active_c = sum(
+                1 for r_it in rows
+                if (bool(r_it.get("is_annual_product")) or _is_annual_product(r_it.get("product_id")))
+                and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial")
+                and (r_it.get("status") == "paid_active" or bool(r_it.get("auto_renew_enabled", True)))
+            )
             active_tot_c = active_paid_c + active_trial_c
             ios_act_c = sum(1 for r_it in rows if r_it.get("platform") == "ios" and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial") and (r_it.get("status") == "paid_active" or bool(r_it.get("auto_renew_enabled", True))))
             and_act_c = sum(1 for r_it in rows if r_it.get("platform") == "android" and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial") and (r_it.get("status") == "paid_active" or bool(r_it.get("auto_renew_enabled", True))))
-            ret_pct = round(((started_c - cancelled_c) / started_c) * 100.0, 1) if started_c > 0 else 0.0
-            ch_pct = round((cancelled_c / started_c) * 100.0, 1) if started_c > 0 else 0.0
+            ret_pct = round(((started_c - post_purchase_cancelled_c) / started_c) * 100.0, 1) if started_c > 0 else 0.0
+            ch_pct = round((post_purchase_cancelled_c / started_c) * 100.0, 1) if started_c > 0 else 0.0
             day0_g = round(sum(float(r_it.get("customer_price_try") or 0.0) for r_it in rows), 2)
             day0_n = round(sum(float(r_it.get("developer_proceeds_try") or 0.0) for r_it in rows), 2)
-            day0_n_usd = round(day0_n / 34.5, 2)
+            day0_n_usd = round(day0_n / max(1.0, APPLE_TRENDS_USD_TRY_RATE), 2)
             pipe_g = round(
                 sum(
                     float(r_it.get("expected_next_price_try") or 0.0)
@@ -7899,15 +8615,16 @@ def _build_analytics_summary(
                 ),
                 2,
             )
-            div_m = 12.0 if is_annual_v else 1.0
             proj_mrr_g = 0.0
             proj_mrr_n = 0.0
             for r_it in rows:
                 if r_it.get("status") in ("paid_active", "intro_free_trial") and bool(r_it.get("auto_renew_enabled", True)):
+                    row_is_ann = bool(is_annual_v or r_it.get("is_annual_product") or _is_annual_product(r_it.get("product_id")))
+                    row_div = 12.0 if row_is_ann else 1.0
                     eg = float(r_it.get("expected_next_price_try") or r_it.get("customer_price_try") or 0.0)
                     en = float(r_it.get("expected_next_proceeds_try") or r_it.get("developer_proceeds_try") or 0.0)
-                    proj_mrr_g += (eg / div_m)
-                    proj_mrr_n += (en / div_m)
+                    proj_mrr_g += (eg / row_div)
+                    proj_mrr_n += (en / row_div)
             eff_pw = max(pw_u, cta_u, started_c)
             eff_cta = max(cta_u, started_c)
             pw_to_cta = min(100.0, round((eff_cta / eff_pw) * 100.0, 1)) if eff_pw > 0 else 0.0
@@ -7928,6 +8645,10 @@ def _build_analytics_summary(
                 "paywall_to_vip_cvr_pct": pw_to_vip,
                 "started_vip_count": started_c,
                 "started_subs_count": started_c,
+                "monthly_started_count": monthly_started_c,
+                "annual_started_count": annual_started_c,
+                "annual_active_count": annual_active_c,
+                "annual_cancelled_count": annual_cancelled_c,
                 "active_vip_count": active_tot_c,
                 "active_subs_count": active_tot_c,
                 "paid_converted_count": active_paid_c,
@@ -7935,8 +8656,13 @@ def _build_analytics_summary(
                 "trial_active_count": active_trial_c,
                 "active_trials_count": active_trial_c,
                 "auto_renewing_count": auto_renew_c,
-                "cancelled_vip_count": cancelled_c,
-                "cancelled_subs_count": cancelled_c,
+                "cancelled_vip_count": post_purchase_cancelled_c,
+                "cancelled_subs_count": post_purchase_cancelled_c,
+                "hard_cancelled_count": hard_cancelled_c,
+                "will_not_renew_count": will_not_renew_c,
+                "expired_only_cancelled_count": cancelled_c,
+                "ios_cancelled_count": ios_post_cancel_c,
+                "android_cancelled_count": and_post_cancel_c,
                 "ios_active_count": ios_act_c,
                 "android_active_count": and_act_c,
                 "retention_rate_pct": ret_pct,
@@ -7958,29 +8684,35 @@ def _build_analytics_summary(
         ga_stats = _summarize_variant_cohort(grp_a_subs, ab_a_pw_u, ab_a_cta_u, ab_a_can_u, ab_a_vip_u, is_annual_v=False)
         gb_stats = _summarize_variant_cohort(grp_b_subs, ab_b_pw_u, ab_b_cta_u, ab_b_can_u, ab_b_vip_u, is_annual_v=False)
         ann_stats = _summarize_variant_cohort(ann_subs, 0, 0, 0, 0, is_annual_v=True)
+        ann_stats["from_group_a_count"] = len(grp_a_annual_subs)
+        ann_stats["from_group_b_count"] = len(grp_b_annual_subs)
+        ann_stats["unattributed_legacy_count"] = len(unattributed_ann_subs)
+        unattr_ann_stats = _summarize_variant_cohort(unattributed_ann_subs, 0, 0, 0, 0, is_annual_v=True)
         leg_stats = _summarize_variant_cohort(legacy_7d_subs + std_m_subs, 0, 0, 0, 0, is_annual_v=False)
         code_stats = _summarize_variant_cohort(code_subs, 0, 0, 0, 0, is_annual_v=True)
         code_stats["active_vip_count"] = sum(1 for s_it in code_subs if s_it.get("status") == "offer_code_trial")
         code_stats["active_subs_count"] = code_stats["active_vip_count"]
 
+        # Sıfır çift sayım: Grup A/B'ye atfedilen 1 yıllıklar zaten ga_stats / gb_stats içinde;
+        # toplamda yalnızca atıfsız (tarihsel) 1 yıllıklar eklenir.
         tot_mrr_ab = round(
             ga_stats["projected_mrr_net_try"]
             + gb_stats["projected_mrr_net_try"]
-            + ann_stats["projected_mrr_net_try"]
+            + unattr_ann_stats["projected_mrr_net_try"]
             + leg_stats["projected_mrr_net_try"],
             2,
         )
         tot_cash_ab = round(
             ga_stats["realized_net_try"]
             + gb_stats["realized_net_try"]
-            + ann_stats["realized_net_try"]
+            + unattr_ann_stats["realized_net_try"]
             + leg_stats["realized_net_try"],
             2,
         )
         tot_act_ab = (
             ga_stats["active_vip_count"]
             + gb_stats["active_vip_count"]
-            + ann_stats["active_vip_count"]
+            + unattr_ann_stats["active_vip_count"]
             + leg_stats["active_vip_count"]
             + code_stats["active_vip_count"]
         )
@@ -8080,6 +8812,7 @@ def _build_analytics_summary(
             "group_b": gb_obj,
             "group_b_free_trial_1m": gb_obj,
             "annual_anchor": ann_obj,
+            "annual_unattributed": unattr_ann_stats,
             "legacy_7d_trial": leg_obj,
             "legacy_and_other": leg_obj,
             "offer_code_vip": code_obj,
@@ -8131,6 +8864,7 @@ def _build_analytics_summary(
         ga_d = ab_obj.get("group_a") or {}
         gb_d = ab_obj.get("group_b") or {}
         ann_d = ab_obj.get("annual_anchor") or {}
+        ann_unattr_d = ab_obj.get("annual_unattributed") or {}
         leg_d = ab_obj.get("legacy_and_other") or {}
         code_d = ab_obj.get("offer_code_vip") or {}
 
@@ -8141,46 +8875,98 @@ def _build_analytics_summary(
         led_a = int(ga_d.get("started_vip_count", 0) or 0)
         led_b = int(gb_d.get("started_vip_count", 0) or 0)
         led_ann = int(ann_d.get("started_vip_count", 0) or 0)
+        led_ann_unattr = int(ann_unattr_d.get("started_vip_count", 0) or 0)
         led_leg = int(leg_d.get("started_vip_count", 0) or 0) + int(code_d.get("started_vip_count", 0) or 0)
 
         ga_ios_d = ab_ios_obj.get("group_a") or {}
         gb_ios_d = ab_ios_obj.get("group_b") or {}
         ann_ios_d = ab_ios_obj.get("annual_anchor") or {}
+        ann_ios_unattr_d = ab_ios_obj.get("annual_unattributed") or {}
         leg_ios_d = ab_ios_obj.get("legacy_and_other") or {}
         code_ios_d = ab_ios_obj.get("offer_code_vip") or {}
         ios_a = int(ga_ios_d.get("started_vip_count", 0) or 0)
         ios_b = int(gb_ios_d.get("started_vip_count", 0) or 0)
         ios_ann = int(ann_ios_d.get("started_vip_count", 0) or 0)
+        ios_ann_unattr = int(ann_ios_unattr_d.get("started_vip_count", 0) or 0)
         ios_leg = int(leg_ios_d.get("started_vip_count", 0) or 0) + int(code_ios_d.get("started_vip_count", 0) or 0)
-        ios_tot = ios_a + ios_b + ios_ann + ios_leg
+        ios_tot = ios_a + ios_b + ios_ann_unattr + ios_leg
+
+        ios_a_ann = int(ga_ios_d.get("annual_started_count", 0) or 0)
+        ios_b_ann = int(gb_ios_d.get("annual_started_count", 0) or 0)
+        ios_a_can = int(ga_ios_d.get("cancelled_vip_count", 0) or 0)
+        ios_b_can = int(gb_ios_d.get("cancelled_vip_count", 0) or 0)
+        ios_unattr_can = int(ann_ios_unattr_d.get("cancelled_vip_count", 0) or 0)
+        ios_leg_can = int(leg_ios_d.get("cancelled_vip_count", 0) or 0) + int(code_ios_d.get("cancelled_vip_count", 0) or 0)
+        ios_tot_can = ios_a_can + ios_b_can + ios_unattr_can + ios_leg_can
 
         ga_and_d = ab_and_obj.get("group_a") or {}
         gb_and_d = ab_and_obj.get("group_b") or {}
         ann_and_d = ab_and_obj.get("annual_anchor") or {}
+        ann_and_unattr_d = ab_and_obj.get("annual_unattributed") or {}
         leg_and_d = ab_and_obj.get("legacy_and_other") or {}
         code_and_d = ab_and_obj.get("offer_code_vip") or {}
         and_a = int(ga_and_d.get("started_vip_count", 0) or 0)
         and_b = int(gb_and_d.get("started_vip_count", 0) or 0)
         and_ann = int(ann_and_d.get("started_vip_count", 0) or 0)
+        and_ann_unattr = int(ann_and_unattr_d.get("started_vip_count", 0) or 0)
         and_leg = int(leg_and_d.get("started_vip_count", 0) or 0) + int(code_and_d.get("started_vip_count", 0) or 0)
-        and_tot = and_a + and_b + and_ann + and_leg
+        and_tot = and_a + and_b + and_ann_unattr + and_leg
+
+        and_a_ann = int(ga_and_d.get("annual_started_count", 0) or 0)
+        and_b_ann = int(gb_and_d.get("annual_started_count", 0) or 0)
+        and_a_can = int(ga_and_d.get("cancelled_vip_count", 0) or 0)
+        and_b_can = int(gb_and_d.get("cancelled_vip_count", 0) or 0)
+        and_unattr_can = int(ann_and_unattr_d.get("cancelled_vip_count", 0) or 0)
+        and_leg_can = int(leg_and_d.get("cancelled_vip_count", 0) or 0) + int(code_and_d.get("cancelled_vip_count", 0) or 0)
+        and_tot_can = and_a_can + and_b_can + and_unattr_can + and_leg_can
 
         if plat_key == "ios":
             row_ios_a, row_ios_b, row_ios_tot = ios_a, ios_b, ios_tot
             row_and_a, row_and_b, row_and_tot = 0, 0, 0
-            eff_a, eff_b, eff_ann, led_leg, eff_tot = ios_a, ios_b, ios_ann, ios_leg, ios_tot
+            eff_a, eff_b, eff_ann, eff_ann_unattr, led_leg, eff_tot = ios_a, ios_b, ios_ann, ios_ann_unattr, ios_leg, ios_tot
+            eff_a_ann, eff_b_ann = ios_a_ann, ios_b_ann
+            eff_can_a, eff_can_b = ios_a_can, ios_b_can
+            eff_can_ios, eff_can_and = ios_tot_can, 0
+            eff_can_tot = ios_tot_can
+            eff_can_hard = int(ga_ios_d.get("hard_cancelled_count", 0) or 0) + int(gb_ios_d.get("hard_cancelled_count", 0) or 0) + int(ann_ios_unattr_d.get("hard_cancelled_count", 0) or 0) + int(leg_ios_d.get("hard_cancelled_count", 0) or 0) + int(code_ios_d.get("hard_cancelled_count", 0) or 0)
+            eff_can_wnr = max(0, eff_can_tot - eff_can_hard)
+            eff_can_ann = int(ann_ios_d.get("cancelled_vip_count", 0) or 0)
         elif plat_key == "android":
             row_ios_a, row_ios_b, row_ios_tot = 0, 0, 0
             row_and_a, row_and_b, row_and_tot = and_a, and_b, and_tot
-            eff_a, eff_b, eff_ann, led_leg, eff_tot = and_a, and_b, and_ann, and_leg, and_tot
+            eff_a, eff_b, eff_ann, eff_ann_unattr, led_leg, eff_tot = and_a, and_b, and_ann, and_ann_unattr, and_leg, and_tot
+            eff_a_ann, eff_b_ann = and_a_ann, and_b_ann
+            eff_can_a, eff_can_b = and_a_can, and_b_can
+            eff_can_ios, eff_can_and = 0, and_tot_can
+            eff_can_tot = and_tot_can
+            eff_can_hard = int(ga_and_d.get("hard_cancelled_count", 0) or 0) + int(gb_and_d.get("hard_cancelled_count", 0) or 0) + int(ann_and_unattr_d.get("hard_cancelled_count", 0) or 0) + int(leg_and_d.get("hard_cancelled_count", 0) or 0) + int(code_and_d.get("hard_cancelled_count", 0) or 0)
+            eff_can_wnr = max(0, eff_can_tot - eff_can_hard)
+            eff_can_ann = int(ann_and_d.get("cancelled_vip_count", 0) or 0)
         else:
             row_ios_a, row_ios_b, row_ios_tot = ios_a, ios_b, ios_tot
             row_and_a, row_and_b, row_and_tot = and_a, and_b, and_tot
             eff_a = ios_a + and_a
             eff_b = ios_b + and_b
             eff_ann = ios_ann + and_ann
+            eff_ann_unattr = ios_ann_unattr + and_ann_unattr
             led_leg = ios_leg + and_leg
             eff_tot = ios_tot + and_tot
+            eff_a_ann = ios_a_ann + and_a_ann
+            eff_b_ann = ios_b_ann + and_b_ann
+            eff_can_a = ios_a_can + and_a_can
+            eff_can_b = ios_b_can + and_b_can
+            eff_can_ios = ios_tot_can
+            eff_can_and = and_tot_can
+            eff_can_tot = ios_tot_can + and_tot_can
+            eff_can_hard = (
+                int(ga_d.get("hard_cancelled_count", 0) or 0)
+                + int(gb_d.get("hard_cancelled_count", 0) or 0)
+                + int(ann_unattr_d.get("hard_cancelled_count", 0) or 0)
+                + int(leg_d.get("hard_cancelled_count", 0) or 0)
+                + int(code_d.get("hard_cancelled_count", 0) or 0)
+            )
+            eff_can_wnr = max(0, eff_can_tot - eff_can_hard)
+            eff_can_ann = int(ann_d.get("cancelled_vip_count", 0) or 0)
 
         st_base = int(onb_obj.get("start_base_devices", 0) or 0)
         st9_devs = int(onb_obj.get("step9_reached_devices", 0) or 0)
@@ -8201,10 +8987,26 @@ def _build_analytics_summary(
             if pw_views > 0
             else None
         )
+        cancel_of_purch_pct = (
+            min(100.0, round((eff_can_tot / eff_tot) * 100.0, 1))
+            if eff_tot > 0
+            else None
+        )
+        retained_after_purch_cnt = max(0, eff_tot - eff_can_tot)
+        retained_after_purch_pct = (
+            min(100.0, round((retained_after_purch_cnt / eff_tot) * 100.0, 1))
+            if eff_tot > 0
+            else None
+        )
 
         onb_obj["ab_a_purchases_count"] = eff_a
         onb_obj["ab_b_purchases_count"] = eff_b
+        onb_obj["ab_a_annual_purchases_count"] = eff_a_ann
+        onb_obj["ab_b_annual_purchases_count"] = eff_b_ann
+        onb_obj["ab_a_monthly_purchases_count"] = max(0, eff_a - eff_a_ann)
+        onb_obj["ab_b_monthly_purchases_count"] = max(0, eff_b - eff_b_ann)
         onb_obj["annual_purchases_count"] = eff_ann
+        onb_obj["annual_unattributed_purchases_count"] = eff_ann_unattr
         onb_obj["legacy_or_code_purchases_count"] = led_leg
         onb_obj["total_purchases_count"] = eff_tot
         onb_obj["ios_purchases_count"] = row_ios_tot
@@ -8217,10 +9019,24 @@ def _build_analytics_summary(
         onb_obj["step0_to_purchase_cvr_pct"] = step0_to_purch_pct
         onb_obj["step9_to_purchase_dropoff_count"] = step9_drop_cnt
         onb_obj["step9_to_purchase_dropoff_pct"] = step9_drop_pct
+        onb_obj["cancelled_after_purchase_count"] = eff_can_tot
+        onb_obj["cancelled_after_purchase_hard_count"] = eff_can_hard
+        onb_obj["cancelled_after_purchase_will_not_renew_count"] = eff_can_wnr
+        onb_obj["cancelled_after_purchase_ios_count"] = eff_can_ios
+        onb_obj["cancelled_after_purchase_android_count"] = eff_can_and
+        onb_obj["cancelled_after_purchase_ab_a_count"] = eff_can_a
+        onb_obj["cancelled_after_purchase_ab_b_count"] = eff_can_b
+        onb_obj["cancelled_after_purchase_annual_count"] = eff_can_ann
+        onb_obj["cancelled_of_purchase_pct"] = cancel_of_purch_pct
+        onb_obj["retained_after_purchase_count"] = retained_after_purch_cnt
+        onb_obj["retained_after_purchase_pct"] = retained_after_purch_pct
         onb_obj["purchase_summary"] = {
             "group_a_purchases": eff_a,
+            "group_a_annual_purchases": eff_a_ann,
             "group_b_purchases": eff_b,
+            "group_b_annual_purchases": eff_b_ann,
             "annual_purchases": eff_ann,
+            "annual_unattributed_purchases": eff_ann_unattr,
             "legacy_or_code_purchases": led_leg,
             "total_purchases": eff_tot,
             "ios_total_purchases": row_ios_tot,
@@ -8233,6 +9049,16 @@ def _build_analytics_summary(
             "step0_to_purchase_cvr_pct": step0_to_purch_pct,
             "dropoff_from_paywall_count": step9_drop_cnt,
             "dropoff_from_paywall_pct": step9_drop_pct,
+            "cancelled_after_purchase_count": eff_can_tot,
+            "cancelled_after_purchase_hard_count": eff_can_hard,
+            "cancelled_after_purchase_will_not_renew_count": eff_can_wnr,
+            "cancelled_after_purchase_ios_count": eff_can_ios,
+            "cancelled_after_purchase_android_count": eff_can_and,
+            "cancelled_after_purchase_ab_a_count": eff_can_a,
+            "cancelled_after_purchase_ab_b_count": eff_can_b,
+            "cancelled_of_purchase_pct": cancel_of_purch_pct,
+            "retained_after_purchase_count": retained_after_purch_cnt,
+            "retained_after_purchase_pct": retained_after_purch_pct,
         }
 
         ab_cohorts_map = onb_obj.get("ab_cohorts")
@@ -8242,24 +9068,45 @@ def _build_analytics_summary(
                 if not isinstance(c_onb, dict):
                     continue
                 if c_key == "group_a":
-                    c_eff_a, c_eff_b, c_eff_ann, c_eff_leg = eff_a, 0, 0, 0
+                    c_eff_a, c_eff_b, c_eff_ann, c_eff_leg = eff_a, 0, eff_a_ann, 0
                     c_eff_tot = eff_a
                     c_ios_a, c_ios_b, c_ios_tot = row_ios_a, 0, row_ios_a
                     c_and_a, c_and_b, c_and_tot = row_and_a, 0, row_and_a
                     c_pw_views = max(int(c_onb.get("step9_reached_devices", 0) or 0), int(c_onb.get("ab_a_paywall_viewed_unique_devices", 0) or 0))
+                    c_can_tot = eff_can_a
+                    c_can_ios = ios_a_can if plat_key in ("all", "ios") else 0
+                    c_can_and = and_a_can if plat_key in ("all", "android") else 0
+                    c_can_hard = int(ga_d.get("hard_cancelled_count", 0) or 0)
+                    c_can_wnr = max(0, c_can_tot - c_can_hard)
+                    c_can_ann = int(ga_d.get("annual_cancelled_count", 0) or 0)
+                    c_can_a, c_can_b = eff_can_a, 0
                 else:
-                    c_eff_a, c_eff_b, c_eff_ann, c_eff_leg = 0, eff_b, 0, 0
+                    c_eff_a, c_eff_b, c_eff_ann, c_eff_leg = 0, eff_b, eff_b_ann, 0
                     c_eff_tot = eff_b
                     c_ios_a, c_ios_b, c_ios_tot = 0, row_ios_b, row_ios_b
                     c_and_a, c_and_b, c_and_tot = 0, row_and_b, row_and_b
                     c_pw_views = max(int(c_onb.get("step9_reached_devices", 0) or 0), int(c_onb.get("ab_b_paywall_viewed_unique_devices", 0) or 0))
+                    c_can_tot = eff_can_b
+                    c_can_ios = ios_b_can if plat_key in ("all", "ios") else 0
+                    c_can_and = and_b_can if plat_key in ("all", "android") else 0
+                    c_can_hard = int(gb_d.get("hard_cancelled_count", 0) or 0)
+                    c_can_wnr = max(0, c_can_tot - c_can_hard)
+                    c_can_ann = int(gb_d.get("annual_cancelled_count", 0) or 0)
+                    c_can_a, c_can_b = 0, eff_can_b
                 c_st_base = int(c_onb.get("start_base_devices", 0) or 0)
                 c_step9_cvr = min(100.0, round((c_eff_tot / c_pw_views) * 100.0, 1)) if c_pw_views > 0 else None
                 c_step0_cvr = min(100.0, round((c_eff_tot / c_st_base) * 100.0, 1)) if c_st_base > 0 else None
                 c_drop_cnt = max(0, c_pw_views - c_eff_tot) if c_pw_views > 0 else 0
                 c_drop_pct = max(0.0, round(((c_pw_views - c_eff_tot) / c_pw_views) * 100.0, 1)) if c_pw_views > 0 else None
+                c_can_pct = min(100.0, round((c_can_tot / c_eff_tot) * 100.0, 1)) if c_eff_tot > 0 else None
+                c_ret_cnt = max(0, c_eff_tot - c_can_tot)
+                c_ret_pct = min(100.0, round((c_ret_cnt / c_eff_tot) * 100.0, 1)) if c_eff_tot > 0 else None
                 c_onb["ab_a_purchases_count"] = c_eff_a
                 c_onb["ab_b_purchases_count"] = c_eff_b
+                c_onb["ab_a_annual_purchases_count"] = eff_a_ann if c_key == "group_a" else 0
+                c_onb["ab_b_annual_purchases_count"] = eff_b_ann if c_key == "group_b" else 0
+                c_onb["ab_a_monthly_purchases_count"] = max(0, eff_a - eff_a_ann) if c_key == "group_a" else 0
+                c_onb["ab_b_monthly_purchases_count"] = max(0, eff_b - eff_b_ann) if c_key == "group_b" else 0
                 c_onb["annual_purchases_count"] = c_eff_ann
                 c_onb["legacy_or_code_purchases_count"] = c_eff_leg
                 c_onb["total_purchases_count"] = c_eff_tot
@@ -8273,6 +9120,17 @@ def _build_analytics_summary(
                 c_onb["step0_to_purchase_cvr_pct"] = c_step0_cvr
                 c_onb["step9_to_purchase_dropoff_count"] = c_drop_cnt
                 c_onb["step9_to_purchase_dropoff_pct"] = c_drop_pct
+                c_onb["cancelled_after_purchase_count"] = c_can_tot
+                c_onb["cancelled_after_purchase_hard_count"] = c_can_hard
+                c_onb["cancelled_after_purchase_will_not_renew_count"] = c_can_wnr
+                c_onb["cancelled_after_purchase_ios_count"] = c_can_ios
+                c_onb["cancelled_after_purchase_android_count"] = c_can_and
+                c_onb["cancelled_after_purchase_ab_a_count"] = c_can_a
+                c_onb["cancelled_after_purchase_ab_b_count"] = c_can_b
+                c_onb["cancelled_after_purchase_annual_count"] = c_can_ann
+                c_onb["cancelled_of_purchase_pct"] = c_can_pct
+                c_onb["retained_after_purchase_count"] = c_ret_cnt
+                c_onb["retained_after_purchase_pct"] = c_ret_pct
             ab_cohorts_map["all"] = {
                 k: v for k, v in onb_obj.items() if k != "ab_cohorts"
             }
@@ -8890,6 +9748,23 @@ def _build_analytics_summary(
             "badge": f"🤖 {google_play_downloads} Android Kurulum • {and_active_cnt} Aktif VIP",
             "detail": f"{len(gp_catalog)} Aktif Paket • {direct_android_play_or_meta_installs} Play/Meta + {matched_android_bio_installs} Profil • {android_reviews_cnt} Yorum",
         },
+        {
+            "id": "meta_marketing_api",
+            "label": f"📲 Meta Marketing API (v21.0 • act_{meta_ads_live['account_id']})",
+            "status": "realtime" if (meta_ads_live["connected"] and not meta_ads_live["last_error_class"]) else ("reconciling" if meta_ads_live["has_live_api_data"] else "delayed"),
+            "badge": (
+                f"🟢 Canlı • {meta_ads_live['active_campaigns_count']} Aktif Kampanya • {meta_ads_live['spend_try']:,.2f} ₺"
+                if (meta_ads_live["connected"] and not meta_ads_live["last_error_class"])
+                else (
+                    f"⚠️ Son Senkron: {meta_ads_live['last_synced_at'] or 'Eski Veri'} ({meta_ads_live['last_error_class']})"
+                    if meta_ads_live["has_live_api_data"]
+                    else ("⚙️ META_ACCESS_TOKEN Bekleniyor" if not meta_ads_live["configured"] else f"⚠️ Bağlantı Hatası ({meta_ads_live['last_error_class'] or 'API'})")
+                )
+            ),
+            "detail": (
+                f"Son Senkron: {meta_ads_live['last_synced_at'] or 'Henüz Senkronlanmadı'} • {meta_ads_live['total_db_rows']} Gün×Kampanya Satırı • {meta_ads_live['campaigns_count']} Kampanya • Para Birimi: {meta_ads_live['currency']}"
+            ),
+        },
     ]
 
     data_governance_matrix = [
@@ -8958,6 +9833,17 @@ def _build_analytics_summary(
             "latency_class": "🏛️ 6 Saatlik Periyodik",
             "last_sync": f"{len(gp_catalog)} Paket • {len(all_reviews)} Yorum ({ios_reviews_cnt} iOS + {android_reviews_cnt} Play)",
             "consistency_rule": "Tarihsiz Android kurulumları aktif iOS günlerine sentetik olarak dağıtılmaz; gerçek sinyal/kayıt gününde gösterilir.",
+        },
+        {
+            "id": "gov_meta_marketing_api",
+            "domain": "7. Meta Marketing API (v21.0) Reklam Harcaması, Kurulum & ROAS",
+            "metrics": "Kampanya Bazlı Günlük Harcama (₺ TRY), Gösterim, Tıklama, Link Tıkı, Kanonik Kurulum (CPI) & Satın Alma (CPA)",
+            "ssot_table": "meta_ad_daily_metrics + store_sync_states (meta_ads_sync)",
+            "update_method": "Meta Graph API v21.0 (Authorization: Bearer • /campaigns + /insights level=campaign time_increment=1)",
+            "frequency": "6 Saatte Bir Tekil-Uçuş Arka Plan Senkronu + Manuel Tetikleme (Son 10G Attribution Overlap)",
+            "latency_class": "⚡ T-0 / 6 Saatlik Periyodik (TSİ)",
+            "last_sync": f"Son Senkron: {meta_ads_live['last_synced_at'] or 'Bekleniyor'} ({meta_ads_live['active_campaigns_count']} Aktif / {meta_ads_live['campaigns_count']} Kampanya)",
+            "consistency_rule": "Meta aksiyonları kanonik tekil öncelikle sayılır (çift sayım yok). TRY ana birimdir; Apple ASA USD ile karıştırılmaz.",
         },
     ]
 
@@ -9158,19 +10044,30 @@ def _build_analytics_summary(
             "projected_cpi_usd": round(asa_cpt_bid_usd / (asa_cr_pct / 100.0), 2) if asa_cr_pct > 0 and asa_cpt_bid_usd > 0 else 0.0,
         },
         "meta_ads": {
+            "source": meta_ads_live["source"],
+            "has_live_api_data": meta_ads_live["has_live_api_data"],
             "route": "/ios",
             "raw_hits": len(meta_raw),
             "human_hits": len(meta_human),
             "unique_clicks": meta_live_clicks,
+            "bridge_unique_clicks": meta_live_clicks,
             "bot_probes": len(meta_bots),
             "ios_clicks": len(meta_ios),
             "android_clicks": len(meta_android),
             "android_leak_pct": meta_android_leak_pct,
-            "installs": r3_ref,
+            "installs": meta_live_installs if has_live_meta_api_data else r3_ref,
             "cr_pct": round((r3_ref / meta_live_clicks) * 100, 1) if meta_live_clicks > 0 else 0.0,
-            "spend_usd": meta_spend_usd,
+            "spend_usd": meta_live_spend_usd if has_live_meta_api_data else meta_spend_usd,
+            "spend_try": meta_live_spend_try,
             "cpi_usd": meta_cpi_usd,
+            "cpi_try": meta_ads_live["cpi_try"],
+            "cpa_try": meta_ads_live["cpa_try"],
+            "impressions": meta_live_impressions,
+            "clicks": meta_api_clicks,
+            "link_clicks": meta_live_link_clicks,
+            "purchases": meta_live_purchases,
         },
+        "meta_ads_live": meta_ads_live,
         "instagram_bio": {
             "route": "/download",
             "is_sole_active_bridge": True,
@@ -9443,6 +10340,7 @@ class ClientSubscriberSyncPayload(BaseModel):
     device_type: Optional[str] = Field(default=None, max_length=64)
     meta_anon_id: Optional[str] = Field(default=None, max_length=128)
     meta_advertiser_id: Optional[str] = Field(default=None, max_length=128)
+    ab_variant: Optional[str] = Field(default=None, max_length=32)
 
 
 def verify_google_play_subscription_token(purchase_token: str) -> Optional[Dict[str, Any]]:
@@ -9751,6 +10649,15 @@ def sync_client_subscriber_ledger(
                 "ledger_status": existing.status,
             }
 
+    raw_ab_var = str(payload.ab_variant or "").strip().lower()
+    norm_ab_trigger: Optional[str] = None
+    if raw_ab_var in ("group_b", "ab_b", "free_trial", "free_trial_1m", "b"):
+        norm_ab_trigger = "group_b"
+    elif raw_ab_var in ("group_a", "ab_a", "paid_intro", "intro_1m_discounted", "a"):
+        norm_ab_trigger = "group_a"
+    if start_dt_str and len(start_dt_str) == 10 and start_dt_str < "2026-11-20":
+        norm_ab_trigger = None
+
     if existing:
         existing.platform = plat
         existing.product_id = prod_id
@@ -9764,6 +10671,8 @@ def sync_client_subscriber_ledger(
             existing.rc_app_user_id = raw_rc_uid
         if verified_dev_uid:
             existing.device_uid = verified_dev_uid
+        if norm_ab_trigger and not getattr(existing, "ab_trigger_group", None):
+            existing.ab_trigger_group = norm_ab_trigger
         if c_gross > 0:
             existing.customer_price_try = c_gross
             existing.developer_proceeds_try = c_net
@@ -9783,6 +10692,7 @@ def sync_client_subscriber_ledger(
                 subscriber_id=clean_sid,
                 rc_app_user_id=raw_rc_uid if (verified_rc_v2 or verified_gp_token) else None,
                 device_uid=verified_dev_uid,
+                ab_trigger_group=norm_ab_trigger,
                 platform=plat,
                 product_id=prod_id,
                 plan_label=plan_lbl,
@@ -11331,6 +12241,21 @@ def export_onboarding_funnel_csv(
         sanitize_csv_cell(onb.get("step9_to_purchase_dropoff_pct", "")),
         sanitize_csv_cell(onb.get("step0_to_purchase_cvr_pct", "")),
     ])
+    if int(onb.get("cancelled_after_purchase_count", 0) or 0) > 0:
+        writer.writerow([
+            "IPTAL",
+            "Satın Alma Sonrası İptal (İptal / Oto-Yenileme Kapalı)",
+            "subscriber_ledger (cancelled + auto_renew=False)",
+            sanitize_csv_cell(onb.get("cancelled_after_purchase_count", 0)),
+            sanitize_csv_cell(onb.get("cancelled_after_purchase_ios_count", 0)),
+            sanitize_csv_cell(onb.get("cancelled_after_purchase_android_count", 0)),
+            sanitize_csv_cell(onb.get("cancelled_after_purchase_ab_a_count", 0)),
+            sanitize_csv_cell(onb.get("cancelled_after_purchase_ab_b_count", 0)),
+            sanitize_csv_cell(onb.get("cancelled_of_purchase_pct", "")),
+            sanitize_csv_cell(onb.get("retained_after_purchase_count", 0)),
+            sanitize_csv_cell(onb.get("retained_after_purchase_pct", "")),
+            sanitize_csv_cell(onb.get("cancelled_of_purchase_pct", "")),
+        ])
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -12477,7 +13402,11 @@ def analytics_dashboard_page(
     for idx_sub, sl in enumerate(sub_ledger, start=1):
         lc_stage = sl.get("lifecycle_stage", sl["status"])
         lc_prog = int(sl.get("trial_progress_pct", 50) or 50)
-        if sl["status"] == "paid_active":
+        if lc_stage == "expired_paid" or sl.get("is_expired_paid"):
+            paid_lbl_html = html.escape(str(sl.get("lifecycle_badge") or "⌛ Süresi Dolmuş Ücretli (Yenileme Kapalı)"))
+            st_badge = f'<span class="badge" style="background:rgba(148,163,184,0.18); color:var(--text-secondary);">{paid_lbl_html}</span>'
+            bar_color = "#94A3B8"
+        elif sl["status"] == "paid_active":
             paid_lbl_html = html.escape(str(sl.get("lifecycle_badge") or "💳 Ücretli Aktif"))
             st_badge = f'<span class="badge" style="background:rgba(16,185,129,0.15); color:#059669;">{paid_lbl_html}</span>'
             bar_color = "#10B981"
@@ -12499,8 +13428,15 @@ def analytics_dashboard_page(
             if sl["auto_renew_enabled"]
             else '<span style="color:#DC2626; font-weight:700;">✖ İptal</span>'
         )
+        proc_src_lbl_esc = html.escape(str(sl.get("proceeds_source_label") or ""))
+        eff_ratio_v = float(sl.get("effective_proceeds_ratio_pct", 0.0) or 0.0)
+        ratio_pill = (
+            f" <span style='font-size:10.5px; color:var(--text-muted);' title='{proc_src_lbl_esc}'>• %{eff_ratio_v:.1f}</span>"
+            if eff_ratio_v > 0
+            else ""
+        )
         paid_str = (
-            f"<strong style='color:#059669;'>{sl['customer_price_try']:.2f} ₺</strong> <span style='color:var(--text-muted);'>(Net {sl['developer_proceeds_try']:.2f} ₺)</span>"
+            f"<strong style='color:#059669;'>{sl['customer_price_try']:.2f} ₺</strong> <span style='color:var(--text-muted);' title='{proc_src_lbl_esc}'>(Net {sl['developer_proceeds_try']:.2f} ₺{ratio_pill})</span>"
             if sl["customer_price_try"] > 0
             else "<span style='color:var(--text-muted);'>0.00 ₺ (Deneme / Kod)</span>"
         )
@@ -12703,7 +13639,10 @@ def analytics_dashboard_page(
 
     onb_purch_a = int(onb_f.get("ab_a_purchases_count", onb_f.get("ab_a_vip_started_unique_devices", 0)) or 0)
     onb_purch_b = int(onb_f.get("ab_b_purchases_count", onb_f.get("ab_b_vip_started_unique_devices", 0)) or 0)
+    onb_purch_a_ann = int(onb_f.get("ab_a_annual_purchases_count", 0) or 0)
+    onb_purch_b_ann = int(onb_f.get("ab_b_annual_purchases_count", 0) or 0)
     onb_purch_ann = int(onb_f.get("annual_purchases_count", 0) or 0)
+    onb_purch_ann_unattr = int(onb_f.get("annual_unattributed_purchases_count", 0) or 0)
     onb_purch_leg = int(onb_f.get("legacy_or_code_purchases_count", 0) or 0)
     onb_purch_tot = int(onb_f.get("total_purchases_count", onb_f.get("vip_started_unique_devices", 0)) or 0)
     onb_purch_ios = int(onb_f.get("ios_purchases_count", 0) or 0)
@@ -12716,6 +13655,19 @@ def analytics_dashboard_page(
     onb_step0_to_purch_pct = onb_f.get("step0_to_purchase_cvr_pct")
     onb_step9_drop_cnt = int(onb_f.get("step9_to_purchase_dropoff_count", 0) or 0)
     onb_step9_drop_pct = onb_f.get("step9_to_purchase_dropoff_pct")
+    onb_cancel_tot = int(onb_f.get("cancelled_after_purchase_count", 0) or 0)
+    onb_cancel_hard = int(onb_f.get("cancelled_after_purchase_hard_count", 0) or 0)
+    onb_cancel_wnr = int(onb_f.get("cancelled_after_purchase_will_not_renew_count", 0) or 0)
+    onb_cancel_ios = int(onb_f.get("cancelled_after_purchase_ios_count", 0) or 0)
+    onb_cancel_and = int(onb_f.get("cancelled_after_purchase_android_count", 0) or 0)
+    onb_cancel_a = int(onb_f.get("cancelled_after_purchase_ab_a_count", 0) or 0)
+    onb_cancel_b = int(onb_f.get("cancelled_after_purchase_ab_b_count", 0) or 0)
+    onb_cancel_ann = int(onb_f.get("cancelled_after_purchase_annual_count", 0) or 0)
+    onb_cancel_pct = onb_f.get("cancelled_of_purchase_pct")
+    onb_retained_cnt = int(onb_f.get("retained_after_purchase_count", 0) or 0)
+    onb_retained_pct = onb_f.get("retained_after_purchase_pct")
+    onb_a_ann_txt = f" (👑{onb_purch_a_ann} Yıllık dahil)" if onb_purch_a_ann > 0 else ""
+    onb_b_ann_txt = f" (👑{onb_purch_b_ann} Yıllık dahil)" if onb_purch_b_ann > 0 else ""
     onb_ann_badge_suffix = f" • 👑Yıllık: {onb_purch_ann}" if onb_purch_ann > 0 else ""
     onb_purchases_badge_str = f"💳 Satın Alma: {onb_purch_tot} (🔥A: {onb_purch_a} • 🎁B: {onb_purch_b}{onb_ann_badge_suffix})"
 
@@ -12798,21 +13750,21 @@ def analytics_dashboard_page(
     p_bar_w = max(0.0, min(100.0, float(onb_step0_to_purch_pct or 0.0)))
     p_cum_lbl = f"%{onb_step0_to_purch_pct}" if onb_step0_to_purch_pct is not None else "—"
     p_ann_chip_html = (
-        f" <span class='badge' style='background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px; padding:2px 6px;'>👑 Yıllık: {onb_purch_ann}</span>"
+        f" <span class='badge' style='background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px; padding:2px 6px;'>👑 1 Yıllık: {onb_purch_ann} (A:{onb_purch_a_ann}/B:{onb_purch_b_ann})</span>"
         if onb_purch_ann > 0
         else ""
     )
     p_leg_chip_html = (
-        f" <span class='badge badge-meta' style='font-size:10.5px; padding:2px 6px;'>⏳/🎟️ Diğer: {onb_purch_leg}</span>"
-        if onb_purch_leg > 0
+        f" <span class='badge badge-meta' style='font-size:10.5px; padding:2px 6px;'>⏳/🎟️ Diğer: {onb_purch_leg + onb_purch_ann_unattr}</span>"
+        if (onb_purch_leg + onb_purch_ann_unattr) > 0
         else ""
     )
     onb_rows_html += f"""
         <tr class="onb-purchase-summary-row" id="onbPurchaseSummaryRow" style="background:rgba(16,185,129,0.08); border-top:2px solid rgba(16,185,129,0.32);">
           <td style="font-weight:800; color:#059669; white-space:nowrap;">
             💳 Satın Alma / VIP Başlatma
-            <span class="badge" style="background:rgba(217,119,6,0.16); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 Grup A: {onb_purch_a}</span>
-            <span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:2px;">🎁 Grup B: {onb_purch_b}</span>{p_ann_chip_html}{p_leg_chip_html}
+            <span class="badge" style="background:rgba(217,119,6,0.16); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 Grup A: {onb_purch_a}{onb_a_ann_txt}</span>
+            <span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:2px;">🎁 Grup B: {onb_purch_b}{onb_b_ann_txt}</span>{p_ann_chip_html}{p_leg_chip_html}
           </td>
           <td style="font-weight:800; color:#059669; font-variant-numeric:tabular-nums; white-space:nowrap;">
             {onb_purch_tot} <span style="font-size:11.5px; color:var(--text-secondary); font-weight:700;">(🔥A:{onb_purch_a} • 🎁B:{onb_purch_b})</span>
@@ -12832,6 +13784,45 @@ def analytics_dashboard_page(
           </td>
         </tr>
     """
+    if onb_cancel_tot > 0:
+        c_bar_w = max(0.0, min(100.0, float(onb_cancel_pct or 0.0)))
+        c_pct_lbl = f"%{onb_cancel_pct}" if onb_cancel_pct is not None else "—"
+        c_ret_lbl = f"%{onb_retained_pct}" if onb_retained_pct is not None else "—"
+        c_detail_chip = (
+            f" <span class='badge' style='background:rgba(200,100,70,0.16); color:#C86446; font-size:10.5px; padding:2px 6px;'>Kesin: {onb_cancel_hard} • Dönem Sonu: {onb_cancel_wnr}</span>"
+            if (onb_cancel_hard > 0 and onb_cancel_wnr > 0)
+            else ""
+        )
+        c_ann_chip = (
+            f" <span class='badge' style='background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px; padding:2px 6px;'>👑 Yıllık İptal: {onb_cancel_ann}</span>"
+            if onb_cancel_ann > 0
+            else ""
+        )
+        onb_rows_html += f"""
+        <tr class="onb-cancel-summary-row" id="onbPostPurchaseCancelRow" style="background:rgba(200,100,70,0.08); border-top:1px dashed rgba(200,100,70,0.38);">
+          <td style="font-weight:800; color:#C86446; white-space:nowrap;">
+            🚫 Satın Alma Sonrası İptal
+            <span class="badge" style="background:rgba(217,119,6,0.14); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 A İptal: {onb_cancel_a}</span>
+            <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:2px;">🎁 B İptal: {onb_cancel_b}</span>{c_ann_chip}{c_detail_chip}
+          </td>
+          <td style="font-weight:800; color:#C86446; font-variant-numeric:tabular-nums; white-space:nowrap;">
+            {onb_cancel_tot} İptal <span style="font-size:11.5px; color:var(--text-secondary); font-weight:700;">(🔥A:{onb_cancel_a} • 🎁B:{onb_cancel_b})</span>
+          </td>
+          <td style="font-size:12px; white-space:nowrap;">
+            🍏 <strong>{onb_cancel_ios}</strong> • 🤖 <strong>{onb_cancel_and}</strong>
+          </td>
+          <td style="font-variant-numeric:tabular-nums;"><strong style="color:#C86446;">-%{onb_cancel_pct if onb_cancel_pct is not None else 0}</strong></td>
+          <td style="font-variant-numeric:tabular-nums;"><span style="color:#059669; font-weight:700;">🟢 Kalan: {onb_retained_cnt} ({c_ret_lbl})</span></td>
+          <td style="min-width:150px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <div style="flex:1; height:8px; background:rgba(148,163,184,0.18); border-radius:999px; overflow:hidden;">
+                <div style="width:{c_bar_w}%; height:100%; background:#C86446; border-radius:999px;"></div>
+              </div>
+              <span style="font-size:12px; font-weight:800; color:#C86446; min-width:48px; text-align:right;">{c_pct_lbl}</span>
+            </div>
+          </td>
+        </tr>
+        """
 
     paid_countries_cnt = int(fl.get("paid_countries_count", 0) or 0)
     vip_countries_cnt = int(fl.get("vip_countries_count", 0) or 0)
@@ -13009,52 +14000,195 @@ def analytics_dashboard_page(
     ab_a_badge_lbl = ("⏸️ Pasif (Grup B Aktif)" if ab_active_mode_key == "group_b" else ("paid_intro (%100 Aktif)" if ab_b_is_paused else "paid_intro (%50)"))
     ab_b_badge_lbl = ("🟢 free_trial (30G ₺0 Aktif)" if ab_active_mode_key == "group_b" else ("⏸️ Pasif (Meta Purchase Koruması)" if ab_b_is_paused else "free_trial (%50)"))
 
-    # Reklam Harcaması, ROAS, Net Kâr & 500 Anne VIP Kod Özeti Kartı
+    # Reklam Harcaması, ROAS, Net Kâr & 500 Anne VIP Kod Özeti Kartı (Canlı Meta Marketing API TRY + Ayrı Apple ASA USD)
+    meta_live = s.get("meta_ads_live") or {}
+    meta_api_active = bool(meta_live.get("has_live_api_data"))
+    meta_spend_try_val = float(meta_live.get("spend_try", 0.0) or 0.0)
+    meta_spend_usd_eq = float(meta_live.get("spend_usd_equiv", 0.0) or 0.0)
+    meta_live_inst = int(meta_live.get("installs", 0) or 0)
+    meta_live_purch = int(meta_live.get("purchases", 0) or 0)
+    meta_live_imp = int(meta_live.get("impressions", 0) or 0)
+    meta_live_clk = int(meta_live.get("clicks", 0) or 0)
+    meta_live_lclk = int(meta_live.get("link_clicks", 0) or 0)
+    meta_live_cpi_try = meta_live.get("cpi_try")
+    meta_live_cpa_try = meta_live.get("cpa_try")
+    meta_live_ctr = meta_live.get("ctr_pct")
+    meta_store_roas = meta_live.get("store_net_roas")
+    meta_attr_roas = meta_live.get("meta_attributed_roas")
+    meta_net_profit_try = meta_live.get("net_profit_try_vs_meta")
+    meta_plat_map = meta_live.get("by_platform") or {}
+    meta_ios_p = meta_plat_map.get("ios") or {}
+    meta_and_p = meta_plat_map.get("android") or {}
+    meta_camps = meta_live.get("campaigns") or []
+
     tot_spend_usd = float(s.get("total_all_spend_usd", 0.0) or 0.0)
     meta_spend_val = float(meta.get("spend_usd", 0.0) or 0.0)
     asa_spend_val = float((s.get("asa_metrics") or {}).get("spend_usd", 0.0) or 0.0)
     blended_cpi_val = float(s.get("blended_cpi_usd", 0.0) or 0.0)
-    realized_net_usd_val = float(fl.get("realized_net_proceeds_usd", 0.0) or 0.0)
-    realized_net_try_val = float(fl.get("realized_net_proceeds_try", 0.0) or 0.0)
+    realized_net_usd_val = float(
+        (fl.get("realized_net_proceeds_usd", 0.0) if clean_period == "all" else fl.get("period_realized_net_proceeds_usd", 0.0))
+        or 0.0
+    )
+    realized_net_try_val = float(
+        (fl.get("realized_net_proceeds_try", 0.0) if clean_period == "all" else fl.get("period_realized_net_proceeds_try", 0.0))
+        or 0.0
+    )
     projected_mrr_usd_val = float(fl.get("projected_total_mrr_net_usd", 0.0) or 0.0)
-    if tot_spend_usd > 0:
+    projected_mrr_try_val = float(fl.get("projected_total_mrr_net_try", 0.0) or 0.0)
+    roas_period_lbl_short = html.escape(str(s.get("period_label") or "Tüm Zamanlar"))
+
+    if meta_api_active and meta_spend_try_val > 0 and meta_store_roas is not None:
+        np_sign = "+" if (meta_net_profit_try or 0.0) >= 0 else ""
+        roas_badge_txt = f"📈 Mağaza Net / Meta ROAS ({roas_period_lbl_short}): {meta_store_roas}x • Net Fark: {np_sign}{float(meta_net_profit_try or 0.0):,.2f} ₺"
+        roas_badge_col = "#059669" if (meta_net_profit_try or 0.0) >= 0 else "#D97706"
+    elif meta_api_active:
+        roas_badge_txt = f"🟢 Meta API Canlı • Bu Dönem Harcama: 0,00 ₺"
+        roas_badge_col = "#059669"
+    elif tot_spend_usd > 0:
         roas_mult = round(realized_net_usd_val / tot_spend_usd, 2)
         net_profit_usd = round(realized_net_usd_val - tot_spend_usd, 2)
         roas_badge_txt = f"📈 ROAS: {roas_mult}x • Net: {'+' if net_profit_usd >= 0 else ''}${net_profit_usd:.2f}"
         roas_badge_col = "#059669" if net_profit_usd >= 0 else "#D97706"
     else:
-        roas_badge_txt = "⚙️ Reklam Harcaması Girilmedi ($0.00)"
+        roas_badge_txt = "⚙️ Reklam Harcaması Bekleniyor"
         roas_badge_col = "var(--text-secondary)"
 
-    ad_spend_roas_card_html = f"""
-          <div class="bento-card tab2-sec tab2-sec-overview" id="adSpendRoasConfigCard" style="margin-bottom:14px;">
-            <div class="section-head">
-              <span>🎯 Reklam Harcaması, ROAS &amp; VIP Kod Özeti</span>
-              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                <span class="badge" id="roasStatusBadge" style="background:rgba(16,185,129,0.14); color:{roas_badge_col};">{roas_badge_txt}</span>
-                <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED;">🎟️ Aktif Kodlu VIP: {offer_code_subs} ({html.escape(offer_code_name)})</span>
-                <button type="button" class="collapse-btn" id="btnToggleCampaignConfig" onclick="toggleDetailWrap('campaignConfigFormWrap', 'btnToggleCampaignConfig')">⚙️ Harcama Güncelle ▼</button>
+    meta_sync_badge_html = ""
+    if meta_api_active:
+        meta_err_cls = meta_live.get("last_error_class")
+        meta_ls = html.escape(str(meta_live.get("last_synced_at") or "Güncel"))
+        if meta_err_cls:
+            meta_sync_badge_html = f'<span class="badge" id="metaApiSyncBadge" style="background:rgba(217,119,6,0.15); color:#D97706;">⚠️ Meta Son Senkron: {meta_ls} ({html.escape(str(meta_err_cls))})</span>'
+        else:
+            meta_sync_badge_html = f'<span class="badge" id="metaApiSyncBadge" style="background:rgba(37,99,235,0.14); color:#2563EB;">📲 Meta Canlı ({int(meta_live.get("active_campaigns_count", 0) or 0)} Aktif • {meta_ls})</span>'
+
+    meta_cpi_disp = f"{meta_live_cpi_try:.2f} ₺" if meta_live_cpi_try is not None else "—"
+    meta_cpa_disp = f"{meta_live_cpa_try:.2f} ₺" if meta_live_cpa_try is not None else "—"
+    meta_ctr_disp = f"%{meta_live_ctr:.2f}" if meta_live_ctr is not None else "—"
+    meta_ios_cpi_disp = f"{meta_ios_p['cpi_try']:.2f} ₺" if meta_ios_p.get("cpi_try") is not None else "—"
+    meta_and_cpi_disp = f"{meta_and_p['cpi_try']:.2f} ₺" if meta_and_p.get("cpi_try") is not None else "—"
+
+    meta_campaigns_rows_html = ""
+    for mc in meta_camps:
+        mc_name = html.escape(str(mc.get("campaign_name") or mc.get("campaign_id") or "-"))
+        mc_status = str(mc.get("campaign_status") or "unknown").upper()
+        mc_st_badge = (
+            '<span class="badge" style="background:rgba(16,185,129,0.15); color:#059669;">🟢 Aktif</span>'
+            if mc_status == "ACTIVE"
+            else (
+                '<span class="badge" style="background:rgba(148,163,184,0.16); color:var(--text-secondary);">⏸️ Duraklatıldı</span>'
+                if mc_status == "PAUSED"
+                else f'<span class="badge badge-meta">{html.escape(mc_status)}</span>'
+            )
+        )
+        mc_plat = str(mc.get("platform") or "unknown").lower()
+        mc_plat_lbl = "🍏 iOS" if mc_plat == "ios" else ("🤖 Android" if mc_plat == "android" else ("🌐 Karma" if mc_plat == "mixed" else "❓ Belirsiz"))
+        mc_bud = float(mc.get("daily_budget_try") or 0.0)
+        mc_bud_str = f"{mc_bud:,.2f} ₺/gün" if mc_bud > 0 else "—"
+        mc_sp = float(mc.get("spend_try") or 0.0)
+        mc_imp = int(mc.get("impressions") or 0)
+        mc_clk = int(mc.get("clicks") or 0)
+        mc_ctr = f"%{mc['ctr_pct']:.2f}" if mc.get("ctr_pct") is not None else "—"
+        mc_ins = int(mc.get("installs") or 0)
+        mc_cpi = f"{mc['cpi_try']:.2f} ₺" if mc.get("cpi_try") is not None else "—"
+        mc_pur = int(mc.get("purchases") or 0)
+        mc_cpa = f"{mc['cpa_try']:.2f} ₺" if mc.get("cpa_try") is not None else "—"
+        meta_campaigns_rows_html += f"""
+                  <tr>
+                    <td style="font-weight:700; color:var(--text-primary); min-width:210px;">{mc_name}</td>
+                    <td style="white-space:nowrap;">{mc_plat_lbl}</td>
+                    <td style="white-space:nowrap;">{mc_st_badge}</td>
+                    <td style="font-variant-numeric:tabular-nums; white-space:nowrap;">{mc_bud_str}</td>
+                    <td style="font-weight:800; color:#D97706; font-variant-numeric:tabular-nums; white-space:nowrap;">{mc_sp:,.2f} ₺</td>
+                    <td style="font-variant-numeric:tabular-nums; white-space:nowrap;">{mc_imp:,}</td>
+                    <td style="font-variant-numeric:tabular-nums; white-space:nowrap;">{mc_clk:,} <span style="color:var(--text-muted); font-size:11px;">({mc_ctr})</span></td>
+                    <td style="font-variant-numeric:tabular-nums; white-space:nowrap;"><strong>{mc_ins}</strong> <span style="color:var(--text-muted); font-size:11px;">({mc_cpi})</span></td>
+                    <td style="font-variant-numeric:tabular-nums; white-space:nowrap;"><strong>{mc_pur}</strong> <span style="color:var(--text-muted); font-size:11px;">({mc_cpa})</span></td>
+                  </tr>
+        """
+
+    if not meta_campaigns_rows_html:
+        meta_campaigns_rows_html = '<tr><td colspan="9" style="text-align:center; color:var(--text-muted); padding:14px;">Bu dönem için henüz Meta kampanya verisi yok. Üst bardaki 🔄 Senkronla butonuyla Meta Marketing API verilerini çekebilirsiniz.</td></tr>'
+
+    meta_campaigns_toggle_btn = (
+        f'<button type="button" class="collapse-btn" id="btnToggleMetaCampaigns" onclick="toggleDetailWrap(\'metaCampaignsTableWrap\', \'btnToggleMetaCampaigns\')">📊 Meta Kampanyaları ({len(meta_camps)}) ▼</button>'
+        if meta_api_active
+        else ""
+    )
+
+    if meta_api_active:
+        meta_chips_block_html = f"""
+            <div class="kpi-micro-meta" id="metaAdsLiveSummaryChips" style="margin-bottom:6px;">
+              <span class="kpi-micro-chip" style="font-weight:700;">📲 Meta Harcama: {meta_spend_try_val:,.2f} ₺ (~${meta_spend_usd_eq:.2f})</span>
+              <span class="kpi-micro-chip">📥 Meta Kurulum: {meta_live_inst} (CPI: {meta_cpi_disp})</span>
+              <span class="kpi-micro-chip">💳 Meta Atıflı Satın Alma: {meta_live_purch} (CPA: {meta_cpa_disp})</span>
+              <span class="kpi-micro-chip">👆 Tık: {meta_live_clk:,} • Link: {meta_live_lclk:,} (CTR: {meta_ctr_disp})</span>
+              <span class="kpi-micro-chip">🍏 iOS Meta: {float(meta_ios_p.get('spend_try', 0.0) or 0.0):,.2f} ₺ ({int(meta_ios_p.get('installs', 0) or 0)} kur. • CPI {meta_ios_cpi_disp})</span>
+              <span class="kpi-micro-chip">🤖 Android Meta: {float(meta_and_p.get('spend_try', 0.0) or 0.0):,.2f} ₺ ({int(meta_and_p.get('installs', 0) or 0)} kur. • CPI {meta_and_cpi_disp})</span>
+              <span class="kpi-micro-chip">🔍 Apple ASA: ${asa_spend_val:.2f}</span>
+              <span class="kpi-micro-chip">💰 Mağaza Net Gelir: {realized_net_try_val:,.2f} ₺</span>
+              <span class="kpi-micro-chip">🚀 Aylık Net MRR: {projected_mrr_try_val:,.2f} ₺/Ay</span>
+            </div>
+            <div class="table-wrap" id="metaCampaignsTableWrap" style="display:none; margin-top:10px; padding-top:10px; border-top:1px solid var(--border-subtle);">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Kampanya (act_{html.escape(str(meta_live.get('account_id', DEFAULT_META_AD_ACCOUNT_ID)))})</th>
+                    <th>Platform</th>
+                    <th>Durum</th>
+                    <th>Günlük Bütçe</th>
+                    <th>Harcama (₺)</th>
+                    <th>Gösterim</th>
+                    <th>Tık (CTR)</th>
+                    <th>Kurulum (CPI)</th>
+                    <th>Meta Satın Alma (CPA)</th>
+                  </tr>
+                </thead>
+                <tbody id="metaCampaignsTbody">
+                  {meta_campaigns_rows_html}
+                </tbody>
+              </table>
+              <div style="font-size:11px; color:var(--text-muted); margin-top:6px;">
+                ℹ️ Meta harcamaları resmi hesap para birimi <strong>TRY (₺ • Europe/Istanbul)</strong> üzerinden tekil kanonik aksiyonlarla (çift sayım korumalı) çekilir. Meta atıflı satın almalar ile mağaza/RevenueCat net geliri ayrı kaynaklardır; Apple ASA harcaması USD ($) olarak ayrı tutulur.
               </div>
             </div>
-            <div class="kpi-micro-meta" style="margin-bottom:4px;">
+        """
+    else:
+        meta_chips_block_html = f"""
+            <div class="kpi-micro-meta" id="metaAdsLiveSummaryChips" style="margin-bottom:4px;">
               <span class="kpi-micro-chip">📲 Meta Harcama: ${meta_spend_val:.2f}</span>
               <span class="kpi-micro-chip">🔍 Apple ASA: ${asa_spend_val:.2f}</span>
               <span class="kpi-micro-chip">💵 Toplam Harcama: ${tot_spend_usd:.2f} (CPI: ${blended_cpi_val:.2f})</span>
               <span class="kpi-micro-chip">💰 Tahsil Edilen Net: {realized_net_try_val:.2f} ₺ (${realized_net_usd_val:.2f})</span>
               <span class="kpi-micro-chip">🚀 Aylık Net MRR: ${projected_mrr_usd_val:.2f}/Ay</span>
             </div>
+        """
+
+    ad_spend_roas_card_html = f"""
+          <div class="bento-card tab2-sec tab2-sec-overview" id="adSpendRoasConfigCard" style="margin-bottom:14px;">
+            <div class="section-head">
+              <span>🎯 Reklam Harcaması, ROAS &amp; VIP Kod Özeti</span>
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                {meta_sync_badge_html}
+                <span class="badge" id="roasStatusBadge" style="background:rgba(16,185,129,0.14); color:{roas_badge_col};">{roas_badge_txt}</span>
+                <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED;">🎟️ Aktif Kodlu VIP: {offer_code_subs} ({html.escape(offer_code_name)})</span>
+                {meta_campaigns_toggle_btn}
+                <button type="button" class="collapse-btn" id="btnToggleCampaignConfig" onclick="toggleDetailWrap('campaignConfigFormWrap', 'btnToggleCampaignConfig')">⚙️ ASA / Manuel Harcama ▼</button>
+              </div>
+            </div>
+            {meta_chips_block_html}
             <div id="campaignConfigFormWrap" style="display:none; margin-top:10px; padding-top:10px; border-top:1px solid var(--border-subtle);">
               <form method="POST" action="/api/v1/analytics/campaign-config" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(135px, 1fr)); gap:8px; align-items:end;">
                 <div>
                   <label style="display:block; font-size:11px; font-weight:700; color:var(--text-secondary); margin-bottom:4px;">Kanal</label>
                   <select name="channel_key" style="width:100%; padding:7px 9px; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); font-size:12px;">
-                    <option value="meta_ads">📲 Meta Ads (iOS + Android)</option>
-                    <option value="asa_search">🔍 Apple Search Ads (ASA)</option>
+                    <option value="apple_search_ads">🔍 Apple Search Ads (ASA • USD)</option>
+                    <option value="meta_ads">📲 Meta Ads (Manuel Yedek)</option>
                   </select>
                 </div>
                 <div>
                   <label style="display:block; font-size:11px; font-weight:700; color:var(--text-secondary); margin-bottom:4px;">Harcama (USD $)</label>
-                  <input type="number" step="0.01" min="0" name="spend_usd" value="{meta_spend_val:.2f}" style="width:100%; padding:7px 9px; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); font-size:12px;" />
+                  <input type="number" step="0.01" min="0" name="spend_usd" value="{asa_spend_val if meta_api_active else meta_spend_val:.2f}" style="width:100%; padding:7px 9px; border-radius:8px; border:1px solid var(--border-subtle); background:var(--bg-card); color:var(--text-primary); font-size:12px;" />
                 </div>
                 <div>
                   <label style="display:block; font-size:11px; font-weight:700; color:var(--text-secondary); margin-bottom:4px;">Raporlanan Tık</label>
@@ -13124,6 +14258,7 @@ def analytics_dashboard_page(
                 <div class="kpi-micro-meta" style="margin:6px 0;" id="abGroupAMeta">
                   <span class="kpi-micro-chip">💵 Anında Nakit: {float(ab_a.get('realized_net_try', 0.0) or 0.0):.2f} ₺ Net</span>
                   <span class="kpi-micro-chip">🚀 MRR: {float(ab_a.get('projected_mrr_net_try', 0.0) or 0.0):.2f} ₺/Ay</span>
+                  <span class="kpi-micro-chip">📦 Aylık: {int(ab_a.get('monthly_started_count', 0) or 0)} • 👑 1 Yıllık: {int(ab_a.get('annual_started_count', 0) or 0)}</span>
                   <span class="kpi-micro-chip">🛡️ Tutundurma: %{float(ab_a.get('retention_rate_pct', 0.0) or 0.0)}</span>
                 </div>
                 <div class="step-sub" style="font-size:11.5px;">
@@ -13141,6 +14276,7 @@ def analytics_dashboard_page(
                 <div class="kpi-micro-meta" style="margin:6px 0;" id="abGroupBMeta">
                   <span class="kpi-micro-chip">⏳ 30G Havuz: +{float(ab_b.get('pipeline_trial_mrr_net_try', 0.0) or 0.0):.2f} ₺</span>
                   <span class="kpi-micro-chip">🚀 MRR: {float(ab_b.get('projected_mrr_net_try', 0.0) or 0.0):.2f} ₺/Ay</span>
+                  <span class="kpi-micro-chip">📦 30G: {int(ab_b.get('monthly_started_count', 0) or 0)} • 👑 1 Yıllık: {int(ab_b.get('annual_started_count', 0) or 0)}</span>
                   <span class="kpi-micro-chip">🛡️ Tutundurma: %{float(ab_b.get('retention_rate_pct', 0.0) or 0.0)}</span>
                 </div>
                 <div class="step-sub" style="font-size:11.5px;">
@@ -13158,6 +14294,7 @@ def analytics_dashboard_page(
                 <div class="kpi-micro-meta" style="margin:6px 0;" id="abAnnualMeta">
                   <span class="kpi-micro-chip">💵 Tahsilat: {float(ab_ann.get('realized_net_try', 0.0) or 0.0):.2f} ₺ Net</span>
                   <span class="kpi-micro-chip">🚀 MRR: {float(ab_ann.get('projected_mrr_net_try', 0.0) or 0.0):.2f} ₺/Ay</span>
+                  <span class="kpi-micro-chip">🎯 Kaynak: 🔥 A'dan {int(ab_ann.get('from_group_a_count', 0) or 0)} • 🎁 B'den {int(ab_ann.get('from_group_b_count', 0) or 0)} • ⏳ Eski {int(ab_ann.get('unattributed_legacy_count', 0) or 0)}</span>
                   <span class="kpi-micro-chip">🎟️ Kodlu: {int(ab_code.get('active_vip_count', 0) or 0)} • ⏳ 7G: {int(ab_leg.get('active_vip_count', 0) or 0)}</span>
                 </div>
                 <div class="step-sub" style="font-size:11.5px;">
@@ -15696,12 +16833,12 @@ def analytics_dashboard_page(
                 </div>
                 <div class="step-box">
                   <div class="step-num" style="color:#2563EB;">2. META UYGULAMA REKLAMLARI & MAĞAZA</div>
-                  <div class="step-val" id="metaDirectSdkVal">🍏 iOS + 🤖 Android Reklamları Aktif</div>
+                  <div class="step-val" id="metaDirectSdkVal">{f"{meta_spend_try_val:,.2f} ₺ • {meta_live_inst} Meta Kurulum" if meta_api_active else "🍏 iOS + 🤖 Android Reklamları Aktif"}</div>
                   <div class="step-sub">
                     <strong>🍏 iOS:</strong> <span id="iosAttSdkStatusText">{html.escape(str(s.get('meta_app_installs_sdk', {}).get('ios_sdk_status_badge', '🟢 iOS Reklamları Aktif')))}</span> •
-                    <strong>🤖 Android:</strong> Google Play organik aramalar ve doğrudan Meta uygulama tanıtım reklamları aktif (<strong>{s.get('meta_app_installs_sdk', {}).get('android_direct_installs', kpis['android_downloads'])} kurulum</strong>).
+                    <strong>🤖 Android:</strong> Google Play organik aramalar ve doğrudan Meta uygulama tanıtım reklamları aktif (<strong>{s.get('meta_app_installs_sdk', {}).get('android_direct_installs', kpis['android_downloads'])} kurulum</strong>){f" • <strong>📲 Meta API:</strong> {meta_live_imp:,} gösterim, {meta_live_lclk:,} link tıkı, CPI {meta_cpi_disp}" if meta_api_active else ""}.
                   </div>
-                  <span class="step-rate" id="metaSplitRate">🍏 {s.get('meta_app_installs_sdk', {}).get('ios_direct_installs', kpis['ios_downloads'])} App Store/Meta • 🤖 {s.get('meta_app_installs_sdk', {}).get('android_direct_installs', kpis['android_downloads'])} Play/Meta Kurulum</span>
+                  <span class="step-rate" id="metaSplitRate">{f"🍏 Meta iOS: {float(meta_ios_p.get('spend_try', 0.0) or 0.0):,.2f} ₺ ({int(meta_ios_p.get('installs', 0) or 0)} kur.) • 🤖 Meta Android: {float(meta_and_p.get('spend_try', 0.0) or 0.0):,.2f} ₺ ({int(meta_and_p.get('installs', 0) or 0)} kur.)" if meta_api_active else f"🍏 {s.get('meta_app_installs_sdk', {}).get('ios_direct_installs', kpis['ios_downloads'])} App Store/Meta • 🤖 {s.get('meta_app_installs_sdk', {}).get('android_direct_installs', kpis['android_downloads'])} Play/Meta Kurulum"}</span>
                   <span class="sr-only" id="metaUniqueClicksVal">{meta['unique_clicks']} Kişi</span>
                 </div>
               </div>
@@ -18386,25 +19523,32 @@ def analytics_dashboard_page(
               }}
               var pBarW = Math.max(0, Math.min(100, Number(pCumPct || 0)));
               var pCumLbl = (pCumPct !== null && pCumPct !== undefined) ? ('%' + pCumPct) : '—';
+              var pAAnn = Number(ofData.ab_a_annual_purchases_count || 0);
+              var pBAnn = Number(ofData.ab_b_annual_purchases_count || 0);
+              var pAnnUnattr = Number(ofData.annual_unattributed_purchases_count || 0);
               var pAnnChip = (pAnn > 0)
-                ? ' <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px; padding:2px 6px;">👑 Yıllık: ' + pAnn + '</span>'
+                ? ' <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px; padding:2px 6px;">👑 1 Yıllık: ' + pAnn + ' (A:' + pAAnn + '/B:' + pBAnn + ')</span>'
                 : '';
-              var pLegChip = (pLeg > 0)
-                ? ' <span class="badge badge-meta" style="font-size:10.5px; padding:2px 6px;">⏳/🎟️ Diğer: ' + pLeg + '</span>'
+              var pLegChip = ((pLeg + pAnnUnattr) > 0)
+                ? ' <span class="badge badge-meta" style="font-size:10.5px; padding:2px 6px;">⏳/🎟️ Diğer: ' + (pLeg + pAnnUnattr) + '</span>'
                 : '';
               var pRowTitleHtml = '';
               var pRowCountHtml = '';
               var pRowPlatHtml = '';
               if (currentOnbAbCohort === 'group_a') {{
-                pRowTitleHtml = '💳 🔥 A Grubu Satın Alma / VIP Başlatma <span class="badge" style="background:rgba(217,119,6,0.16); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 Grup A: ' + pA + '</span>';
-                pRowCountHtml = pA + ' <span style="font-size:11.5px; color:#D97706; font-weight:700;">(🔥 İlk Ay ₺49,99)</span>';
+                var aAnnSub = pAAnn > 0 ? (' • 👑 1 Yıllık: ' + pAAnn) : '';
+                pRowTitleHtml = '💳 🔥 A Grubu Satın Alma / VIP Başlatma <span class="badge" style="background:rgba(217,119,6,0.16); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 Grup A: ' + pA + aAnnSub + '</span>';
+                pRowCountHtml = pA + ' <span style="font-size:11.5px; color:#D97706; font-weight:700;">(Aylık:' + Math.max(0, pA - pAAnn) + ' • 👑Yıllık:' + pAAnn + ')</span>';
                 pRowPlatHtml = '🍏 <strong>' + pIosA + '</strong> • 🤖 <strong>' + pAndA + '</strong>';
               }} else if (currentOnbAbCohort === 'group_b') {{
-                pRowTitleHtml = '💳 🎁 B Grubu Satın Alma / VIP Başlatma <span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:4px;">🎁 Grup B: ' + pB + '</span>';
-                pRowCountHtml = pB + ' <span style="font-size:11.5px; color:#059669; font-weight:700;">(🎁 30G Ücretsiz)</span>';
+                var bAnnSub = pBAnn > 0 ? (' • 👑 1 Yıllık: ' + pBAnn) : '';
+                pRowTitleHtml = '💳 🎁 B Grubu Satın Alma / VIP Başlatma <span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:4px;">🎁 Grup B: ' + pB + bAnnSub + '</span>';
+                pRowCountHtml = pB + ' <span style="font-size:11.5px; color:#059669; font-weight:700;">(30G:' + Math.max(0, pB - pBAnn) + ' • 👑Yıllık:' + pBAnn + ')</span>';
                 pRowPlatHtml = '🍏 <strong>' + pIosB + '</strong> • 🤖 <strong>' + pAndB + '</strong>';
               }} else {{
-                pRowTitleHtml = '💳 Satın Alma / VIP Başlatma <span class="badge" style="background:rgba(217,119,6,0.16); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 Grup A: ' + pA + '</span> <span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:2px;">🎁 Grup B: ' + pB + '</span>' + pAnnChip + pLegChip;
+                var aAllAnnTag = pAAnn > 0 ? (' (👑' + pAAnn + ' Yıllık dahil)') : '';
+                var bAllAnnTag = pBAnn > 0 ? (' (👑' + pBAnn + ' Yıllık dahil)') : '';
+                pRowTitleHtml = '💳 Satın Alma / VIP Başlatma <span class="badge" style="background:rgba(217,119,6,0.16); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 Grup A: ' + pA + aAllAnnTag + '</span> <span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:2px;">🎁 Grup B: ' + pB + bAllAnnTag + '</span>' + pAnnChip + pLegChip;
                 pRowCountHtml = pTot + ' <span style="font-size:11.5px; color:var(--text-secondary); font-weight:700;">(🔥A:' + pA + ' • 🎁B:' + pB + ')</span>';
                 pRowPlatHtml = '🍏 <strong>' + pIos + '</strong> <span style="font-size:11px; color:var(--text-muted);">(A:' + pIosA + '/B:' + pIosB + ')</span> • 🤖 <strong>' + pAnd + '</strong> <span style="font-size:11px; color:var(--text-muted);">(A:' + pAndA + '/B:' + pAndB + ')</span>';
               }}
@@ -18416,6 +19560,48 @@ def analytics_dashboard_page(
                 '<td style="font-variant-numeric:tabular-nums;">' + pDropHtml + '</td>' +
                 '<td style="min-width:150px;"><div style="display:flex; align-items:center; gap:8px;"><div style="flex:1; height:8px; background:rgba(148,163,184,0.18); border-radius:999px; overflow:hidden;"><div style="width:' + pBarW + '%; height:100%; background:#059669; border-radius:999px;"></div></div><span style="font-size:12px; font-weight:800; color:#059669; min-width:48px; text-align:right;">' + pCumLbl + '</span></div></td>' +
                 '</tr>';
+              var cCanTot = Number(ofData.cancelled_after_purchase_count || 0);
+              if (cCanTot > 0) {{
+                var cCanHard = Number(ofData.cancelled_after_purchase_hard_count || 0);
+                var cCanWnr = Number(ofData.cancelled_after_purchase_will_not_renew_count || 0);
+                var cCanIos = Number(ofData.cancelled_after_purchase_ios_count || 0);
+                var cCanAnd = Number(ofData.cancelled_after_purchase_android_count || 0);
+                var cCanA = Number(ofData.cancelled_after_purchase_ab_a_count || 0);
+                var cCanB = Number(ofData.cancelled_after_purchase_ab_b_count || 0);
+                var cCanAnn = Number(ofData.cancelled_after_purchase_annual_count || 0);
+                var cCanPct = ofData.cancelled_of_purchase_pct;
+                var cRetCnt = Number(ofData.retained_after_purchase_count || 0);
+                var cRetPct = ofData.retained_after_purchase_pct;
+                var cBarW = Math.max(0, Math.min(100, Number(cCanPct || 0)));
+                var cPctLbl = (cCanPct !== null && cCanPct !== undefined) ? ('%' + cCanPct) : '—';
+                var cRetLbl = (cRetPct !== null && cRetPct !== undefined) ? ('%' + cRetPct) : '—';
+                var cDetChip = (cCanHard > 0 && cCanWnr > 0)
+                  ? ' <span class="badge" style="background:rgba(200,100,70,0.16); color:#C86446; font-size:10.5px; padding:2px 6px;">Kesin: ' + cCanHard + ' • Dönem Sonu: ' + cCanWnr + '</span>'
+                  : '';
+                var cAnnChip = (cCanAnn > 0)
+                  ? ' <span class="badge" style="background:rgba(124,58,237,0.14); color:#7C3AED; font-size:10.5px; padding:2px 6px;">👑 Yıllık İptal: ' + cCanAnn + '</span>'
+                  : '';
+                var cTitleHtml = '';
+                var cCountHtml = '';
+                if (currentOnbAbCohort === 'group_a') {{
+                  cTitleHtml = '🚫 🔥 A Grubu Satın Alma Sonrası İptal' + cAnnChip + cDetChip;
+                  cCountHtml = cCanTot + ' İptal';
+                }} else if (currentOnbAbCohort === 'group_b') {{
+                  cTitleHtml = '🚫 🎁 B Grubu Satın Alma Sonrası İptal' + cAnnChip + cDetChip;
+                  cCountHtml = cCanTot + ' İptal';
+                }} else {{
+                  cTitleHtml = '🚫 Satın Alma Sonrası İptal <span class="badge" style="background:rgba(217,119,6,0.14); color:#D97706; font-size:10.5px; padding:2px 7px; margin-left:4px;">🔥 A İptal: ' + cCanA + '</span> <span class="badge" style="background:rgba(16,185,129,0.14); color:#059669; font-size:10.5px; padding:2px 7px; margin-left:2px;">🎁 B İptal: ' + cCanB + '</span>' + cAnnChip + cDetChip;
+                  cCountHtml = cCanTot + ' İptal <span style="font-size:11.5px; color:var(--text-secondary); font-weight:700;">(🔥A:' + cCanA + ' • 🎁B:' + cCanB + ')</span>';
+                }}
+                rowsHtml += '<tr class="onb-cancel-summary-row" id="onbPostPurchaseCancelRow" style="background:rgba(200,100,70,0.08); border-top:1px dashed rgba(200,100,70,0.38);">' +
+                  '<td style="font-weight:800; color:#C86446; white-space:nowrap;">' + cTitleHtml + '</td>' +
+                  '<td style="font-weight:800; color:#C86446; font-variant-numeric:tabular-nums; white-space:nowrap;">' + cCountHtml + '</td>' +
+                  '<td style="font-size:12px; white-space:nowrap;">🍏 <strong>' + cCanIos + '</strong> • 🤖 <strong>' + cCanAnd + '</strong></td>' +
+                  '<td style="font-variant-numeric:tabular-nums;"><strong style="color:#C86446;">-' + cPctLbl + '</strong></td>' +
+                  '<td style="font-variant-numeric:tabular-nums;"><span style="color:#059669; font-weight:700;">🟢 Kalan: ' + cRetCnt + ' (' + cRetLbl + ')</span></td>' +
+                  '<td style="min-width:150px;"><div style="display:flex; align-items:center; gap:8px;"><div style="flex:1; height:8px; background:rgba(148,163,184,0.18); border-radius:999px; overflow:hidden;"><div style="width:' + cBarW + '%; height:100%; background:#C86446; border-radius:999px;"></div></div><span style="font-size:12px; font-weight:800; color:#C86446; min-width:48px; text-align:right;">' + cPctLbl + '</span></div></td>' +
+                  '</tr>';
+              }}
               onbTbody.innerHTML = rowsHtml;
             }}
           }}
@@ -18700,7 +19886,9 @@ def analytics_dashboard_page(
               if (data.meta_app_installs_sdk) {{
                 var mRate = document.getElementById('metaSplitRate');
                 var iosSdkTxt = document.getElementById('iosAttSdkStatusText');
-                if (mRate) mRate.textContent = '🍏 ' + (data.meta_app_installs_sdk.ios_direct_installs || 0) + ' App Store/Meta • 🤖 ' + (data.meta_app_installs_sdk.android_direct_installs || 0) + ' Play/Meta Kurulum';
+                if (mRate && !(data.meta_ads_live && data.meta_ads_live.has_live_api_data)) {{
+                  mRate.textContent = '🍏 ' + (data.meta_app_installs_sdk.ios_direct_installs || 0) + ' App Store/Meta • 🤖 ' + (data.meta_app_installs_sdk.android_direct_installs || 0) + ' Play/Meta Kurulum';
+                }}
                 if (iosSdkTxt && data.meta_app_installs_sdk.ios_sdk_status_badge) iosSdkTxt.textContent = data.meta_app_installs_sdk.ios_sdk_status_badge;
               }}
               if (data.instagram_bio) {{
