@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import AVFoundation
+import CryptoKit
 import MediaPlayer
 import UIKit
 
@@ -44,6 +45,12 @@ public class MishilLockScreenModule: Module {
   private var player: AVQueuePlayer?
   private var playerLooper: AVPlayerLooper?
   private var statusObservation: NSKeyValueObservation?
+  private var activeDownloadTask: URLSessionDownloadTask?
+  private var playGeneration: Int = 0
+  private var currentVolume: Float = 1.0
+  private let cacheIOQueue = DispatchQueue(label: "com.mishil.audio.cache.io")
+
+  private static let maxAudioCacheBytes: Int64 = 80 * 1024 * 1024
 
   private var currentId: String?
   private var currentTitle: String = ""
@@ -98,7 +105,9 @@ public class MishilLockScreenModule: Module {
     }.runOnQueue(.main)
 
     AsyncFunction("setAudioVolume") { (volume: Double) -> Void in
-      self.player?.volume = Float(max(0, min(1, volume)))
+      let clamped = Float(max(0, min(1, volume)))
+      self.currentVolume = clamped
+      self.player?.volume = clamped
     }.runOnQueue(.main)
 
     AsyncFunction("startLiveSleep") { (options: StartLiveSleepOptions) -> Bool in
@@ -118,8 +127,73 @@ public class MishilLockScreenModule: Module {
     }.runOnQueue(.main)
 
     OnDestroy {
-      self.previewTimer?.cancel()
-      self.previewTimer = nil
+      DispatchQueue.main.async {
+        self.playGeneration += 1
+        self.activeDownloadTask?.cancel()
+        self.activeDownloadTask = nil
+        self.previewTimer?.cancel()
+        self.previewTimer = nil
+        self.statusObservation?.invalidate()
+        self.statusObservation = nil
+        self.player?.pause()
+        self.player = nil
+        self.playerLooper = nil
+      }
+    }
+  }
+
+  // MARK: - Audio local disk cache (gapless local AVPlayerLooper)
+
+  private func audioCacheDirectory() -> URL? {
+    guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+      return nil
+    }
+    let dir = caches.appendingPathComponent("mishil_audio_cache", isDirectory: true)
+    if !FileManager.default.fileExists(atPath: dir.path) {
+      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    return dir
+  }
+
+  private func cachedAudioURL(for remoteURL: URL) -> URL? {
+    guard let dir = audioCacheDirectory() else { return nil }
+    let digest = SHA256.hash(data: Data(remoteURL.absoluteString.utf8))
+    let hashPrefix = digest.compactMap { String(format: "%02x", $0) }.joined().prefix(32)
+    let rawExt = remoteURL.pathExtension.lowercased()
+    let ext = (rawExt == "m4a" || rawExt == "mp3" || rawExt == "wav") ? rawExt : "m4a"
+    return dir.appendingPathComponent("\(hashPrefix).\(ext)")
+  }
+
+  private func isValidCachedAudio(_ fileURL: URL) -> Bool {
+    guard FileManager.default.fileExists(atPath: fileURL.path) else { return false }
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+       let size = attrs[.size] as? NSNumber {
+      return size.int64Value > 1024
+    }
+    return false
+  }
+
+  private func pruneAudioCacheIfNeeded(in dir: URL) {
+    let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+    guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else {
+      return
+    }
+    var entries: [(url: URL, size: Int64, mtime: Date)] = []
+    var totalSize: Int64 = 0
+    for f in files {
+      if let vals = try? f.resourceValues(forKeys: Set(keys)) {
+        let sz = Int64(vals.fileSize ?? 0)
+        let dt = vals.contentModificationDate ?? Date.distantPast
+        totalSize += sz
+        entries.append((f, sz, dt))
+      }
+    }
+    guard totalSize > Self.maxAudioCacheBytes else { return }
+    entries.sort { $0.mtime < $1.mtime }
+    for entry in entries {
+      if totalSize <= Self.maxAudioCacheBytes { break }
+      try? FileManager.default.removeItem(at: entry.url)
+      totalSize -= entry.size
     }
   }
 
@@ -131,20 +205,13 @@ public class MishilLockScreenModule: Module {
     try? session.setActive(true)
   }
 
-  private func handlePlayAudio(_ options: PlayAudioOptions) -> Bool {
-    guard let url = URL(string: options.url) else { return false }
-    // Önceki ücretsiz önizleme parçasından harcanan süreyi cumulativePreviewUsedMs içine işle
-    if player != nil && !isVipSession {
-      stopPlayback(reason: "track_switch")
-    }
-    ensureAudioSession()
+  private func attachAndStartPlayer(assetURL: URL, options: PlayAudioOptions, generation: Int) {
+    guard self.playGeneration == generation else { return }
 
-    previewTimer?.cancel()
-    previewTimer = nil
-
-    let item = AVPlayerItem(url: url)
+    let asset = AVURLAsset(url: assetURL)
+    let item = AVPlayerItem(asset: asset)
     let queuePlayer = AVQueuePlayer()
-    queuePlayer.volume = Float(max(0, min(1, options.volume ?? 1.0)))
+    queuePlayer.volume = self.currentVolume
     let looper = AVPlayerLooper(player: queuePlayer, templateItem: item)
 
     statusObservation?.invalidate()
@@ -152,21 +219,54 @@ public class MishilLockScreenModule: Module {
       guard let self = self else { return }
       if observedItem.status == .failed {
         DispatchQueue.main.async {
-          self.stopPlayback(reason: "error")
+          if self.playGeneration == generation {
+            self.stopPlayback(reason: "error")
+          }
         }
       }
     }
 
+    player?.pause()
     player = queuePlayer
     playerLooper = looper
+    isPaused = false
+    queuePlayer.play()
+    updateNowPlayingInfo()
+
+    if !isVipSession && previewBudgetMs > 0 && previewTimer == nil {
+      startPreviewQuota(budgetMs: previewBudgetMs)
+    }
+
+    emitState(playing: true, paused: false, id: currentId, reason: "user")
+  }
+
+  private func handlePlayAudio(_ options: PlayAudioOptions) -> Bool {
+    guard let url = URL(string: options.url) else { return false }
+    // Önceki ücretsiz önizleme parçasından harcanan süreyi cumulativePreviewUsedMs içine işle
+    if (player != nil || activeDownloadTask != nil) && !isVipSession {
+      stopPlayback(reason: "track_switch")
+    }
+    ensureAudioSession()
+
+    activeDownloadTask?.cancel()
+    activeDownloadTask = nil
+    previewTimer?.cancel()
+    previewTimer = nil
+    statusObservation?.invalidate()
+    statusObservation = nil
+    player?.pause()
+    player = nil
+    playerLooper = nil
+
+    playGeneration += 1
+    let gen = playGeneration
+
     currentId = options.id
     currentTitle = options.title
     currentSubtitle = options.subtitle ?? "Mışıl Baby"
+    currentVolume = Float(max(0, min(1, options.volume ?? Double(currentVolume))))
     isVipSession = options.isVip
     isPaused = false
-
-    queuePlayer.play()
-    updateNowPlayingInfo()
 
     if !isVipSession {
       let rawRequested = max(0, options.previewBudgetMs ?? Self.freePreviewCapMs)
@@ -179,10 +279,65 @@ public class MishilLockScreenModule: Module {
       }
       // JS daha düşük bütçe gönderdiyse önceki oturumlardan kullanılan süreyi yüksek su izine (high-water mark) işle
       cumulativePreviewUsedMs = max(cumulativePreviewUsedMs, Self.freePreviewCapMs - budget)
-      startPreviewQuota(budgetMs: budget)
+      previewBudgetMs = budget
+      previewRemainingMs = budget
+    } else {
+      previewBudgetMs = 0
+      previewRemainingMs = 0
     }
 
-    emitState(playing: true, paused: false, id: currentId, reason: "user")
+    // 1) Yerel dosya veya disk önbelleğinde hazır varsa 0 ms ağ gecikmesiyle gapless başlat
+    if url.isFileURL {
+      attachAndStartPlayer(assetURL: url, options: options, generation: gen)
+      return true
+    }
+
+    if let cachedURL = cachedAudioURL(for: url), isValidCachedAudio(cachedURL) {
+      // LRU erişim tarihini güncelle
+      try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cachedURL.path)
+      attachAndStartPlayer(assetURL: cachedURL, options: options, generation: gen)
+      return true
+    }
+
+    // 2) Önbellekte yoksa arka planda yerel diske indirip local AVPlayerLooper başlat (ağ kopmasına %100 dayanıklı)
+    guard let targetCacheURL = cachedAudioURL(for: url) else {
+      attachAndStartPlayer(assetURL: url, options: options, generation: gen)
+      return true
+    }
+
+    let task = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
+      guard let self = self else { return }
+      var resolvedURL: URL = url
+      let statusOk = (response as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? true
+      if error == nil, statusOk, let temp = tempURL {
+        resolvedURL = self.cacheIOQueue.sync {
+          if self.isValidCachedAudio(targetCacheURL) {
+            try? FileManager.default.removeItem(at: temp)
+            return targetCacheURL
+          }
+          do {
+            if FileManager.default.fileExists(atPath: targetCacheURL.path) {
+              try FileManager.default.removeItem(at: targetCacheURL)
+            }
+            try FileManager.default.moveItem(at: temp, to: targetCacheURL)
+            if let dir = self.audioCacheDirectory() {
+              self.pruneAudioCacheIfNeeded(in: dir)
+            }
+            return self.isValidCachedAudio(targetCacheURL) ? targetCacheURL : url
+          } catch {
+            try? FileManager.default.removeItem(at: temp)
+            return url
+          }
+        }
+      }
+      DispatchQueue.main.async {
+        guard self.playGeneration == gen else { return }
+        self.activeDownloadTask = nil
+        self.attachAndStartPlayer(assetURL: resolvedURL, options: options, generation: gen)
+      }
+    }
+    activeDownloadTask = task
+    task.resume()
     return true
   }
 
@@ -210,6 +365,9 @@ public class MishilLockScreenModule: Module {
   }
 
   private func stopPlayback(reason: String) {
+    playGeneration += 1
+    activeDownloadTask?.cancel()
+    activeDownloadTask = nil
     if player != nil && !isPaused {
       pausePreviewQuotaAccounting()
     }

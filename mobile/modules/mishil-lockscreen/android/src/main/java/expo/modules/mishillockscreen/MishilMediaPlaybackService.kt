@@ -20,6 +20,14 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.media.session.MediaButtonReceiver
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class MishilMediaPlaybackService : Service() {
 
@@ -28,6 +36,7 @@ class MishilMediaPlaybackService : Service() {
     const val NOTIFICATION_ID = 7301
     const val ACTION_STOP = "expo.modules.mishillockscreen.ACTION_STOP"
     const val FREE_PREVIEW_CAP_MS = 60000L
+    const val MAX_AUDIO_CACHE_BYTES = 80L * 1024L * 1024L
   }
 
   interface PlaybackListener {
@@ -36,7 +45,15 @@ class MishilMediaPlaybackService : Service() {
 
   private val binder = LocalBinder()
   private var mediaPlayer: MediaPlayer? = null
+  private var nextMediaPlayer: MediaPlayer? = null
+  private var preparingNextPlayer: MediaPlayer? = null
   private var mediaSession: MediaSessionCompat? = null
+  private val downloadExecutor = Executors.newFixedThreadPool(2)
+  private val playGeneration = AtomicLong(0L)
+  private val cacheWriteLock = Any()
+  private val activeDownloadsByGen = ConcurrentHashMap<Long, HttpURLConnection>()
+  private var activeVolume: Float = 1f
+  private var activeLocalPath: String? = null
 
   private var currentId: String? = null
   private var currentTitle: String = ""
@@ -93,6 +110,252 @@ class MishilMediaPlaybackService : Service() {
     }
   }
 
+  private fun getAudioCacheDir(): File {
+    val dir = File(cacheDir, "mishil_audio_cache")
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+  }
+
+  private fun cacheFileForUrl(rawUrl: String): File {
+    val digest = MessageDigest.getInstance("SHA-256").digest(rawUrl.toByteArray(Charsets.UTF_8))
+    val hashHex = digest.joinToString("") { "%02x".format(it) }.take(32)
+    val pathNoQuery = rawUrl.substringBefore("?").lowercase()
+    val ext = when {
+      pathNoQuery.endsWith(".m4a") -> "m4a"
+      pathNoQuery.endsWith(".mp3") -> "mp3"
+      pathNoQuery.endsWith(".wav") -> "wav"
+      else -> "m4a"
+    }
+    return File(getAudioCacheDir(), "$hashHex.$ext")
+  }
+
+  private fun isValidCachedFile(file: File): Boolean = file.exists() && file.length() > 1024L
+
+  private fun pruneCacheIfNeeded() {
+    try {
+      val files = getAudioCacheDir().listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
+      var total = files.sumOf { it.length() }
+      if (total <= MAX_AUDIO_CACHE_BYTES) return
+      for (f in files.sortedBy { it.lastModified() }) {
+        if (total <= MAX_AUDIO_CACHE_BYTES) break
+        val sz = f.length()
+        if (f.delete()) total -= sz
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun cancelDownloadsBefore(currentGen: Long) {
+    val iter = activeDownloadsByGen.entries.iterator()
+    while (iter.hasNext()) {
+      val entry = iter.next()
+      if (entry.key < currentGen) {
+        iter.remove()
+        try { entry.value.disconnect() } catch (_: Exception) {}
+      }
+    }
+  }
+
+  private fun cancelAllDownloads() {
+    val iter = activeDownloadsByGen.entries.iterator()
+    while (iter.hasNext()) {
+      val entry = iter.next()
+      iter.remove()
+      try { entry.value.disconnect() } catch (_: Exception) {}
+    }
+  }
+
+  private fun downloadUrlToCache(rawUrl: String, destFile: File, expectedGen: Long): Boolean {
+    var conn: HttpURLConnection? = null
+    val tmpFile = File(destFile.parentFile, "${destFile.name}.${expectedGen}.tmp")
+    try {
+      if (playGeneration.get() != expectedGen) return false
+      conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 15000
+        readTimeout = 20000
+        instanceFollowRedirects = true
+        requestMethod = "GET"
+      }
+      activeDownloadsByGen[expectedGen] = conn
+      if (playGeneration.get() != expectedGen) {
+        try { conn.disconnect() } catch (_: Exception) {}
+        return false
+      }
+      val code = conn.responseCode
+      if (code !in 200..299) return false
+      conn.inputStream.use { input ->
+        FileOutputStream(tmpFile).use { output ->
+          val buf = ByteArray(16384)
+          while (true) {
+            if (playGeneration.get() != expectedGen) {
+              tmpFile.delete()
+              return false
+            }
+            val read = input.read(buf)
+            if (read <= 0) break
+            output.write(buf, 0, read)
+          }
+          output.flush()
+        }
+      }
+      synchronized(cacheWriteLock) {
+        if (playGeneration.get() != expectedGen) {
+          tmpFile.delete()
+          return false
+        }
+        if (isValidCachedFile(destFile)) {
+          tmpFile.delete()
+          return true
+        }
+        if (destFile.exists()) destFile.delete()
+        if (!tmpFile.renameTo(destFile)) {
+          tmpFile.copyTo(destFile, overwrite = true)
+          tmpFile.delete()
+        }
+        pruneCacheIfNeeded()
+      }
+      return isValidCachedFile(destFile)
+    } catch (_: Exception) {
+      tmpFile.delete()
+      return false
+    } finally {
+      if (conn != null) {
+        activeDownloadsByGen.remove(expectedGen, conn)
+        try { conn.disconnect() } catch (_: Exception) {}
+      }
+    }
+  }
+
+  private fun buildAudioAttributes(): AudioAttributes =
+    AudioAttributes.Builder()
+      .setUsage(AudioAttributes.USAGE_MEDIA)
+      .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+      .build()
+
+  private fun prepareNextGaplessPlayer(localPath: String, expectedGen: Long) {
+    val active = mediaPlayer ?: return
+    if (playGeneration.get() != expectedGen || activeLocalPath != localPath) return
+    releaseNextPlayer()
+    try {
+      val upcoming = MediaPlayer().apply {
+        setAudioAttributes(buildAudioAttributes())
+        isLooping = false
+        setDataSource(localPath)
+        setVolume(activeVolume, activeVolume)
+        setOnPreparedListener { readyNext ->
+          if (preparingNextPlayer === readyNext) preparingNextPlayer = null
+          if (playGeneration.get() != expectedGen || mediaPlayer !== active) {
+            try { readyNext.release() } catch (_: Exception) {}
+            return@setOnPreparedListener
+          }
+          try {
+            active.setNextMediaPlayer(readyNext)
+            nextMediaPlayer = readyNext
+          } catch (_: Exception) {
+            try { readyNext.release() } catch (_: Exception) {}
+            try { active.isLooping = true } catch (_: Exception) {}
+          }
+        }
+        setOnErrorListener { failedNext, _, _ ->
+          if (preparingNextPlayer === failedNext) preparingNextPlayer = null
+          if (nextMediaPlayer === failedNext) nextMediaPlayer = null
+          try { failedNext.release() } catch (_: Exception) {}
+          true
+        }
+        prepareAsync()
+      }
+      preparingNextPlayer = upcoming
+    } catch (_: Exception) {
+      try { active.isLooping = true } catch (_: Exception) {}
+    }
+  }
+
+  private fun startGaplessPlayer(dataSource: String, isLocalFile: Boolean, expectedGen: Long) {
+    if (playGeneration.get() != expectedGen) return
+    releasePlayer()
+    activeLocalPath = if (isLocalFile) dataSource else null
+
+    try {
+      val player = MediaPlayer().apply {
+        setAudioAttributes(buildAudioAttributes())
+        // Yerel dosyada donanım seviyesi gapless setNextMediaPlayer zinciri kullanılır
+        isLooping = !isLocalFile
+        setDataSource(dataSource)
+        setVolume(activeVolume, activeVolume)
+        setOnPreparedListener { ready ->
+          if (playGeneration.get() != expectedGen) {
+            try { ready.release() } catch (_: Exception) {}
+            return@setOnPreparedListener
+          }
+          if (!isVip && !isPaused) {
+            previewLastResumeElapsed = SystemClock.elapsedRealtime()
+          }
+          ready.setVolume(activeVolume, activeVolume)
+          ready.start()
+          startForegroundSafely()
+          updateMediaSessionState()
+          updateNotification()
+          listener?.onPlaybackStateChanged(true, false, currentId, "user", null)
+          if (isLocalFile) {
+            prepareNextGaplessPlayer(dataSource, expectedGen)
+          }
+        }
+        if (isLocalFile) {
+          setOnCompletionListener { completed ->
+            if (playGeneration.get() != expectedGen) return@setOnCompletionListener
+            val promoted = nextMediaPlayer
+            nextMediaPlayer = null
+            try { completed.release() } catch (_: Exception) {}
+            if (promoted != null) {
+              mediaPlayer = promoted
+              try { promoted.setVolume(activeVolume, activeVolume) } catch (_: Exception) {}
+              attachGaplessCompletion(promoted, dataSource, expectedGen)
+              prepareNextGaplessPlayer(dataSource, expectedGen)
+            } else {
+              startGaplessPlayer(dataSource, true, expectedGen)
+            }
+          }
+        }
+        setOnErrorListener { _, _, _ ->
+          if (playGeneration.get() == expectedGen) {
+            listener?.onPlaybackStateChanged(false, false, currentId, "error", null)
+            stopPlaybackInternal()
+          }
+          true
+        }
+        prepareAsync()
+      }
+      mediaPlayer = player
+    } catch (_: Exception) {
+      if (playGeneration.get() == expectedGen) {
+        listener?.onPlaybackStateChanged(false, false, currentId, "error", null)
+      }
+    }
+  }
+
+  private fun attachGaplessCompletion(player: MediaPlayer, localPath: String, expectedGen: Long) {
+    player.setOnCompletionListener { completed ->
+      if (playGeneration.get() != expectedGen) return@setOnCompletionListener
+      val promoted = nextMediaPlayer
+      nextMediaPlayer = null
+      try { completed.release() } catch (_: Exception) {}
+      if (promoted != null) {
+        mediaPlayer = promoted
+        try { promoted.setVolume(activeVolume, activeVolume) } catch (_: Exception) {}
+        attachGaplessCompletion(promoted, localPath, expectedGen)
+        prepareNextGaplessPlayer(localPath, expectedGen)
+      } else {
+        startGaplessPlayer(localPath, true, expectedGen)
+      }
+    }
+    player.setOnErrorListener { _, _, _ ->
+      if (playGeneration.get() == expectedGen) {
+        listener?.onPlaybackStateChanged(false, false, currentId, "error", null)
+        stopPlaybackInternal()
+      }
+      true
+    }
+  }
+
   fun playAudio(id: String, url: String, title: String, subtitle: String?, volume: Float?, isVipFlag: Boolean, previewBudgetMsArg: Long?) {
     if (mediaPlayer != null && !isVip) {
       if (!isPaused) pausePreviewAccounting()
@@ -102,47 +365,16 @@ class MishilMediaPlaybackService : Service() {
       previewRemainingMs = 0
       listener?.onPlaybackStateChanged(false, false, currentId, "track_switch", switchedSessionUsedMs)
     }
+    val gen = playGeneration.incrementAndGet()
+    cancelDownloadsBefore(gen)
     stopPreviewTimer()
     releasePlayer()
     currentId = id
     currentTitle = title
     currentSubtitle = subtitle ?: "Mışıl Baby"
+    activeVolume = (volume ?: activeVolume).coerceIn(0f, 1f)
     isVip = isVipFlag
     isPaused = false
-
-    try {
-      mediaPlayer = MediaPlayer().apply {
-        setAudioAttributes(
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        )
-        isLooping = true
-        setDataSource(url)
-        val vol = (volume ?: 1f).coerceIn(0f, 1f)
-        setVolume(vol, vol)
-        setOnPreparedListener {
-          if (!isVip && !isPaused) {
-            previewLastResumeElapsed = SystemClock.elapsedRealtime()
-          }
-          it.start()
-          startForegroundSafely()
-          updateMediaSessionState()
-          updateNotification()
-          listener?.onPlaybackStateChanged(true, false, currentId, "user", null)
-        }
-        setOnErrorListener { _, _, _ ->
-          listener?.onPlaybackStateChanged(false, false, currentId, "error", null)
-          stopPlaybackInternal()
-          true
-        }
-        prepareAsync()
-      }
-    } catch (e: Exception) {
-      listener?.onPlaybackStateChanged(false, false, currentId, "error", null)
-      return
-    }
 
     if (!isVip) {
       val rawRequested = (previewBudgetMsArg ?: FREE_PREVIEW_CAP_MS).coerceAtLeast(0L)
@@ -158,6 +390,32 @@ class MishilMediaPlaybackService : Service() {
       previewRemainingMs = budget
       previewLastResumeElapsed = SystemClock.elapsedRealtime()
       armPreviewTimer()
+    }
+
+    if (url.startsWith("file://") || url.startsWith("/")) {
+      val localPath = url.removePrefix("file://")
+      startGaplessPlayer(localPath, true, gen)
+      return
+    }
+
+    val cached = cacheFileForUrl(url)
+    if (isValidCachedFile(cached)) {
+      cached.setLastModified(System.currentTimeMillis())
+      startGaplessPlayer(cached.absolutePath, true, gen)
+      return
+    }
+
+    // Önbellekte yoksa arka planda diske indir ve 0 ms gapless yerel dosyadan oynat (hata olursa HTTP fallback)
+    downloadExecutor.execute {
+      val ok = downloadUrlToCache(url, cached, gen)
+      handler.post {
+        if (playGeneration.get() != gen) return@post
+        if (ok && isValidCachedFile(cached)) {
+          startGaplessPlayer(cached.absolutePath, true, gen)
+        } else {
+          startGaplessPlayer(url, false, gen)
+        }
+      }
     }
   }
 
@@ -199,8 +457,11 @@ class MishilMediaPlaybackService : Service() {
   }
 
   private fun stopPlaybackInternal() {
+    playGeneration.incrementAndGet()
+    cancelAllDownloads()
     stopPreviewTimer()
     releasePlayer()
+    activeLocalPath = null
     currentId = null
     isPaused = false
     mediaSession?.setPlaybackState(
@@ -213,7 +474,9 @@ class MishilMediaPlaybackService : Service() {
 
   fun setVolume(volume: Float) {
     val v = volume.coerceIn(0f, 1f)
-    mediaPlayer?.setVolume(v, v)
+    activeVolume = v
+    try { mediaPlayer?.setVolume(v, v) } catch (_: Exception) {}
+    try { nextMediaPlayer?.setVolume(v, v) } catch (_: Exception) {}
   }
 
   fun getStateSnapshot(): Map<String, Any?> {
@@ -380,17 +643,37 @@ class MishilMediaPlaybackService : Service() {
       .build()
   }
 
+  private fun releaseNextPlayer() {
+    preparingNextPlayer?.let { p ->
+      p.setOnPreparedListener(null)
+      p.setOnErrorListener(null)
+      try { p.release() } catch (_: Exception) {}
+    }
+    preparingNextPlayer = null
+    nextMediaPlayer?.let { p ->
+      p.setOnPreparedListener(null)
+      p.setOnErrorListener(null)
+      try { p.release() } catch (_: Exception) {}
+    }
+    nextMediaPlayer = null
+  }
+
   private fun releasePlayer() {
+    try { mediaPlayer?.setNextMediaPlayer(null) } catch (_: Exception) {}
+    releaseNextPlayer()
     mediaPlayer?.let {
-      try { if (it.isPlaying) it.stop() } catch (e: Exception) {}
-      try { it.release() } catch (e: Exception) {}
+      try { if (it.isPlaying) it.stop() } catch (_: Exception) {}
+      try { it.release() } catch (_: Exception) {}
     }
     mediaPlayer = null
   }
 
   override fun onDestroy() {
+    playGeneration.incrementAndGet()
+    cancelAllDownloads()
     stopPreviewTimer()
     releasePlayer()
+    downloadExecutor.shutdownNow()
     mediaSession?.release()
     super.onDestroy()
   }

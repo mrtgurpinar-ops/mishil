@@ -190,8 +190,22 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# GZip & CORS Middleware (compresses ~220 KB cockpit HTML -> ~30 KB and ~1.2 MB /app -> ~210 KB)
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+# GZip & CORS Middleware (compresses HTML/JSON API responses; bypasses pre-compressed media /sounds & /assets so RFC 7233 206 Byte-Range stays untouched)
+class _SelectiveGZipMiddleware:
+    def __init__(self, app, minimum_size: int = 1000):
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            if path.startswith("/sounds/") or path.startswith("/assets/"):
+                await self.app(scope, receive, send)
+                return
+        await self._gzip(scope, receive, send)
+
+
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -281,6 +295,12 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
         response.headers["X-Process-Time-Ms"] = f"{process_time:.2f}"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
+        if request.url.path.startswith("/sounds/") and response.status_code in (200, 206):
+            response.headers.setdefault("Accept-Ranges", "bytes")
+            if request.query_params.get("v"):
+                response.headers["Cache-Control"] = "public, max-age=604800, immutable"
+            else:
+                response.headers.setdefault("Cache-Control", "public, max-age=86400")
         logger.info(f"{request.method} {request.url.path} - {response.status_code} ({process_time:.2f}ms)")
         return response
     except Exception as exc:
@@ -966,11 +986,96 @@ def delete_account_page():
 # ============================================================
 web_preview_dir = os.path.join(project_root, "mobile", "web-preview")
 if os.path.exists(web_preview_dir):
+    import mimetypes
     from fastapi.staticfiles import StaticFiles
+
+    mimetypes.add_type("audio/mp4", ".m4a")
+    mimetypes.add_type("audio/mpeg", ".mp3")
 
     sounds_dir = os.path.join(web_preview_dir, "sounds")
     if os.path.exists(sounds_dir):
-        app.mount("/sounds", StaticFiles(directory=sounds_dir), name="sounds")
+        from fastapi import HTTPException, Response
+        from starlette.responses import StreamingResponse
+
+        _SOUNDS_ROOT_REAL = os.path.realpath(sounds_dir)
+
+        @app.api_route("/sounds/{filename}", methods=["GET", "HEAD"], include_in_schema=False)
+        async def serve_studio_sound(filename: str, request: Request):
+            """Serve gapless studio audio tracks with full RFC 7233 HTTP Byte-Range (206) support."""
+            if not filename or "/" in filename or "\\" in filename or ".." in filename:
+                raise HTTPException(status_code=404, detail="Sound not found")
+            target_path = os.path.realpath(os.path.join(_SOUNDS_ROOT_REAL, filename))
+            if not target_path.startswith(_SOUNDS_ROOT_REAL + os.sep) or not os.path.isfile(target_path):
+                raise HTTPException(status_code=404, detail="Sound not found")
+
+            file_size = os.path.getsize(target_path)
+            ext = os.path.splitext(target_path)[1].lower()
+            media_type = (
+                "audio/mp4" if ext == ".m4a"
+                else ("audio/mpeg" if ext == ".mp3" else (mimetypes.guess_type(target_path)[0] or "application/octet-stream"))
+            )
+            cache_header = "public, max-age=604800, immutable" if request.query_params.get("v") else "public, max-age=86400"
+            base_headers = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": cache_header,
+                "Content-Type": media_type,
+            }
+
+            range_header = request.headers.get("range") or request.headers.get("Range")
+            if range_header and range_header.strip().lower().startswith("bytes="):
+                raw_spec = range_header.strip()[6:].strip()
+                # RFC 7233: multi-range requests require multipart/byteranges; ignore Range and serve full 200
+                if "," not in raw_spec:
+                    spec = raw_spec
+                    start_s, _, end_s = spec.partition("-")
+                    try:
+                        if start_s == "":
+                            suffix_len = int(end_s)
+                            if suffix_len <= 0:
+                                return Response(
+                                    status_code=416,
+                                    headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+                                )
+                            start = max(0, file_size - suffix_len)
+                            end = file_size - 1
+                        else:
+                            start = int(start_s)
+                            end = int(end_s) if end_s else file_size - 1
+                    except ValueError:
+                        raise HTTPException(status_code=416, detail="Invalid Range header")
+
+                    if start < 0 or start >= file_size or end < start:
+                        return Response(
+                            status_code=416,
+                            headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+                        )
+                    end = min(end, file_size - 1)
+                    chunk_len = end - start + 1
+                    partial_headers = {
+                        **base_headers,
+                        "Content-Range": f"bytes {start}-{end}/{file_size}",
+                        "Content-Length": str(chunk_len),
+                    }
+                    if request.method == "HEAD":
+                        return Response(status_code=206, headers=partial_headers)
+
+                    def _iter_range():
+                        with open(target_path, "rb") as fh:
+                            fh.seek(start)
+                            remaining = chunk_len
+                            while remaining > 0:
+                                buf = fh.read(min(65536, remaining))
+                                if not buf:
+                                    break
+                                remaining -= len(buf)
+                                yield buf
+
+                    return StreamingResponse(_iter_range(), status_code=206, media_type=media_type, headers=partial_headers)
+
+            full_headers = {**base_headers, "Content-Length": str(file_size)}
+            if request.method == "HEAD":
+                return Response(status_code=200, headers=full_headers)
+            return FileResponse(target_path, media_type=media_type, headers=base_headers)
 
     assets_dir = os.path.join(project_root, "mobile", "assets")
     if os.path.exists(assets_dir):

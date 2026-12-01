@@ -253,6 +253,25 @@ describe('native audio player', () => {
     expect(ctx.native.playAudio).not.toHaveBeenCalled();
     expect(onState).toHaveBeenCalledWith({ playing: true, id: 'classic' });
   });
+
+  it('preserves userVolume when fade-out steps call setVolume with isFadeStep=true', async () => {
+    const ctx = loadAudioPlayer(true);
+    const onState = jest.fn();
+    await ctx.player.playSound('brahms', 'https://audio.test/brahms.m4a', onState, {
+      title: 'Brahms', isVip: true,
+    });
+    await ctx.player.setVolume(0.75, false);
+    await ctx.player.setVolume(0.18, true);
+    await ctx.player.setVolume(0.02, true);
+    await ctx.player.stopSound(onState, 'user');
+    await ctx.player.playSound('rain', 'https://audio.test/rain.m4a', onState, {
+      title: 'Yağmur', isVip: true,
+    });
+    expect(ctx.native.playAudio).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: 'rain',
+      volume: 0.75,
+    }));
+  });
 });
 
 describe('native live sleep coordinator', () => {

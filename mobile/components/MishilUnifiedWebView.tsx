@@ -1255,7 +1255,7 @@ export default function MishilUnifiedWebView() {
           break;
 
         case 'AUDIO_VOLUME':
-          await nativeAudio.setVolume(Number(msg.value));
+          await nativeAudio.setVolume(Number(msg.value), Boolean(msg.isFadeStep));
           break;
 
         case 'LIVE_SLEEP_START':

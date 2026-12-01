@@ -5937,7 +5937,7 @@
             <span style="font-size: 14px;" id="timer-fadeout-icon">🔉</span>
             <div>
               <div class="timer-fadeout-title">Kademeli Kısarak Kapat (Fade-Out)</div>
-              <div class="timer-fadeout-sub" id="timer-fadeout-subtext">Süre biterken son 30 sn'de sesi yavaşça azaltır</div>
+              <div class="timer-fadeout-sub" id="timer-fadeout-subtext">Süre biterken (son 30 sn) ve durdururken sesi yavaşça azaltır</div>
             </div>
           </div>
           <div class="timer-fadeout-switch active" id="timer-fadeout-switch" role="switch" aria-checked="true">
@@ -7541,6 +7541,9 @@
           }
         }
         currentTrackId = msg.playing ? msg.id : null;
+        if (!msg.playing && typeof cancelManualStopFade === 'function') {
+          cancelManualStopFade(false);
+        }
         if (!msg.playing && typeof cancelSoundDelightReviewTimer === 'function') {
           cancelSoundDelightReviewTimer();
         }
@@ -7779,7 +7782,7 @@
   // native → window.__MISHIL_APP__ (injectedJavaScriptBeforeContentLoaded);
   // tarayıcı önizlemesinde WEB_APP_META fallback.
   // =========================================================================
-  const WEB_APP_META = { version: '4.58.21', build: 'web', platform: 'web', native: false };
+  const WEB_APP_META = { version: '4.58.23', build: 'web', platform: 'web', native: false };
   function appMeta() { return window.__MISHIL_APP__ || WEB_APP_META; }
   function getAppPlatform() {
     const meta = appMeta();
@@ -8033,7 +8036,17 @@
 
   // En yeni en üstte. app.html tek kaynak — projects/mishil/CHANGELOG.md ile senkron tutulur.
   const CHANGELOG_ENTRIES = [
-    { v: '4.58.21', date: '29 Kasım 2026', dateEn: 'November 29, 2026', dateDe: '29. November 2026', latest: true, items: [
+    { v: '4.58.23', date: '1 Aralık 2026', dateEn: 'December 1, 2026', dateDe: '1. Dezember 2026', latest: true, items: [
+      '🎵 Kesintisiz Stüdyo Ninniler & Sesler (Zero-Gap Mastering): 30 ninni, anne karnı, beyaz/pembe gürültü ve doğa sesinin tamamı döngü sınırındaki kesinti/sessizlik kaldırılarak uzun sürekli akış (.m4a + .mp3) ve yerel önbellekli donanım gapless motorla yeniden master edildi.',
+      '🔉 Durdururken Kademeli Kapanış (Fade-Out): Kademeli Kısarak Kapat (Fade-Out) açıkken durdur butonuna basıldığında ses aniden kesilmek yerine yumuşakça azalarak kapanır.'
+    ], itemsEn: [
+      '🎵 Seamless Studio Lullabies & Sleep Sounds (Zero-Gap Mastering): Re-mastered all 30 lullabies, womb, noise, and nature tracks into extended continuous gapless loops with local disk caching for uninterrupted playback.',
+      '🔉 Gentle Fade-Out on Manual Stop: When Gentle Fade-Out is enabled, tapping Stop smoothly lowers the volume to silence instead of cutting off abruptly.'
+    ], itemsDe: [
+      '🎵 Nahtlose Studio-Schlaflieder & Klänge (Zero-Gap-Mastering): Alle 30 Schlaflieder, Mutterleib-, Rausch- und Naturklänge wurden ohne Übergangspausen als verlängerte nahtlose Schleifen mit lokalem Cache neu gemastert.',
+      '🔉 Sanftes Ausblenden beim Stoppen: Bei aktiviertem sanftem Ausblenden wird der Klang auch beim manuellen Stoppen weich heruntergeregelt statt abrupt abzubrechen.'
+    ] },
+    { v: '4.58.21', date: '29 Kasım 2026', dateEn: 'November 29, 2026', dateDe: '29. November 2026', items: [
       '⚖️ Eşzamanlı A/B Teklif Motoru & Esnek Tanışma Avantajı (Build 77): Aylık VIP planda uygun yeni aboneler için tanışma tekliflerini cihaz bazında kararlı ve şeffaf biçimde sunan yeni nesil abonelik motoru ile anlık Aile VIP senkronizasyonu devreye alındı.',
       '📊 Gelişmiş Kampanya Ölçümleme & Kilit Ekranı Yaşam Döngüsü: iOS ve Android ön plana dönüşlerde abonelik hak doğrulama, Meta App Events senkronizasyonu ve MışılSpot™ uyku sayacı kararlılığı güçlendirildi.'
     ], itemsEn: [
@@ -8345,45 +8358,55 @@
   // 1. 30 STUDIO SOUNDS DATA & AUDIO ENGINE
   // =========================================================================
   const AUDIO_BASE = (window.location.protocol === 'file:') ? 'https://mishil-production.up.railway.app' : '';
+  const SOUND_ASSET_VER = '45823';
+  const SOUND_CAN_PLAY_M4A = (function() {
+    try {
+      if (typeof isNativeAudio === 'function' && isNativeAudio()) return true;
+      const probe = document.createElement('audio');
+      return !!(probe && typeof probe.canPlayType === 'function' && probe.canPlayType('audio/mp4; codecs="mp4a.40.2"'));
+    } catch (_se) {
+      return true;
+    }
+  })();
 
   const SOUND_TRACKS = [
     // 1. Ninniler & Melodiler (8)
-    { id: 'brahms_lullaby', title: '🎹 Brahms Uyku Ninnisi', titleEn: '🎹 Brahms Sleep Lullaby', desc: 'Klasik mekanik müzik kutusu canlı stüdyo kaydı', descEn: 'Classic mechanical music box live studio recording', cat: 'lullaby', badge: 'NİNNİ', badgeEn: 'LULLABY', file: `${AUDIO_BASE}/sounds/brahms_lullaby.mp3` },
-    { id: 'moonlight_lullaby', title: '🌙 Ayışığı Piyano Melodisi', titleEn: '🌙 Moonlight Piano Melody', desc: 'Akustik piyano ve narin oda tınıları', descEn: 'Acoustic piano and delicate nursery harmonics', cat: 'lullaby', badge: 'PİYANO', badgeEn: 'PIANO', file: `${AUDIO_BASE}/sounds/moonlight_lullaby.mp3` },
-    { id: 'mozart_432hz', title: '🎼 Mozart Zeka Gelişim Ninnisi', titleEn: '🎼 Mozart 432Hz Brain Lullaby', desc: '432Hz doğal akortlu celesta ve sıcak oda harmonikleri', descEn: '432Hz natural-tuned celesta and warm nursery harmonics', cat: 'lullaby', badge: '432 HZ', badgeEn: '432 HZ', file: `${AUDIO_BASE}/sounds/mozart_432hz.mp3` },
-    { id: 'music_box_celesta', title: '🔔 Müzik Kutusu Rüzgar Çanları', titleEn: '🔔 Music Box & Wind Chimes', desc: 'Gerçek stüdyo rüzgar çanları ve celesta', descEn: 'Authentic studio wind chimes and celesta', cat: 'lullaby', badge: 'ÇANLAR', badgeEn: 'CHIMES', file: `${AUDIO_BASE}/sounds/music_box_celesta.mp3` },
-    { id: 'velvet_guitar', title: '🎸 Kadife Gece Gitarı', titleEn: '🎸 Velvet Night Acoustic Guitar', desc: 'Sıcak akustik klasik gitar arpejleri', descEn: 'Warm nylon-string acoustic guitar arpeggios', cat: 'lullaby', badge: 'AKUSTİK', badgeEn: 'ACOUSTIC', file: `${AUDIO_BASE}/sounds/velvet_guitar.mp3` },
-    { id: 'clair_de_lune_piano', title: '🌙 Clair de Lune Gece Piyanosu', titleEn: '🌙 Clair de Lune Night Piano', desc: 'Debussy esintili 60 BPM yumuşak keçe piyano ninnisi', descEn: 'Debussy-inspired 60 BPM soft felt piano lullaby', cat: 'lullaby', badge: 'PİYANO', badgeEn: 'FELT PIANO', file: `${AUDIO_BASE}/sounds/clair_de_lune_piano.mp3` },
-    { id: 'harp_lullaby', title: '🪕 Melek Arpı & Ninni', titleEn: '🪕 Angelic Sleep Harp', desc: 'Huzur veren pentatonik Kelt uyku arpı arpejleri', descEn: 'Soothing pentatonic Celtic sleep harp arpeggios', cat: 'lullaby', badge: 'ARP', badgeEn: 'HARP', file: `${AUDIO_BASE}/sounds/harp_lullaby.mp3` },
-    { id: 'warm_kalimba', title: '🪵 Ahşap Kalimba Uyku Melodisi', titleEn: '🪵 Warm Wooden Kalimba Lullaby', desc: 'Organik ahşap rezonanslı sıcak başparmak piyanosu', descEn: 'Organic wood-resonant warm thumb piano melody', cat: 'lullaby', badge: 'KALİMBA', badgeEn: 'KALIMBA', file: `${AUDIO_BASE}/sounds/warm_kalimba.mp3` },
+    { id: 'brahms_lullaby', title: '🎹 Brahms Uyku Ninnisi', titleEn: '🎹 Brahms Sleep Lullaby', desc: 'Klasik mekanik müzik kutusu canlı stüdyo kaydı', descEn: 'Classic mechanical music box live studio recording', cat: 'lullaby', badge: 'NİNNİ', badgeEn: 'LULLABY', file: `${AUDIO_BASE}/sounds/brahms_lullaby.m4a?v=45823` },
+    { id: 'moonlight_lullaby', title: '🌙 Ayışığı Piyano Melodisi', titleEn: '🌙 Moonlight Piano Melody', desc: 'Akustik piyano ve narin oda tınıları', descEn: 'Acoustic piano and delicate nursery harmonics', cat: 'lullaby', badge: 'PİYANO', badgeEn: 'PIANO', file: `${AUDIO_BASE}/sounds/moonlight_lullaby.m4a?v=45823` },
+    { id: 'mozart_432hz', title: '🎼 Mozart Zeka Gelişim Ninnisi', titleEn: '🎼 Mozart 432Hz Brain Lullaby', desc: '432Hz doğal akortlu celesta ve sıcak oda harmonikleri', descEn: '432Hz natural-tuned celesta and warm nursery harmonics', cat: 'lullaby', badge: '432 HZ', badgeEn: '432 HZ', file: `${AUDIO_BASE}/sounds/mozart_432hz.m4a?v=45823` },
+    { id: 'music_box_celesta', title: '🔔 Müzik Kutusu Rüzgar Çanları', titleEn: '🔔 Music Box & Wind Chimes', desc: 'Gerçek stüdyo rüzgar çanları ve celesta', descEn: 'Authentic studio wind chimes and celesta', cat: 'lullaby', badge: 'ÇANLAR', badgeEn: 'CHIMES', file: `${AUDIO_BASE}/sounds/music_box_celesta.m4a?v=45823` },
+    { id: 'velvet_guitar', title: '🎸 Kadife Gece Gitarı', titleEn: '🎸 Velvet Night Acoustic Guitar', desc: 'Sıcak akustik klasik gitar arpejleri', descEn: 'Warm nylon-string acoustic guitar arpeggios', cat: 'lullaby', badge: 'AKUSTİK', badgeEn: 'ACOUSTIC', file: `${AUDIO_BASE}/sounds/velvet_guitar.m4a?v=45823` },
+    { id: 'clair_de_lune_piano', title: '🌙 Clair de Lune Gece Piyanosu', titleEn: '🌙 Clair de Lune Night Piano', desc: 'Debussy esintili 60 BPM yumuşak keçe piyano ninnisi', descEn: 'Debussy-inspired 60 BPM soft felt piano lullaby', cat: 'lullaby', badge: 'PİYANO', badgeEn: 'FELT PIANO', file: `${AUDIO_BASE}/sounds/clair_de_lune_piano.m4a?v=45823` },
+    { id: 'harp_lullaby', title: '🪕 Melek Arpı & Ninni', titleEn: '🪕 Angelic Sleep Harp', desc: 'Huzur veren pentatonik Kelt uyku arpı arpejleri', descEn: 'Soothing pentatonic Celtic sleep harp arpeggios', cat: 'lullaby', badge: 'ARP', badgeEn: 'HARP', file: `${AUDIO_BASE}/sounds/harp_lullaby.m4a?v=45823` },
+    { id: 'warm_kalimba', title: '🪵 Ahşap Kalimba Uyku Melodisi', titleEn: '🪵 Warm Wooden Kalimba Lullaby', desc: 'Organik ahşap rezonanslı sıcak başparmak piyanosu', descEn: 'Organic wood-resonant warm thumb piano melody', cat: 'lullaby', badge: 'KALİMBA', badgeEn: 'KALIMBA', file: `${AUDIO_BASE}/sounds/warm_kalimba.m4a?v=45823` },
 
     // 2. Anne Karnı & Nabız (7)
-    { id: 'deep_heartbeat', title: '💓 Tok Anne Kalp Atışı', titleEn: '💓 Deep Maternal Heartbeat', desc: 'Triküspit gerçek stetoskop kalp sesi (Lub-Dub)', descEn: 'Authentic stethoscope maternal heartbeat (Lub-Dub)', cat: 'womb', badge: 'STETOSKOP', badgeEn: 'HEARTBEAT', file: `${AUDIO_BASE}/sounds/deep_heartbeat.mp3` },
-    { id: 'womb_amniotic', title: '🤰 Amniyotik Sıvı & Anne Karnı', titleEn: '🤰 Womb & Amniotic Fluid', desc: 'Gerçek hidrofon su altı anne karnı yankısı', descEn: 'Real underwater hydrophone womb resonance', cat: 'womb', badge: 'ANNE KARNI', badgeEn: 'WOMB', file: `${AUDIO_BASE}/sounds/womb_amniotic.mp3` },
-    { id: 'placenta_flow', title: '🩸 Plasenta & Ritmik Akış', titleEn: '🩸 Placental Flow & Pulse', desc: 'Akışkan organik ritmik uterus kan akışı sesi', descEn: 'Organic rhythmic uterine blood flow sound', cat: 'womb', badge: 'UTERUS', badgeEn: 'UTERINE', file: `${AUDIO_BASE}/sounds/placenta_flow.mp3` },
-    { id: 'calm_breath', title: '🫁 Anne Göğsü & Sakin Ritim', titleEn: '🫁 Mother\'s Chest & Calm Breath', desc: 'Derin ve güven verici organik nefes ritmi', descEn: 'Deep reassuring organic breathing rhythm', cat: 'womb', badge: 'NEFES', badgeEn: 'BREATH', file: `${AUDIO_BASE}/sounds/calm_breath.mp3` },
-    { id: 'maternal_humming', title: '🤱 Anne Mırıltısı & Göğüs Rezonansı', titleEn: '🤱 Maternal Lullaby Hum', desc: 'Sözsüz, sıcak anne ninni mırıldanması ve göğüs titreşimi', descEn: 'Wordless warm maternal humming and chest resonance', cat: 'womb', badge: 'ANNE SESİ', badgeEn: 'MATERNAL HUM', file: `${AUDIO_BASE}/sounds/maternal_humming.mp3` },
-    { id: 'umbilical_whoosh', title: '🌊 Rahim İçi Arter Uğultusu', titleEn: '🌊 72 BPM Intrauterine Whoosh', desc: 'NICU standartlarında 72 BPM rahim içi arter uğultusu', descEn: 'NICU-standard 72 BPM intrauterine arterial whoosh', cat: 'womb', badge: '72 BPM RAHİM', badgeEn: '72 BPM NICU', file: `${AUDIO_BASE}/sounds/umbilical_whoosh.mp3` },
-    { id: 'car_ride_womb', title: '🚗 Gece Otoban & Anne Karnı Salınımı', titleEn: '🚗 Night Highway Car Ride Hum', desc: 'Kolik bebekleri yatıştıran sabit devirli gece araba kabin uğultusu', descEn: 'Steady night highway cabin hum for colic relief', cat: 'womb', badge: 'ARABA YOLU', badgeEn: 'CAR RIDE', file: `${AUDIO_BASE}/sounds/car_ride_womb.mp3` },
+    { id: 'deep_heartbeat', title: '💓 Tok Anne Kalp Atışı', titleEn: '💓 Deep Maternal Heartbeat', desc: 'Triküspit gerçek stetoskop kalp sesi (Lub-Dub)', descEn: 'Authentic stethoscope maternal heartbeat (Lub-Dub)', cat: 'womb', badge: 'STETOSKOP', badgeEn: 'HEARTBEAT', file: `${AUDIO_BASE}/sounds/deep_heartbeat.m4a?v=45823` },
+    { id: 'womb_amniotic', title: '🤰 Amniyotik Sıvı & Anne Karnı', titleEn: '🤰 Womb & Amniotic Fluid', desc: 'Gerçek hidrofon su altı anne karnı yankısı', descEn: 'Real underwater hydrophone womb resonance', cat: 'womb', badge: 'ANNE KARNI', badgeEn: 'WOMB', file: `${AUDIO_BASE}/sounds/womb_amniotic.m4a?v=45823` },
+    { id: 'placenta_flow', title: '🩸 Plasenta & Ritmik Akış', titleEn: '🩸 Placental Flow & Pulse', desc: 'Akışkan organik ritmik uterus kan akışı sesi', descEn: 'Organic rhythmic uterine blood flow sound', cat: 'womb', badge: 'UTERUS', badgeEn: 'UTERINE', file: `${AUDIO_BASE}/sounds/placenta_flow.m4a?v=45823` },
+    { id: 'calm_breath', title: '🫁 Anne Göğsü & Sakin Ritim', titleEn: '🫁 Mother\'s Chest & Calm Breath', desc: 'Derin ve güven verici organik nefes ritmi', descEn: 'Deep reassuring organic breathing rhythm', cat: 'womb', badge: 'NEFES', badgeEn: 'BREATH', file: `${AUDIO_BASE}/sounds/calm_breath.m4a?v=45823` },
+    { id: 'maternal_humming', title: '🤱 Anne Mırıltısı & Göğüs Rezonansı', titleEn: '🤱 Maternal Lullaby Hum', desc: 'Sözsüz, sıcak anne ninni mırıldanması ve göğüs titreşimi', descEn: 'Wordless warm maternal humming and chest resonance', cat: 'womb', badge: 'ANNE SESİ', badgeEn: 'MATERNAL HUM', file: `${AUDIO_BASE}/sounds/maternal_humming.m4a?v=45823` },
+    { id: 'umbilical_whoosh', title: '🌊 Rahim İçi Arter Uğultusu', titleEn: '🌊 72 BPM Intrauterine Whoosh', desc: 'NICU standartlarında 72 BPM rahim içi arter uğultusu', descEn: 'NICU-standard 72 BPM intrauterine arterial whoosh', cat: 'womb', badge: '72 BPM RAHİM', badgeEn: '72 BPM NICU', file: `${AUDIO_BASE}/sounds/umbilical_whoosh.m4a?v=45823` },
+    { id: 'car_ride_womb', title: '🚗 Gece Otoban & Anne Karnı Salınımı', titleEn: '🚗 Night Highway Car Ride Hum', desc: 'Kolik bebekleri yatıştıran sabit devirli gece araba kabin uğultusu', descEn: 'Steady night highway cabin hum for colic relief', cat: 'womb', badge: 'ARABA YOLU', badgeEn: 'CAR RIDE', file: `${AUDIO_BASE}/sounds/car_ride_womb.m4a?v=45823` },
 
     // 3. Gürültü & Pışpış (8)
-    { id: 'shush_5s', title: '🤫 5S Dr. Karp Doğal Pışpış', titleEn: '🤫 Dr. Karp 5S Natural Shush', desc: 'Gerçek insan nefesli pışpış stüdyo kaydı', descEn: 'Authentic human vocal shushing studio loop', cat: 'noise', badge: 'DR. KARP 5S', badgeEn: 'DR. KARP 5S', file: `${AUDIO_BASE}/sounds/shush_5s.mp3` },
-    { id: 'pink_432hz', title: '🌸 432Hz Derin Uyku Pembe Gürültü', titleEn: '🌸 432Hz Deep Sleep Pink Noise', desc: 'Uyku döngülerini birleştiren sıcak 432Hz pembe gürültü', descEn: 'Warm 432Hz pink noise for bridging REM sleep cycles', cat: 'noise', badge: 'PEMBE GÜRÜLTÜ', badgeEn: 'PINK NOISE', file: `${AUDIO_BASE}/sounds/pink_432hz.mp3` },
-    { id: 'brown_noise_colic', title: '🪵 Kadife Kahverengi Gürültü', titleEn: '🪵 Velvet Colic Brown Noise', desc: 'Düşük frekanslı (-6dB/oktav) kahverengi kolik kalkanı', descEn: 'Low-frequency (-6dB/octave) brown noise colic shield', cat: 'noise', badge: 'KAHVERENGİ', badgeEn: 'BROWN NOISE', file: `${AUDIO_BASE}/sounds/brown_noise_colic.mp3` },
-    { id: 'hairdryer_calm', title: '💨 İpeksi Fön Makinesi Sesi', titleEn: '💨 Silky Hairdryer Hum', desc: 'Gerçek kurutucu ve sıcak hava uğultusu', descEn: 'Soothing warm airflow and dryer hum', cat: 'noise', badge: 'FÖN MAKİNESİ', badgeEn: 'HAIRDRYER', file: `${AUDIO_BASE}/sounds/hairdryer_calm.mp3` },
-    { id: 'fan_drone', title: '🌀 Oda Vantilatörü & Ritmik Dron', titleEn: '🌀 Nursery Fan & Soft Drone', desc: 'Gerçek vantilatör motor zemin dönüş sesi', descEn: 'Steady box fan acoustic masking drone', cat: 'noise', badge: 'VANTİLATÖR', badgeEn: 'FAN DRONE', file: `${AUDIO_BASE}/sounds/fan_drone.mp3` },
-    { id: 'pure_white_noise', title: '⚪ Klasik Saf Beyaz Gürültü', titleEn: '⚪ Pure Broadband White Noise', desc: 'Ev ve dış ortam seslerini maskeleyen bebek dostu beyaz gürültü', descEn: 'Baby-safe broadband white noise for masking household sounds', cat: 'noise', badge: 'BEYAZ GÜRÜLTÜ', badgeEn: 'WHITE NOISE', file: `${AUDIO_BASE}/sounds/pure_white_noise.mp3` },
-    { id: 'vacuum_colic', title: '🧹 Kolik Elektrik Süpürgesi', titleEn: '🧹 Colic Vacuum Cleaner Drone', desc: 'Akşam kolik krizlerini yatıştıran sabit sıcak motor uğultusu', descEn: 'Steady warm vacuum turbine drone for evening colic relief', cat: 'noise', badge: 'KOLİK SÜPÜRGE', badgeEn: 'COLIC VACUUM', file: `${AUDIO_BASE}/sounds/vacuum_colic.mp3` },
-    { id: 'washing_machine', title: '🫧 Ritmik Çamaşır Makinesi', titleEn: '🫧 Rhythmic Washing Machine', desc: 'Ritmik su çalkalanması ve sakinleştirici tambur dönüşü', descEn: 'Rhythmic water sloshing and soothing drum rotation', cat: 'noise', badge: 'RİTMİK TAMBUR', badgeEn: 'WASHER SPIN', file: `${AUDIO_BASE}/sounds/washing_machine.mp3` },
+    { id: 'shush_5s', title: '🤫 5S Dr. Karp Doğal Pışpış', titleEn: '🤫 Dr. Karp 5S Natural Shush', desc: 'Gerçek insan nefesli pışpış stüdyo kaydı', descEn: 'Authentic human vocal shushing studio loop', cat: 'noise', badge: 'DR. KARP 5S', badgeEn: 'DR. KARP 5S', file: `${AUDIO_BASE}/sounds/shush_5s.m4a?v=45823` },
+    { id: 'pink_432hz', title: '🌸 432Hz Derin Uyku Pembe Gürültü', titleEn: '🌸 432Hz Deep Sleep Pink Noise', desc: 'Uyku döngülerini birleştiren sıcak 432Hz pembe gürültü', descEn: 'Warm 432Hz pink noise for bridging REM sleep cycles', cat: 'noise', badge: 'PEMBE GÜRÜLTÜ', badgeEn: 'PINK NOISE', file: `${AUDIO_BASE}/sounds/pink_432hz.m4a?v=45823` },
+    { id: 'brown_noise_colic', title: '🪵 Kadife Kahverengi Gürültü', titleEn: '🪵 Velvet Colic Brown Noise', desc: 'Düşük frekanslı (-6dB/oktav) kahverengi kolik kalkanı', descEn: 'Low-frequency (-6dB/octave) brown noise colic shield', cat: 'noise', badge: 'KAHVERENGİ', badgeEn: 'BROWN NOISE', file: `${AUDIO_BASE}/sounds/brown_noise_colic.m4a?v=45823` },
+    { id: 'hairdryer_calm', title: '💨 İpeksi Fön Makinesi Sesi', titleEn: '💨 Silky Hairdryer Hum', desc: 'Gerçek kurutucu ve sıcak hava uğultusu', descEn: 'Soothing warm airflow and dryer hum', cat: 'noise', badge: 'FÖN MAKİNESİ', badgeEn: 'HAIRDRYER', file: `${AUDIO_BASE}/sounds/hairdryer_calm.m4a?v=45823` },
+    { id: 'fan_drone', title: '🌀 Oda Vantilatörü & Ritmik Dron', titleEn: '🌀 Nursery Fan & Soft Drone', desc: 'Gerçek vantilatör motor zemin dönüş sesi', descEn: 'Steady box fan acoustic masking drone', cat: 'noise', badge: 'VANTİLATÖR', badgeEn: 'FAN DRONE', file: `${AUDIO_BASE}/sounds/fan_drone.m4a?v=45823` },
+    { id: 'pure_white_noise', title: '⚪ Klasik Saf Beyaz Gürültü', titleEn: '⚪ Pure Broadband White Noise', desc: 'Ev ve dış ortam seslerini maskeleyen bebek dostu beyaz gürültü', descEn: 'Baby-safe broadband white noise for masking household sounds', cat: 'noise', badge: 'BEYAZ GÜRÜLTÜ', badgeEn: 'WHITE NOISE', file: `${AUDIO_BASE}/sounds/pure_white_noise.m4a?v=45823` },
+    { id: 'vacuum_colic', title: '🧹 Kolik Elektrik Süpürgesi', titleEn: '🧹 Colic Vacuum Cleaner Drone', desc: 'Akşam kolik krizlerini yatıştıran sabit sıcak motor uğultusu', descEn: 'Steady warm vacuum turbine drone for evening colic relief', cat: 'noise', badge: 'KOLİK SÜPÜRGE', badgeEn: 'COLIC VACUUM', file: `${AUDIO_BASE}/sounds/vacuum_colic.m4a?v=45823` },
+    { id: 'washing_machine', title: '🫧 Ritmik Çamaşır Makinesi', titleEn: '🫧 Rhythmic Washing Machine', desc: 'Ritmik su çalkalanması ve sakinleştirici tambur dönüşü', descEn: 'Rhythmic water sloshing and soothing drum rotation', cat: 'noise', badge: 'RİTMİK TAMBUR', badgeEn: 'WASHER SPIN', file: `${AUDIO_BASE}/sounds/washing_machine.m4a?v=45823` },
 
     // 4. Doğa Sesleri (7)
-    { id: 'forest_stream', title: '🌧️ Orman Su Şırıltısı & Kuşlar', titleEn: '🌧️ Forest Stream & Soft Birds', desc: 'Gerçek dağ deresi ve narin kuş cıvıltıları', descEn: 'Gentle mountain brook and distant birdsong', cat: 'nature', badge: 'ORMAN DERESİ', badgeEn: 'STREAM', file: `${AUDIO_BASE}/sounds/forest_stream.mp3` },
-    { id: 'soft_rain', title: '🌧️ Yumuşak Gece Yağmuru', titleEn: '🌧️ Gentle Night Rain', desc: 'Pencereye çarpan gerçek yağmur damlaları', descEn: 'Soft raindrops pattering on a quiet window', cat: 'nature', badge: 'YAĞMUR', badgeEn: 'RAIN', file: `${AUDIO_BASE}/sounds/soft_rain.mp3` },
-    { id: 'ocean_calm', title: '🌊 Gece Okyanus Dalgaları', titleEn: '🌊 Calm Night Ocean Waves', desc: 'Kumsala vuran gerçek okyanus dalgaları', descEn: 'Rhythmic ocean waves rolling onto shore', cat: 'nature', badge: 'OKYANUS', badgeEn: 'OCEAN', file: `${AUDIO_BASE}/sounds/ocean_calm.mp3` },
-    { id: 'night_crickets', title: '🦗 Yaz Gecesi Cırcır Böcekleri', titleEn: '🦗 Summer Night Crickets', desc: 'Açık hava yaz gecesi gerçek cırcır böcekleri', descEn: 'Peaceful summer evening cricket chorus', cat: 'nature', badge: 'YAZ GECESİ', badgeEn: 'NIGHT NATURE', file: `${AUDIO_BASE}/sounds/night_crickets.mp3` },
-    { id: 'distant_thunder_rain', title: '⛈️ Uzak Gök Gürültülü Gece Yağmuru', titleEn: '⛈️ Distant Rolling Thunder & Rain', desc: 'Ani ses içermeyen, derinden yuvarlanan gök gürültüsü ve yağmur', descEn: 'Non-startling deep rolling distant thunder and steady rain', cat: 'nature', badge: 'GÖK GÜRÜLTÜSÜ', badgeEn: 'SOFT THUNDER', file: `${AUDIO_BASE}/sounds/distant_thunder_rain.mp3` },
-    { id: 'wind_leaves', title: '🍃 Yaprak Hışırtısı & Meltem', titleEn: '🍃 Gentle Breeze in Forest Leaves', desc: 'Ağaç yaprakları arasında esen doğal pembe spektrumlu meltem', descEn: 'Natural pink-spectrum breeze rustling through forest leaves', cat: 'nature', badge: 'MELTEM', badgeEn: 'BREEZE', file: `${AUDIO_BASE}/sounds/wind_leaves.mp3` },
-    { id: 'campfire_warmth', title: '🔥 Sıcak Şömine & Gece Ateşi', titleEn: '🔥 Warm Fireplace & Night Hearth', desc: 'Gece beslenmelerine eşlik eden yumuşak odun ateşi ve kor sıcaklığı', descEn: 'Gentle hearth glow and soft ember warmth for night feedings', cat: 'nature', badge: 'ŞÖMİNE', badgeEn: 'FIREPLACE', file: `${AUDIO_BASE}/sounds/campfire_warmth.mp3` }
+    { id: 'forest_stream', title: '🌧️ Orman Su Şırıltısı & Kuşlar', titleEn: '🌧️ Forest Stream & Soft Birds', desc: 'Gerçek dağ deresi ve narin kuş cıvıltıları', descEn: 'Gentle mountain brook and distant birdsong', cat: 'nature', badge: 'ORMAN DERESİ', badgeEn: 'STREAM', file: `${AUDIO_BASE}/sounds/forest_stream.m4a?v=45823` },
+    { id: 'soft_rain', title: '🌧️ Yumuşak Gece Yağmuru', titleEn: '🌧️ Gentle Night Rain', desc: 'Pencereye çarpan gerçek yağmur damlaları', descEn: 'Soft raindrops pattering on a quiet window', cat: 'nature', badge: 'YAĞMUR', badgeEn: 'RAIN', file: `${AUDIO_BASE}/sounds/soft_rain.m4a?v=45823` },
+    { id: 'ocean_calm', title: '🌊 Gece Okyanus Dalgaları', titleEn: '🌊 Calm Night Ocean Waves', desc: 'Kumsala vuran gerçek okyanus dalgaları', descEn: 'Rhythmic ocean waves rolling onto shore', cat: 'nature', badge: 'OKYANUS', badgeEn: 'OCEAN', file: `${AUDIO_BASE}/sounds/ocean_calm.m4a?v=45823` },
+    { id: 'night_crickets', title: '🦗 Yaz Gecesi Cırcır Böcekleri', titleEn: '🦗 Summer Night Crickets', desc: 'Açık hava yaz gecesi gerçek cırcır böcekleri', descEn: 'Peaceful summer evening cricket chorus', cat: 'nature', badge: 'YAZ GECESİ', badgeEn: 'NIGHT NATURE', file: `${AUDIO_BASE}/sounds/night_crickets.m4a?v=45823` },
+    { id: 'distant_thunder_rain', title: '⛈️ Uzak Gök Gürültülü Gece Yağmuru', titleEn: '⛈️ Distant Rolling Thunder & Rain', desc: 'Ani ses içermeyen, derinden yuvarlanan gök gürültüsü ve yağmur', descEn: 'Non-startling deep rolling distant thunder and steady rain', cat: 'nature', badge: 'GÖK GÜRÜLTÜSÜ', badgeEn: 'SOFT THUNDER', file: `${AUDIO_BASE}/sounds/distant_thunder_rain.m4a?v=45823` },
+    { id: 'wind_leaves', title: '🍃 Yaprak Hışırtısı & Meltem', titleEn: '🍃 Gentle Breeze in Forest Leaves', desc: 'Ağaç yaprakları arasında esen doğal pembe spektrumlu meltem', descEn: 'Natural pink-spectrum breeze rustling through forest leaves', cat: 'nature', badge: 'MELTEM', badgeEn: 'BREEZE', file: `${AUDIO_BASE}/sounds/wind_leaves.m4a?v=45823` },
+    { id: 'campfire_warmth', title: '🔥 Sıcak Şömine & Gece Ateşi', titleEn: '🔥 Warm Fireplace & Night Hearth', desc: 'Gece beslenmelerine eşlik eden yumuşak odun ateşi ve kor sıcaklığı', descEn: 'Gentle hearth glow and soft ember warmth for night feedings', cat: 'nature', badge: 'ŞÖMİNE', badgeEn: 'FIREPLACE', file: `${AUDIO_BASE}/sounds/campfire_warmth.m4a?v=45823` }
   ];
 
   const SOUND_TRACKS_DE_META = {"brahms_lullaby":{"titleDe":"🎹 Brahms Wiegenlied","descDe":"Klassische mechanische Spieluhr in Studioqualität","badgeDe":"WIEGENLIED"},"moonlight_lullaby":{"titleDe":"🌙 Mondschein-Klaviermelodie","descDe":"Sanftes Akustik-Piano und warme Raumklänge","badgeDe":"PIANO"},"mozart_432hz":{"titleDe":"🎼 Mozart 432Hz Schlafmelodie","descDe":"432Hz-gestimmte Celesta und warme Raumharmonien","badgeDe":"432 HZ"},"music_box_celesta":{"titleDe":"🔔 Spieluhr & Windspiele","descDe":"Echte Studio-Windspiele und zarte Celesta","badgeDe":"KLANGSPIEL"},"velvet_guitar":{"titleDe":"🎸 Samtige Nachtgitarre","descDe":"Warme Akustik-Arpeggien für ruhiges Einschlafen","badgeDe":"AKUSTIK"},"clair_de_lune_piano":{"titleDe":"🌙 Clair de Lune Nachtklavier","descDe":"Debussy-inspirierte 60-BPM-Filzklaviermelodie","badgeDe":"FILZPIANO"},"harp_lullaby":{"titleDe":"🪕 Sanfte Keltische Schlafharfe","descDe":"Beruhigende pentatonische Harfen-Arpeggien","badgeDe":"HARFE"},"warm_kalimba":{"titleDe":"🪵 Warme Holz-Kalimba-Melodie","descDe":"Organisch schwingendes Daumenklavier zum Einschlafen","badgeDe":"KALIMBA"},"deep_heartbeat":{"titleDe":"💓 Tiefer Herzschlag der Mutter","descDe":"Echter Stethoskop-Herzton (Lub-Dub) wie im Mutterleib","badgeDe":"HERZSCHLAG"},"womb_amniotic":{"titleDe":"🤰 Fruchtwasser & Mutterleib","descDe":"Geborgene Unterwasser-Resonanz wie vor der Geburt","badgeDe":"MUTTERLEIB"},"placenta_flow":{"titleDe":"🩸 Sanftes Pulsieren im Mutterleib","descDe":"Rhythmisch fließender organischer Uterus-Klang","badgeDe":"UTERUS"},"calm_breath":{"titleDe":"🫁 Mamas Brust & Ruhiger Atem","descDe":"Tiefer, beruhigender Atemrhythmus für Nähe & Sicherheit","badgeDe":"ATEM"},"maternal_humming":{"titleDe":"🤱 Mamas Summen & Brustresonanz","descDe":"Wortloses, warmes Summen der Mutter mit tiefer Brustresonanz","badgeDe":"MAMAS SUMMEN"},"umbilical_whoosh":{"titleDe":"🌊 72 BPM Mutterleib-Arterienrauschen","descDe":"Rhythmisches 72-BPM-Uterusrauschen nach NICU-Vorbild","badgeDe":"72 BPM NICU"},"car_ride_womb":{"titleDe":"🚗 Nächtliche Autofahrt & Wiegen","descDe":"Gleichmäßiges Autobahn-Summen bei Koliken & Abendunruhe","badgeDe":"AUTOFAHRT"},"shush_5s":{"titleDe":"🤫 Dr. Karp 5S Natürliches Sch-Sch","descDe":"Rhythmisches menschliches „Sch-Sch“ nach der 5S-Methode","badgeDe":"DR. KARP 5S"},"pink_432hz":{"titleDe":"🌸 432Hz Tiefschlaf Rosa Rauschen","descDe":"Warmes 432Hz Rosa Rauschen zur Verbindung von Schlafzyklen","badgeDe":"ROSA RAUSCHEN"},"brown_noise_colic":{"titleDe":"🪵 Samtiges Braunes Rauschen (Kolik)","descDe":"Tieffrequentes (-6dB/Oktave) Braunes Rauschen bei Bauchweh","badgeDe":"BRAUNES RAUSCHEN"},"hairdryer_calm":{"titleDe":"💨 Sanftes Föhn-Summen","descDe":"Gleichmäßiger warmer Luftstrom zum schnellen Beruhigen","badgeDe":"FÖHN"},"fan_drone":{"titleDe":"🌀 Leiser Raumventilator","descDe":"Konstanter akustischer Klangteppich gegen Alltagsgeräusche","badgeDe":"VENTILATOR"},"pure_white_noise":{"titleDe":"⚪ Klassisches Reines Weißes Rauschen","descDe":"Babygerecht abgerundetes Weißes Rauschen gegen Umgebungsgeräusche","badgeDe":"WEISSES RAUSCHEN"},"vacuum_colic":{"titleDe":"🧹 Kolik-Staubsauger-Summen","descDe":"Konstantes, warmes Turbinensummen bei abendlichen Schreiattacken","badgeDe":"STAUBSAUGER"},"washing_machine":{"titleDe":"🫧 Rhythmische Waschmaschine","descDe":"Beruhigendes Wasserplätschern und sanfte Trommeldrehung","badgeDe":"WASCHMASCHINE"},"forest_stream":{"titleDe":"🌧️ Waldbach & Sanfte Vögel","descDe":"Plätschernder Gebirgsbach in ruhiger Naturkulisse","badgeDe":"WALDBACH"},"soft_rain":{"titleDe":"🌧️ Sanfter Nachtregen","descDe":"Beruhigende Regentropfen am abgedunkelten Fenster","badgeDe":"REGEN"},"ocean_calm":{"titleDe":"🌊 Ruhige Meereswellen bei Nacht","descDe":"Gleichmäßig ans Ufer rollende Ozeanwellen","badgeDe":"OZEAN"},"night_crickets":{"titleDe":"🦗 Sommernacht & Grillenzirpen","descDe":"Friedliche Sommerabend-Atmosphäre unter freiem Himmel","badgeDe":"SOMMERNACHT"},"distant_thunder_rain":{"titleDe":"⛈️ Sanfter Nachtregen & Ferner Donner","descDe":"Tiefer, sanft rollender Donner in der Ferne ohne Schreckimpulse","badgeDe":"FERNER DONNER"},"wind_leaves":{"titleDe":"🍃 Blätterrascheln & Sanfte Brise","descDe":"Natürliches Rosa-Spektrum-Windrauschen in Baumkronen","badgeDe":"BRISE"},"campfire_warmth":{"titleDe":"🔥 Warmes Kaminfeuer bei Nacht","descDe":"Sanftes Holzfeuer-Glimmen für entspannte nächtliche Stillpausen","badgeDe":"KAMINFEUER"}};
@@ -8411,11 +8434,17 @@
   const audioMap = {};
   const unavailableTracks = new Set();
   SOUND_TRACKS.forEach(t => {
-    const aud = new Audio(t.file);
+    const initialSrc = SOUND_CAN_PLAY_M4A ? t.file : t.file.replace('.m4a', '.mp3');
+    const aud = new Audio(initialSrc);
     aud.loop = true;
     aud.preload = 'none';
     aud.addEventListener('error', () => {
-      // Tarayıcı önizleme yolu — parça dekode edilemedi/404
+      // .m4a desteklenmezse veya geçici 404 olursa tek seferlik .mp3 fallback dene
+      if (!aud._triedMp3Fallback && aud.src && aud.src.indexOf('.m4a') !== -1) {
+        aud._triedMp3Fallback = true;
+        aud.src = t.file.replace('.m4a', '.mp3');
+        return;
+      }
       markTrackUnavailable(t.id);
     });
     audioMap[t.id] = aud;
@@ -8518,17 +8547,19 @@
     }
   }
 
-  function fadeOutAudio(audioEl, durationMs = 600, callback) {
+  function fadeOutAudio(audioEl, durationMs = 2200, callback) {
     if (!audioEl) { if (callback) callback(); return; }
     cancelElementFade(audioEl, false);
     const startVol = audioEl.volume > 0.05 ? audioEl.volume : 1.0;
     audioEl._baseVolume = startVol;
-    const steps = Math.max(12, Math.min(30, Math.round(durationMs / 1000) || 12));
-    const interval = Math.max(15, Math.floor(durationMs / steps));
+    const steps = Math.max(14, Math.min(32, Math.round(durationMs / 110) || 18));
+    const interval = Math.max(20, Math.floor(durationMs / steps));
     let currentStep = 0;
     audioEl._fadeTimer = setInterval(() => {
       currentStep++;
-      const nextVol = Math.max(0, startVol * (1 - currentStep / steps));
+      const progress = Math.min(1, currentStep / steps);
+      // Kuadratik azalış: insan kulağında doğal logaritmik sönümleme hissi verir
+      const nextVol = Math.max(0, startVol * Math.pow(1 - progress, 2));
       try { audioEl.volume = nextVol; } catch (e) {}
       if (currentStep >= steps) {
         clearInterval(audioEl._fadeTimer);
@@ -8553,7 +8584,8 @@
     let currentStep = 0;
     audioEl._fadeTimer = setInterval(() => {
       currentStep++;
-      const nextVol = Math.min(targetVol, (currentStep / steps) * targetVol);
+      const progress = Math.min(1, currentStep / steps);
+      const nextVol = Math.min(targetVol, Math.pow(progress, 1.4) * targetVol);
       try { audioEl.volume = nextVol; } catch (e) {}
       if (currentStep >= steps) {
         clearInterval(audioEl._fadeTimer);
@@ -8563,17 +8595,90 @@
     }, interval);
   }
 
+  const MANUAL_STOP_FADE_MS = 2200;
   let activeTimerMinutes = 0;
   let timerEndTimeMs = 0;
   let timerGeneration = 0;
   let timerFadeStartTimeout = null;
   let timerFadeInterval = null;
   let isTimerVolumeFading = false;
+  let manualStopFadeInterval = null;
+  let manualStopFadeGen = 0;
+  let isManualFadeStopping = false;
+  let manualStopFadeTrackId = null;
   let lastTimerStopToastAt = 0;
   let lastTrackStartAt = 0;
   let timerFadeOutEnabled = (function() {
     try { return localStorage.getItem('mishil_timer_fadeout') !== 'false'; } catch (e) { return true; }
   })();
+
+  function cancelManualStopFade(restoreVolume = true) {
+    manualStopFadeGen++;
+    if (manualStopFadeInterval) {
+      clearInterval(manualStopFadeInterval);
+      manualStopFadeInterval = null;
+    }
+    const wasFading = isManualFadeStopping;
+    const fadingTrack = manualStopFadeTrackId;
+    isManualFadeStopping = false;
+    manualStopFadeTrackId = null;
+    if (fadingTrack && audioMap[fadingTrack]) {
+      cancelElementFade(audioMap[fadingTrack], restoreVolume);
+    }
+    if (restoreVolume && wasFading && isNativeAudio()) {
+      try { nativeAudioSend({ type: 'AUDIO_VOLUME', value: 1.0, isFadeStep: true }); } catch (e) {}
+    }
+  }
+
+  function stopNativeAudioWithOptionalFade(useFade, onDone) {
+    cancelManualStopFade(false);
+    resetActiveTimerUI(false);
+    nativeAudioSend({ type: 'AUDIO_TIMER', minutes: 0, fadeOut: timerFadeOutEnabled });
+
+    if (!useFade) {
+      nativeAudioSend({ type: 'AUDIO_STOP' });
+      nativeAudioSend({ type: 'AUDIO_VOLUME', value: 1.0, isFadeStep: true });
+      currentTrackId = null;
+      if (typeof onAudioPlaybackStopped === 'function') onAudioPlaybackStopped();
+      updatePlayerUI();
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+
+    const fadeGen = ++manualStopFadeGen;
+    const targetId = currentTrackId;
+    isManualFadeStopping = true;
+    manualStopFadeTrackId = targetId;
+    updatePlayerUI();
+
+    const steps = 18;
+    const stepMs = Math.max(40, Math.floor(MANUAL_STOP_FADE_MS / steps));
+    let step = 0;
+    manualStopFadeInterval = setInterval(() => {
+      if (fadeGen !== manualStopFadeGen || !isManualFadeStopping || currentTrackId !== targetId) {
+        clearInterval(manualStopFadeInterval);
+        manualStopFadeInterval = null;
+        return;
+      }
+      step++;
+      const progress = Math.min(1, step / steps);
+      const nextVol = Math.max(0.02, Number(Math.pow(1 - progress, 2).toFixed(3)));
+      nativeAudioSend({ type: 'AUDIO_VOLUME', value: nextVol, isFadeStep: true });
+      if (step >= steps) {
+        clearInterval(manualStopFadeInterval);
+        manualStopFadeInterval = null;
+        isManualFadeStopping = false;
+        manualStopFadeTrackId = null;
+        nativeAudioSend({ type: 'AUDIO_STOP' });
+        // Mevcut Build 75/76/77 cihazlarda userVolume kısık kalmasın diye 1.0'a sıfırla
+        nativeAudioSend({ type: 'AUDIO_VOLUME', value: 1.0, isFadeStep: true });
+        currentTrackId = null;
+        if (typeof onAudioPlaybackStopped === 'function') onAudioPlaybackStopped();
+        updatePlayerUI();
+        if (typeof onDone === 'function') onDone();
+      }
+    }, stepMs);
+  }
 
   function notifyTimerStoppedOnce(message) {
     const now = Date.now();
@@ -8610,8 +8715,9 @@
     if (disp) disp.textContent = trEnDe('Sürekli Çal', 'Continuous Loop', 'Endlosschleife');
   }
 
-  function togglePlayTrack(trackId) {
+  function togglePlayTrack(trackId, opts) {
     hapticSelection();
+    const options = (opts && typeof opts === 'object') ? opts : {};
     const track = SOUND_TRACKS.find(t => t.id === trackId);
     if (!track) return;
     if (unavailableTracks.has(trackId)) {
@@ -8634,20 +8740,21 @@
       return;
     }
 
+    // Fade sürerken kullanıcı aynı parçada durdur butonuna 2. kez basarsa anında kapat
+    const forceImmediateStop = Boolean(options.immediate) || (isStoppingSameTrack && isManualFadeStopping && manualStopFadeTrackId === trackId);
+    const shouldFadeOnStop = Boolean(timerFadeOutEnabled) && !forceImmediateStop && !(!isSubscriptionCurrentlyActive() && freeSoundPreviewTrackId === trackId);
+
     // Native mod: ses çalma arka planda/kilitli ekranda çalışsın diye native tarafta
     if (isNativeAudio()) {
       if (currentTrackId === trackId) {
-        resetActiveTimerUI(true);
-        nativeAudioSend({ type: 'AUDIO_TIMER', minutes: 0, fadeOut: timerFadeOutEnabled });
-        nativeAudioSend({ type: 'AUDIO_STOP' });
-        currentTrackId = null;
-        if (typeof onAudioPlaybackStopped === 'function') onAudioPlaybackStopped();
+        stopNativeAudioWithOptionalFade(shouldFadeOnStop);
+        return;
       } else {
+        cancelManualStopFade(true);
         lastTrackStartAt = Date.now();
-        if (isTimerVolumeFading) {
-          isTimerVolumeFading = false;
-          nativeAudioSend({ type: 'AUDIO_VOLUME', value: 1.0 });
-        }
+        isTimerVolumeFading = false;
+        // Önceki fade adımından kalabilecek düşük sesi yeni parça başlamadan 1.0'a çıkar
+        nativeAudioSend({ type: 'AUDIO_VOLUME', value: 1.0, isFadeStep: true });
         nativeAudioSend({
           type: 'AUDIO_PLAY',
           id: trackId,
@@ -8680,13 +8787,33 @@
 
     if (currentTrackId === trackId) {
       resetActiveTimerUI(false);
-      fadeOutAudio(aud, 600, () => {
-        currentTrackId = null;
+      if (shouldFadeOnStop) {
+        cancelManualStopFade(false);
+        const fadeGen = ++manualStopFadeGen;
+        isManualFadeStopping = true;
+        manualStopFadeTrackId = trackId;
         updatePlayerUI();
-      });
-      currentTrackId = null;
-      if (typeof onAudioPlaybackStopped === 'function') onAudioPlaybackStopped();
+        fadeOutAudio(aud, MANUAL_STOP_FADE_MS, () => {
+          if (fadeGen !== manualStopFadeGen) return;
+          isManualFadeStopping = false;
+          manualStopFadeTrackId = null;
+          currentTrackId = null;
+          if (typeof onAudioPlaybackStopped === 'function') onAudioPlaybackStopped();
+          updatePlayerUI();
+        });
+      } else {
+        cancelManualStopFade(true);
+        cancelElementFade(aud, true);
+        try { aud.pause(); } catch (e) {}
+        try { aud.volume = 1.0; } catch (e) {}
+        currentTrackId = null;
+        if (typeof onAudioPlaybackStopped === 'function') onAudioPlaybackStopped();
+        updatePlayerUI();
+      }
+      return;
     } else {
+      // Mevcut kısılmış sesi 1.0'a zıplatmadan (pop önleme) yeni 500ms fade-out'a devret
+      cancelManualStopFade(false);
       lastTrackStartAt = Date.now();
       const oldAud = currentTrackId ? audioMap[currentTrackId] : null;
       if (oldAud) {
@@ -8717,15 +8844,19 @@
     if (currentTrackId) {
       const track = SOUND_TRACKS.find(t => t.id === currentTrackId);
       const dispTitle = track ? getSoundTitle(track) : trEnDe('Çalıyor', 'Playing', 'Läuft');
-      const timerTag = activeTimerMinutes > 0
-        ? trEnDe(` • ⏱️ ${activeTimerMinutes} dk`, ` • ⏱️ ${activeTimerMinutes} min`, ` • ⏱️ ${activeTimerMinutes} Min.`)
-        : trEnDe(' • Kesintisiz Döngü', ' • Continuous Loop', ' • Endlosschleife');
+      const timerTag = isManualFadeStopping
+        ? trEnDe(' • 🔉 Kısılıyor...', ' • 🔉 Fading out...', ' • 🔉 Blendet aus...')
+        : (activeTimerMinutes > 0
+          ? trEnDe(` • ⏱️ ${activeTimerMinutes} dk`, ` • ⏱️ ${activeTimerMinutes} min`, ` • ⏱️ ${activeTimerMinutes} Min.`)
+          : trEnDe(' • Kesintisiz Döngü', ' • Continuous Loop', ' • Endlosschleife'));
       if (floatingBar) floatingBar.style.display = 'flex';
       if (miniName) miniName.textContent = dispTitle;
       if (miniStatus) miniStatus.textContent = `${trEnDe('Stüdyo Master', 'Studio Master', 'Studio-Master')}${timerTag}`;
       if (miniBtn) miniBtn.textContent = '❚❚';
       if (miniWaves) miniWaves.style.display = 'flex';
-      if (quickSoundSub) quickSoundSub.textContent = track ? `${trEnDe('Çalıyor', 'Playing', 'Läuft')}: ${dispTitle.replace(/^[^\wÇĞİÖŞÜçğıöşüÄÖÜäöüß]+/, '')}` : trEnDe('Çalıyor...', 'Playing...', 'Läuft...');
+      if (quickSoundSub) quickSoundSub.textContent = isManualFadeStopping
+        ? trEnDe('🔉 Kademeli kapanıyor...', '🔉 Fading out...', '🔉 Blendet aus...')
+        : (track ? `${trEnDe('Çalıyor', 'Playing', 'Läuft')}: ${dispTitle.replace(/^[^\wÇĞİÖŞÜçğıöşüÄÖÜäöüß]+/, '')}` : trEnDe('Çalıyor...', 'Playing...', 'Läuft...'));
     } else {
       if (floatingBar) floatingBar.style.display = 'none';
       if (miniStatus) miniStatus.textContent = trEnDe('Duraklatıldı', 'Paused', 'Pausiert');
@@ -8735,11 +8866,12 @@
     }
   }
 
-  function stopActiveAudioTrack() {
+  function stopActiveAudioTrack(opts) {
     clearFreeSoundPreviewTimer();
     if (currentTrackId) {
-      togglePlayTrack(currentTrackId);
+      togglePlayTrack(currentTrackId, opts);
     } else {
+      cancelManualStopFade(false);
       const floatingBar = document.getElementById('global-floating-mini-player');
       if (floatingBar) floatingBar.style.display = 'none';
     }
@@ -8764,8 +8896,8 @@
     }
     if (sub) {
       sub.textContent = timerFadeOutEnabled
-        ? trEnDe("Süre biterken son 30 sn'de sesi yavaşça azaltır", 'Gently lowers volume during the final 30s', 'Senkt die Lautstärke in den letzten 30 Sek. sanft ab')
-        : trEnDe("Süre dolduğunda sesi azaltmadan doğrudan kapatır", 'Stops immediately when the timer ends', 'Beendet die Wiedergabe direkt nach Ablauf des Timers');
+        ? trEnDe("Süre biterken (son 30 sn) ve durdururken sesi yavaşça azaltır", 'Gently lowers volume when stopping & in final 30s', 'Senkt die Lautstärke beim Stoppen & in den letzten 30 Sek.')
+        : trEnDe("Süre dolduğunda veya durdurunca sesi doğrudan kapatır", 'Stops immediately when timer ends or stopped', 'Beendet die Wiedergabe direkt beim Stoppen oder Timer-Ende');
     }
     if (icon) {
       icon.textContent = timerFadeOutEnabled ? '🔉' : '⏱️';
@@ -8784,7 +8916,7 @@
     const freeCapMs = isCappedByFreePreview ? Math.max(0, getRemainingFreeSoundPreviewMs()) : Infinity;
     if (isCappedByFreePreview && freeCapMs <= 0) {
       sealFreeSoundPreviewUsed();
-      stopActiveAudioTrack();
+      stopActiveAudioTrack({ immediate: true });
       openVipRenewalModal('sound_preview_ended');
       return;
     }
@@ -8797,37 +8929,10 @@
     const remainingMinutesDecimal = Math.max(0.0001, Number((effectiveMs / 60000).toFixed(6)));
 
     if (isNativeAudio()) {
+      // Tek yetkili zamanlayıcı & fade-out motoru: nativeAudioPlayer.ts (ekran kilitli olsa bile kesintisiz çalışır,
+      // çift WebView/Native fade çatışması ve çift AUDIO_STOP yarışı oluşmaz).
       if (updateNativeTimer) {
         nativeAudioSend({ type: 'AUDIO_TIMER', minutes: remainingMinutesDecimal, fadeOut: useFade });
-      }
-      if (useFade) {
-        timerFadeStartTimeout = setTimeout(() => {
-          if (gen !== timerGeneration || !currentTrackId) return;
-          isTimerVolumeFading = true;
-          const steps = 20;
-          const stepMs = Math.max(250, Math.floor(fadeDurationMs / steps));
-          let step = 0;
-          timerFadeInterval = setInterval(() => {
-            if (gen !== timerGeneration || !currentTrackId) {
-              clearTimerFadeSchedules(true);
-              return;
-            }
-            step++;
-            const nextVol = Math.max(0.03, Number((1 - step / steps).toFixed(2)));
-            nativeAudioSend({ type: 'AUDIO_VOLUME', value: nextVol });
-            if (step >= steps) {
-              clearInterval(timerFadeInterval);
-              timerFadeInterval = null;
-              isTimerVolumeFading = false;
-              nativeAudioSend({ type: 'AUDIO_STOP' });
-              nativeAudioSend({ type: 'AUDIO_VOLUME', value: 1.0 });
-              currentTrackId = null;
-              resetActiveTimerUI(false);
-              updatePlayerUI();
-              notifyTimerStoppedOnce(trEnDe('💤 Ses kademeli kısılarak kapatıldı', '💤 Sound gently faded out and stopped', '💤 Klang sanft ausgeblendet und beendet'));
-            }
-          }, stepMs);
-        }, fadeStartDelayMs);
       }
       return;
     }
@@ -8876,7 +8981,7 @@
       scheduleTimerWithRemainingMs(remainingMs, true);
     }
     showToast(timerFadeOutEnabled
-      ? trEnDe('🔉 Kademeli kısarak kapatma aktif (son 30 sn)', '🔉 Gentle fade-out enabled (final 30s)', '🔉 Sanftes Ausblenden aktiviert (letzte 30 Sek.)')
+      ? trEnDe('🔉 Kademeli kısarak kapatma aktif (durdururken & son 30 sn)', '🔉 Gentle fade-out enabled (on stop & final 30s)', '🔉 Sanftes Ausblenden aktiviert (beim Stoppen & letzte 30 Sek.)')
       : trEnDe('⏱️ Kademeli kısma kapatıldı (doğrudan kapanış)', '⏱️ Gentle fade-out disabled (stops directly)', '⏱️ Sanftes Ausblenden deaktiviert (direktes Ende)'));
   }
 
@@ -8906,7 +9011,7 @@
           const remPreviewMs = Math.max(0, getRemainingFreeSoundPreviewMs());
           if (remPreviewMs <= 0) {
             sealFreeSoundPreviewUsed();
-            stopActiveAudioTrack();
+            stopActiveAudioTrack({ immediate: true });
             openVipRenewalModal('sound_preview_ended');
             return;
           }
