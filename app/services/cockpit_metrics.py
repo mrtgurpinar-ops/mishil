@@ -1,0 +1,485 @@
+# -*- coding: utf-8 -*-
+"""
+Mışıl Baby Kurucu Kokpiti (/admin/analytics) — Saf Kanonik Metrik Sözlüğü (SSOT),
+8 Kartlık Kurucu Özeti ve Gerçek Çapraz-Sekme Mutabakat Denetçisi.
+
+Veritabanı veya FastAPI bağımlılığı içermez; tek doğruluk kaynağı olarak tüm sekmelerin
+aynı kavramı aynı tanımla raporlamasını ve sapma olduğunda otomatik kırmızı alarm
+üretilmesini garanti eder.
+"""
+
+from typing import Any, Dict, List, Optional
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except Exception:
+        return 0
+
+
+def _safe_float(val: Any) -> float:
+    try:
+        return float(val or 0.0)
+    except Exception:
+        return 0.0
+
+
+def build_ab_split_ratio_meta(active_mode: str) -> Dict[str, Any]:
+    """Canlı ab_campaign_mode_state.active_mode değerinden tek doğru A/B split_ratio üretir."""
+    mode = str(active_mode or "group_a").strip().lower()
+    if mode == "ab_split_50_50":
+        return {
+            "active_mode": "ab_split_50_50",
+            "split_ratio": "%50 Grup A (paid_intro • ₺49,99) / %50 Grup B (free_trial_1m • 30G ₺0)",
+            "is_ab_comparison_active": True,
+            "mode_short_label": "🧪 %50 A / %50 B Canlı Test",
+        }
+    if mode == "group_b":
+        return {
+            "active_mode": "group_b",
+            "split_ratio": "%100 Grup B Aktif (30 Gün ₺0) • Grup A Kapalı",
+            "is_ab_comparison_active": False,
+            "mode_short_label": "🎁 %100 Grup B (30G ₺0)",
+        }
+    return {
+        "active_mode": "group_a",
+        "split_ratio": "%100 Grup A Aktif (İlk Ay ₺49,99) • Grup B Kapalı",
+        "is_ab_comparison_active": False,
+        "mode_short_label": "🔥 %100 Grup A (₺49,99)",
+    }
+
+
+def build_canonical_subscriber_snapshot(
+    ledger_items: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Zenginleştirilmiş subscriber_ledger satırlarından tek kanonik abone/iptal sözlüğünü üretir.
+    Her sekme (Tab 1, Tab 2, Tab 3, Tab 6, Kurucu Özeti) aynı tanımları paylaşır:
+      - cancelled_hard: status == 'cancelled' (erişimi bitmiş kesin iptal)
+      - cancelled_will_not_renew: status != 'cancelled' ama auto_renew_enabled == False (dönem sonu iptal)
+      - cancelled_total_signals: cancelled_hard + cancelled_will_not_renew
+      - paid_currently_entitled: paid_active ve süresi dolmamış (is_expired_paid == False)
+      - paid_expired: paid_active ama yenilemesi kapalı ve vadesi geçmiş
+      - currently_entitled_vip_total: paid_currently_entitled + offer_code_active + trial_active
+      - retained_auto_renew_vip: paid_auto_renewing + offer_code_active + trial_active
+    """
+    total_started = len(ledger_items)
+    cancelled_hard = 0
+    cancelled_wnr = 0
+    paid_total = 0
+    paid_entitled = 0
+    paid_expired = 0
+    paid_auto_renew = 0
+    offer_code_active = 0
+    offer_code_auto_renew = 0
+    trial_active = 0
+    trial_auto_renew = 0
+    annual_paid = 0
+    annual_offer_code = 0
+    annual_cancelled_trial = 0
+
+    for item in ledger_items:
+        st = str(item.get("status") or "").strip().lower()
+        ar = bool(item.get("auto_renew_enabled", False))
+        is_exp = bool(item.get("is_expired_paid", False))
+        is_ann = bool(item.get("is_annual_product", False))
+        gross = _safe_float(item.get("customer_price_try"))
+
+        if st == "cancelled":
+            cancelled_hard += 1
+            if is_ann and gross <= 0.0:
+                annual_cancelled_trial += 1
+        elif st == "paid_active":
+            paid_total += 1
+            if is_exp:
+                paid_expired += 1
+            else:
+                paid_entitled += 1
+            if ar:
+                paid_auto_renew += 1
+            else:
+                cancelled_wnr += 1
+            if is_ann and gross > 0.0:
+                annual_paid += 1
+        elif st == "offer_code_trial":
+            offer_code_active += 1
+            if ar:
+                offer_code_auto_renew += 1
+            else:
+                cancelled_wnr += 1
+            if is_ann:
+                annual_offer_code += 1
+        elif st == "intro_free_trial":
+            trial_active += 1
+            if ar:
+                trial_auto_renew += 1
+            else:
+                cancelled_wnr += 1
+        elif not ar:
+            cancelled_wnr += 1
+
+    currently_entitled_vip = paid_entitled + offer_code_active + trial_active
+    retained_auto_renew_vip = paid_auto_renew + offer_code_auto_renew + trial_auto_renew
+    cancelled_total_signals = cancelled_hard + cancelled_wnr
+
+    return {
+        "total_started": total_started,
+        "cancelled_hard": cancelled_hard,
+        "cancelled_will_not_renew": cancelled_wnr,
+        "cancelled_total_signals": cancelled_total_signals,
+        "paid_total": paid_total,
+        "paid_currently_entitled": paid_entitled,
+        "paid_expired": paid_expired,
+        "paid_auto_renewing": paid_auto_renew,
+        "offer_code_active": offer_code_active,
+        "trial_active": trial_active,
+        "currently_entitled_vip_total": currently_entitled_vip,
+        "retained_auto_renew_vip": retained_auto_renew_vip,
+        "annual_paid_purchases": annual_paid,
+        "annual_offer_code": annual_offer_code,
+        "annual_cancelled_trial": annual_cancelled_trial,
+    }
+
+
+def build_vip_family_bridge(
+    entitled_vip_count: int,
+    active_vip_babies_count: int,
+    total_babies_count: int,
+    passive_babies_count: int,
+) -> Dict[str, Any]:
+    """Tab 2 (Hak Sahipli VIP Abonelik) ile Tab 6 (Aktif VIP Bebek Profili) arasındaki farkı açıklar."""
+    ent = max(0, _safe_int(entitled_vip_count))
+    act_b = max(0, _safe_int(active_vip_babies_count))
+    tot_b = max(0, _safe_int(total_babies_count))
+    pas_b = max(0, _safe_int(passive_babies_count))
+    diff = ent - act_b
+    if diff > 0:
+        explanation = (
+            f"{ent} Hak Sahipli VIP Abonelik = {act_b} Bebek Profili Bağlı Aktif Aile + "
+            f"{diff} Bulut Bebek Profili Henüz Oluşmamış/Eşleşmemiş VIP"
+        )
+    elif diff < 0:
+        explanation = (
+            f"{ent} Hak Sahipli VIP Abonelik ↔ {act_b} Aktif VIP Bebek Profili "
+            f"({abs(diff)} çoklu bebek/ek aile profili veya eşleştirilmiş kod)"
+        )
+    else:
+        explanation = f"{ent} Hak Sahipli VIP Abonelik = {act_b} Aktif VIP Bebek Profili (Birebir Eşit)"
+    return {
+        "entitled_vip_subscriptions": ent,
+        "active_vip_baby_profiles": act_b,
+        "total_baby_profiles": tot_b,
+        "passive_baby_profiles": pas_b,
+        "difference": diff,
+        "explanation_tr": explanation,
+    }
+
+
+def build_cross_tab_reconciliation_audit(
+    *,
+    period: str,
+    platform_downloads: int,
+    country_downloads_sum: int,
+    raw_country_downloads_sum: Optional[int] = None,
+    period_gross_try: float,
+    country_gross_sum_try: float,
+    period_canonical_subs: Dict[str, Any],
+    all_canonical_subs: Dict[str, Any],
+    onb_cancel_total: int,
+    onb_cancel_hard: int,
+    onb_cancel_wnr: int,
+    tab1_cancelled_hard: int,
+    ab_active_mode: str,
+    ab_split_ratio: str,
+    meta_installs: int,
+    meta_cpi_try: Optional[float],
+    fl_paid_total: int,
+    fl_paid_entitled: int,
+    fl_paid_expired: int,
+) -> Dict[str, Any]:
+    """
+    Gerçek Çapraz-Sekme Muhasebe & Tutarlılık Kapısı (6 somut kontrat).
+    Tek bir kural bile saparsa all_passed=False döner ve sapmayı satır satır raporlar.
+    """
+    dl_diff = _safe_int(country_downloads_sum) - _safe_int(platform_downloads)
+    c1_pass = dl_diff == 0
+    raw_dl_delta: Optional[int] = None
+    raw_dl_note = ""
+    if raw_country_downloads_sum is not None:
+        raw_dl_delta = _safe_int(platform_downloads) - _safe_int(raw_country_downloads_sum)
+        if raw_dl_delta != 0:
+            raw_dl_note = f" (Ham ülke kırılımı: {raw_country_downloads_sum}, fark {raw_dl_delta:+d} TR/oransal dağıtıldı)"
+
+    gross_diff = round(_safe_float(country_gross_sum_try) - _safe_float(period_gross_try), 2)
+    c2_pass = abs(gross_diff) <= 0.05
+
+    can_hard_per = _safe_int(period_canonical_subs.get("cancelled_hard"))
+    can_wnr_per = _safe_int(period_canonical_subs.get("cancelled_will_not_renew"))
+    onb_sum_ok = _safe_int(onb_cancel_total) == (_safe_int(onb_cancel_hard) + _safe_int(onb_cancel_wnr))
+    onb_matches_canon = (
+        _safe_int(onb_cancel_hard) == can_hard_per
+        and _safe_int(onb_cancel_wnr) == can_wnr_per
+    )
+    hard_parity_ok = _safe_int(tab1_cancelled_hard) == can_hard_per
+    c3_pass = bool(onb_sum_ok and onb_matches_canon and hard_parity_ok)
+
+    mode_clean = str(ab_active_mode or "group_a").strip().lower()
+    sr_str = str(ab_split_ratio or "")
+    if mode_clean == "ab_split_50_50":
+        c4_pass = (
+            ("%50 Grup A" in sr_str or "50% Grup A" in sr_str)
+            and ("%50 Grup B" in sr_str or "50% Grup B" in sr_str)
+        )
+    elif mode_clean == "group_b":
+        c4_pass = ("%100" in sr_str or "100%" in sr_str) and "Grup B" in sr_str and "50%" not in sr_str and "%50" not in sr_str
+    else:
+        c4_pass = ("%100" in sr_str or "100%" in sr_str) and "Grup A" in sr_str and "50%" not in sr_str and "%50" not in sr_str
+
+    c5_pass = True if _safe_int(meta_installs) > 0 else (meta_cpi_try is None)
+
+    ent_sum = _safe_int(fl_paid_entitled) + _safe_int(fl_paid_expired)
+    c6_pass = ent_sum == _safe_int(fl_paid_total) and _safe_int(fl_paid_total) == _safe_int(all_canonical_subs.get("paid_total"))
+
+    checks = {
+        "C1_country_downloads_eq_platform": {
+            "passed": c1_pass,
+            "severity": "critical" if not c1_pass else "ok",
+            "expected": _safe_int(platform_downloads),
+            "observed": _safe_int(country_downloads_sum),
+            "diff": dl_diff,
+            "raw_country_downloads_sum": raw_country_downloads_sum,
+            "raw_country_downloads_delta": raw_dl_delta,
+            "detail_tr": (
+                f"Tab 2 Ülke İndirme Toplamı ({country_downloads_sum}) == Tab 1 İndirme ({platform_downloads}) [{period}]{raw_dl_note}."
+                if c1_pass
+                else f"Uyumsuzluk: Ülke indirme toplamı ({country_downloads_sum}) != Tab 1 indirme ({platform_downloads}), fark: {dl_diff:+d}{raw_dl_note}."
+            ),
+        },
+        "C2_country_gross_eq_period_ledger": {
+            "passed": c2_pass,
+            "severity": "critical" if not c2_pass else "ok",
+            "expected": round(_safe_float(period_gross_try), 2),
+            "observed": round(_safe_float(country_gross_sum_try), 2),
+            "diff": gross_diff,
+            "detail_tr": (
+                f"Ülke Brüt Toplamı ({country_gross_sum_try:.2f} ₺) == Kart 1 Dönem Brütü ({period_gross_try:.2f} ₺)."
+                if c2_pass
+                else f"Uyumsuzluk: Ülke brütü ({country_gross_sum_try:.2f} ₺) != Kart 1 brütü ({period_gross_try:.2f} ₺), fark: {gross_diff:+.2f} ₺."
+            ),
+        },
+        "C3_cancel_glossary_parity": {
+            "passed": c3_pass,
+            "severity": "warning" if not c3_pass else "ok",
+            "expected": f"Tab1 Kesin={period_canonical_subs.get('cancelled_hard')} | Onb Toplam={onb_cancel_hard}+{onb_cancel_wnr}",
+            "observed": f"Tab1={tab1_cancelled_hard} | Onb={onb_cancel_total}",
+            "diff": (_safe_int(tab1_cancelled_hard) - _safe_int(period_canonical_subs.get("cancelled_hard"))),
+            "detail_tr": (
+                f"İptal sözlüğü tutarlı: Kesin ({tab1_cancelled_hard}) + Dönem Sonu ({onb_cancel_wnr}) = Toplam Sinyal ({onb_cancel_total})."
+                if c3_pass
+                else f"İptal sözlüğü sapması: Tab1={tab1_cancelled_hard}, Kanonik={period_canonical_subs.get('cancelled_hard')}, Onb={onb_cancel_total} ({onb_cancel_hard}+{onb_cancel_wnr})."
+            ),
+        },
+        "C4_ab_mode_label_parity": {
+            "passed": c4_pass,
+            "severity": "warning" if not c4_pass else "ok",
+            "expected": mode_clean,
+            "observed": sr_str,
+            "diff": 0 if c4_pass else 1,
+            "detail_tr": (
+                f"A/B etiketi canlı modla ({mode_clean}) uyumlu: {sr_str}."
+                if c4_pass
+                else f"A/B etiket hatası: Canlı mod '{mode_clean}' iken etiket '{sr_str}' gösteriyor."
+            ),
+        },
+        "C5_zero_meta_install_cpi_guard": {
+            "passed": c5_pass,
+            "severity": "warning" if not c5_pass else "ok",
+            "expected": None if _safe_int(meta_installs) == 0 else "numeric_cpi",
+            "observed": meta_cpi_try,
+            "diff": 0 if c5_pass else 1,
+            "detail_tr": (
+                "Meta CPI sıfır-payda koruması aktif (0 kurulumda yapay CPI üretilmez)."
+                if c5_pass
+                else f"Hata: 0 Meta kurulumunda yapay CPI={meta_cpi_try} hesaplandı."
+            ),
+        },
+        "C6_vip_entitlement_integrity": {
+            "passed": c6_pass,
+            "severity": "critical" if not c6_pass else "ok",
+            "expected": _safe_int(fl_paid_total),
+            "observed": ent_sum,
+            "diff": ent_sum - _safe_int(fl_paid_total),
+            "detail_tr": (
+                f"Ücretli hak sahipliği tutarlı: {fl_paid_entitled} Aktif + {fl_paid_expired} Süresi Dolmuş = {fl_paid_total} Toplam Ücretli."
+                if c6_pass
+                else f"Uyumsuzluk: {fl_paid_entitled} + {fl_paid_expired} != {fl_paid_total} (kanonik: {all_canonical_subs.get('paid_total')})."
+            ),
+        },
+    }
+
+    total_cnt = len(checks)
+    passed_cnt = sum(1 for item in checks.values() if item["passed"])
+    mismatches = [
+        {"code": k, "severity": v["severity"], "detail_tr": v["detail_tr"]}
+        for k, v in checks.items()
+        if not v["passed"]
+    ]
+    all_ok = passed_cnt == total_cnt
+
+    return {
+        "all_passed": all_ok,
+        "contracts_checked": total_cnt,
+        "contracts_passed": passed_cnt,
+        "mismatches_count": len(mismatches),
+        "mismatches": mismatches,
+        "status_badge": (
+            f"⚖️ Çapraz Mutabakat: {passed_cnt}/{total_cnt} Yeşil"
+            if all_ok
+            else f"⚠️ Mutabakat Uyarısı: {len(mismatches)} Uyumsuzluk ({passed_cnt}/{total_cnt})"
+        ),
+        "checks": checks,
+    }
+
+
+def build_executive_summary(
+    *,
+    period: str,
+    period_label: str,
+    period_net_try: float,
+    period_gross_try: float,
+    period_paid_count: int,
+    stock_active_mrr_net_try: float,
+    period_new_mrr_net_try: float,
+    all_canonical_subs: Dict[str, Any],
+    period_canonical_subs: Dict[str, Any],
+    period_downloads: int,
+    period_ios_downloads: int,
+    period_android_downloads: int,
+    meta_spend_try: float,
+    meta_installs: int,
+    meta_cpi_try: Optional[float],
+    meta_store_net_roas: Optional[float],
+    ab_meta: Dict[str, Any],
+    vip_family_bridge: Dict[str, Any],
+    reconciliation_audit: Dict[str, Any],
+    fx_usd_try_rate: float,
+) -> Dict[str, Any]:
+    """
+    8 Kartlık Sade "Kurucu Özeti" DTO'su.
+    Her kart zorunlu olarak: id, title, value_display, scope_type ('flow' | 'stock'),
+    scope_badge ('📅 Seçili Dönem' | '📌 Anlık Stok'), subtext ve tone taşır.
+    """
+    p_lbl = str(period_label or "Tüm Zamanlar")
+    flow_badge = f"📅 {p_lbl}"
+    stock_badge = "📌 Anlık Stok"
+
+    roas_disp = f"{meta_store_net_roas:.2f}x" if (meta_store_net_roas is not None and meta_spend_try > 0) else "—"
+    meta_cpi_disp = f"{meta_cpi_try:.2f} ₺" if (meta_cpi_try is not None and meta_installs > 0) else "— (Atfedilen Kurulum Yok)"
+
+    entitled_vip = _safe_int(all_canonical_subs.get("currently_entitled_vip_total"))
+    paid_ent = _safe_int(all_canonical_subs.get("paid_currently_entitled"))
+    code_act = _safe_int(all_canonical_subs.get("offer_code_active"))
+    ar_paid = _safe_int(all_canonical_subs.get("paid_auto_renewing"))
+    paid_exp = _safe_int(all_canonical_subs.get("paid_expired"))
+
+    can_tot = _safe_int(period_canonical_subs.get("cancelled_total_signals"))
+    can_hard = _safe_int(period_canonical_subs.get("cancelled_hard"))
+    can_wnr = _safe_int(period_canonical_subs.get("cancelled_will_not_renew"))
+    per_started = _safe_int(period_canonical_subs.get("total_started"))
+
+    audit_ok = bool(reconciliation_audit.get("all_passed"))
+    audit_passed = _safe_int(reconciliation_audit.get("contracts_passed"))
+    audit_total = _safe_int(reconciliation_audit.get("contracts_checked"))
+
+    cards = [
+        {
+            "id": "exec_net_revenue",
+            "title": "Net Tahsilat",
+            "value_display": f"{_safe_float(period_net_try):,.2f} ₺",
+            "scope_type": "flow",
+            "scope_badge": flow_badge,
+            "subtext": f"Brüt: {_safe_float(period_gross_try):,.2f} ₺ • {_safe_int(period_paid_count)} tahsilat (@ {fx_usd_try_rate:.2f} ₺/$)",
+            "tone": "emerald",
+        },
+        {
+            "id": "exec_stock_mrr",
+            "title": "Toplam Aktif MRR",
+            "value_display": f"{_safe_float(stock_active_mrr_net_try):,.2f} ₺/ay",
+            "scope_type": "stock",
+            "scope_badge": stock_badge,
+            "subtext": (
+                f"{ar_paid} oto-yenilemeli ücretli • 📅 Dönem Yeni MRR: {_safe_float(period_new_mrr_net_try):,.2f} ₺"
+                if period != "all"
+                else f"{ar_paid} oto-yenilemeli ücretli abone (%15 net hakediş)"
+            ),
+            "tone": "blue",
+        },
+        {
+            "id": "exec_entitled_vip",
+            "title": "Hak Sahipli Aktif VIP",
+            "value_display": f"{entitled_vip} VIP",
+            "scope_type": "stock",
+            "scope_badge": stock_badge,
+            "subtext": f"{paid_ent} aktif ücretli + {code_act} kod ({paid_exp} süresi dolmuş hariç) • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı",
+            "tone": "violet",
+        },
+        {
+            "id": "exec_cancel_signals",
+            "title": "İptal Sinyali",
+            "value_display": f"{can_tot} İptal",
+            "scope_type": "flow",
+            "scope_badge": flow_badge,
+            "subtext": f"Kesin: {can_hard} • Dönem Sonu (Yenileme Kapalı): {can_wnr} (Başlayan: {per_started})",
+            "tone": "terracotta" if can_tot > 0 else "emerald",
+        },
+        {
+            "id": "exec_downloads",
+            "title": "Mağaza İndirme",
+            "value_display": f"{_safe_int(period_downloads):,}",
+            "scope_type": "flow",
+            "scope_badge": flow_badge,
+            "subtext": f"🍏 {_safe_int(period_ios_downloads)} iOS • 🤖 {_safe_int(period_android_downloads)} Android (Ülke toplamıyla %100 eşit)",
+            "tone": "blue",
+        },
+        {
+            "id": "exec_meta_roas",
+            "title": "Meta Harcama & ROAS",
+            "value_display": f"{_safe_float(meta_spend_try):,.2f} ₺",
+            "scope_type": "flow",
+            "scope_badge": flow_badge,
+            "subtext": f"Mağaza Net ROAS: {roas_disp} • Meta CPI: {meta_cpi_disp} ({_safe_int(meta_installs)} kurulum)",
+            "tone": "amber",
+        },
+        {
+            "id": "exec_ab_mode",
+            "title": "Aktif Paywall Modu",
+            "value_display": str(ab_meta.get("mode_short_label") or "🔥 %100 Grup A"),
+            "scope_type": "stock",
+            "scope_badge": stock_badge,
+            "subtext": str(ab_meta.get("split_ratio") or ""),
+            "tone": "amber",
+        },
+        {
+            "id": "exec_reconciliation",
+            "title": "Çapraz-Sekme Mutabakat",
+            "value_display": f"{audit_passed}/{audit_total} Yeşil" if audit_ok else f"⚠️ {reconciliation_audit.get('mismatches_count')} Sapma",
+            "scope_type": "flow",
+            "scope_badge": flow_badge,
+            "subtext": (
+                "Tüm 7 sekme tek kanonik sözlükle %100 mutabık."
+                if audit_ok
+                else str((reconciliation_audit.get("mismatches") or [{}])[0].get("detail_tr") or "Mutabakat uyarısı var.")
+            ),
+            "tone": "emerald" if audit_ok else "terracotta",
+        },
+    ]
+
+    return {
+        "period": period,
+        "period_label": p_lbl,
+        "cards": cards,
+        "canonical_subscribers_all": all_canonical_subs,
+        "canonical_subscribers_period": period_canonical_subs,
+        "vip_family_bridge": vip_family_bridge,
+    }

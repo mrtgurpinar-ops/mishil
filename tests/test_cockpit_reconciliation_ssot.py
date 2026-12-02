@@ -1,0 +1,364 @@
+from datetime import datetime, timedelta, timezone
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api.v1.endpoints.analytics import (
+    get_resilient_analytics_summary,
+    invalidate_analytics_summary_cache,
+)
+from app.db.base import get_db
+from app.db.models import (
+    AppInstallSignal,
+    Base,
+    MetaAdDailyMetric,
+    StoreDailyMetric,
+    StoreSyncState,
+    SubscriberLedger,
+    SubscriptionLifecycleEvent,
+)
+from app.main import app
+from app.services.cockpit_metrics import (
+    build_ab_split_ratio_meta,
+    build_canonical_subscriber_snapshot,
+    build_cross_tab_reconciliation_audit,
+)
+
+
+def _make_memory_session():
+    eng = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=eng)
+    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    return eng, SessionCls
+
+
+def _tr_dates():
+    now_tr = datetime.now(timezone.utc) + timedelta(hours=3)
+    today = now_tr.strftime("%Y-%m-%d")
+    yesterday = (now_tr - timedelta(days=1)).strftime("%Y-%m-%d")
+    two_days_ago = (now_tr - timedelta(days=2)).strftime("%Y-%m-%d")
+    twenty_days_ago = (now_tr - timedelta(days=20)).strftime("%Y-%m-%d")
+    thirty_later = (now_tr + timedelta(days=30)).strftime("%Y-%m-%d")
+    return today, yesterday, two_days_ago, twenty_days_ago, thirty_later
+
+
+def test_country_downloads_match_platform_downloads_across_all_4_periods():
+    """
+    C1 Regresyon Koruması (379/404/653 bug fix):
+    Apple tüm zamanlar ülke indirmeleri (375) artık dönemlik Android indirmeleriyle toplanmamalı;
+    all, 7d, yesterday ve today dönemlerinin TAMAMINDA sum(country.downloads) == platform_split.all.downloads
+    eşitliği %100 sağlanmalıdır.
+    """
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        today, yesterday, two_days_ago, twenty_days_ago, _ = _tr_dates()
+
+        db.add(
+            StoreSyncState(
+                state_key="primary_store_baseline",
+                snapshot_json={
+                    "apple_latest_report_date": yesterday,
+                    "apple_downloads_by_country": [
+                        {"code": "TR", "flag": "🇹🇷", "name": "Türkiye", "count": 365},
+                        {"code": "DE", "flag": "🇩🇪", "name": "Almanya", "count": 10},
+                    ],
+                    "apple_country_downloads_by_date": {
+                        twenty_days_ago: {"TR": 355, "DE": 10},
+                        yesterday: {"TR": 10},
+                    },
+                },
+            )
+        )
+        db.add_all([
+            StoreDailyMetric(metric_date=twenty_days_ago, platform="ios", impressions=1000, page_views=200, downloads_total=365),
+            StoreDailyMetric(metric_date=yesterday, platform="ios", impressions=100, page_views=25, downloads_total=10),
+            StoreDailyMetric(metric_date=twenty_days_ago, platform="android", impressions=500, page_views=100, downloads_total=50),
+            StoreDailyMetric(metric_date=yesterday, platform="android", impressions=80, page_views=20, downloads_total=29),
+            StoreDailyMetric(metric_date=today, platform="android", impressions=20, page_views=5, downloads_total=4),
+        ])
+        db.commit()
+
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        for per in ("all", "7d", "yesterday", "today"):
+            s = get_resilient_analytics_summary(db, period=per, use_cache=False)
+            plat_dl = int(s["platform_split"]["all"]["downloads"])
+            country_dl = sum(int(c["downloads"]) for c in s["financial_ledger"]["country_revenue_breakdown"])
+            assert country_dl == plat_dl, f"Period {per}: country_dl={country_dl} != plat_dl={plat_dl}"
+            assert s["cross_tab_reconciliation_audit"]["checks"]["C1_country_downloads_eq_platform"]["passed"] is True
+            assert s["cross_tab_reconciliation_audit"]["all_passed"] is True
+
+        # Bugün iOS=0, Android=4 iken ülke toplamı 379 değil tam 4 olmalı!
+        s_today = get_resilient_analytics_summary(db, period="today", use_cache=False)
+        assert s_today["platform_split"]["all"]["downloads"] == 4
+        assert sum(int(c["downloads"]) for c in s_today["financial_ledger"]["country_revenue_breakdown"]) == 4
+    finally:
+        db.close()
+
+
+def test_ab_split_ratio_reflects_live_active_mode_dynamically():
+    """
+    C4 Regresyon Koruması: ab_experiment.split_ratio artık hardcoded '50% Grup A / 50% Grup B'
+    olmamalı; canlı active_mode ('group_a', 'group_b', 'ab_split_50_50') ile birebir uyumlu olmalıdır.
+    """
+    m_a = build_ab_split_ratio_meta("group_a")
+    assert "%100 Grup A" in m_a["split_ratio"]
+    assert "50%" not in m_a["split_ratio"]
+    assert m_a["is_ab_comparison_active"] is False
+
+    m_b = build_ab_split_ratio_meta("group_b")
+    assert "%100 Grup B" in m_b["split_ratio"]
+    assert "50%" not in m_b["split_ratio"]
+    assert m_b["is_ab_comparison_active"] is False
+
+    m_ab = build_ab_split_ratio_meta("ab_split_50_50")
+    assert "%50 Grup A" in m_ab["split_ratio"] and "%50 Grup B" in m_ab["split_ratio"]
+    assert m_ab["is_ab_comparison_active"] is True
+
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        db.add(
+            StoreSyncState(
+                state_key="ab_intro_campaign_mode",
+                snapshot_json={"active_mode": "group_a"},
+            )
+        )
+        db.commit()
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        s = get_resilient_analytics_summary(db, period="all", use_cache=False)
+        assert "%100 Grup A" in s["ab_experiment"]["split_ratio"]
+        assert "50%" not in s["ab_experiment"]["split_ratio"]
+        assert s["cross_tab_reconciliation_audit"]["checks"]["C4_ab_mode_label_parity"]["passed"] is True
+    finally:
+        db.close()
+
+
+def test_cross_tab_reconciliation_audit_detects_real_drift():
+    """
+    Sahte yeşil rozet koruması: Gerçek bir çapraz-sekme sapması enjekte edildiğinde
+    build_cross_tab_reconciliation_audit() mutlaka all_passed=False ve ilgili kontrat kodunu döndürmelidir.
+    """
+    canon = build_canonical_subscriber_snapshot([
+        {"status": "paid_active", "auto_renew_enabled": True, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 49.99},
+        {"status": "paid_active", "auto_renew_enabled": False, "is_expired_paid": True, "is_annual_product": False, "customer_price_try": 149.99},
+        {"status": "offer_code_trial", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": True, "customer_price_try": 0.0},
+        {"status": "intro_free_trial", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 0.0},
+        {"status": "cancelled", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": True, "customer_price_try": 0.0},
+    ])
+    # Yalnız status=='cancelled' kesin iptaldir; offer_code/trial auto_renew=False olanlar hâlâ hak sahibi + dönem sonu iptaldir!
+    assert canon["cancelled_hard"] == 1
+    assert canon["cancelled_will_not_renew"] == 3
+    assert canon["cancelled_total_signals"] == 4
+    assert canon["paid_currently_entitled"] == 1
+    assert canon["paid_expired"] == 1
+    assert canon["offer_code_active"] == 1
+    assert canon["trial_active"] == 1
+    assert canon["currently_entitled_vip_total"] == 3
+    assert canon["retained_auto_renew_vip"] == 1
+    assert canon["annual_cancelled_trial"] == 1
+    assert canon["annual_offer_code"] == 1
+    assert canon["annual_paid_purchases"] == 0
+
+    broken = build_cross_tab_reconciliation_audit(
+        period="today",
+        platform_downloads=4,
+        country_downloads_sum=379,  # Eski bug!
+        period_gross_try=0.0,
+        country_gross_sum_try=0.0,
+        period_canonical_subs=canon,
+        all_canonical_subs=canon,
+        onb_cancel_total=2,
+        onb_cancel_hard=1,
+        onb_cancel_wnr=1,
+        tab1_cancelled_hard=1,
+        ab_active_mode="group_a",
+        ab_split_ratio="50% Grup A / 50% Grup B",  # Eski bug!
+        meta_installs=0,
+        meta_cpi_try=28.5,  # Sıfır kurulumda yasak yapay CPI!
+        fl_paid_total=2,
+        fl_paid_entitled=1,
+        fl_paid_expired=1,
+    )
+    assert broken["all_passed"] is False
+    failed_codes = {m["code"] for m in broken["mismatches"]}
+    assert "C1_country_downloads_eq_platform" in failed_codes
+    assert "C4_ab_mode_label_parity" in failed_codes
+    assert "C5_zero_meta_install_cpi_guard" in failed_codes
+
+
+def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html():
+    """
+    8 Kartlık Kurucu Özeti, Tab 1/2/3 iptal sözlüğü tutarlılığı, Tab 6↔Tab 2 VIP köprüsü,
+    yıllık ücretli vs kodlu ayrımı ve Dashboard HTML 200 OK + node --check doğrulaması.
+    """
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        today, yesterday, two_days_ago, twenty_days_ago, thirty_later = _tr_dates()
+        db.add_all([
+            # 1) Aktif oto-yenilemeli aylık ücretli (dün)
+            SubscriberLedger(
+                subscriber_id="GPA.7777-1111-2222-10001",
+                platform="android",
+                product_id="misilaylik",
+                plan_label="Mışıl Baby Aylık VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date=yesterday,
+                converted_or_renewed_date=yesterday,
+                maturity_or_renewal_date=thirty_later,
+                auto_renew_enabled=True,
+                customer_price_try=49.99,
+                developer_proceeds_try=36.34,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=109.04,
+                country="TR",
+                device_type="Android",
+            ),
+            # 2) Yenileme kapalı ama aktif hak sahipli ücretli (dün -> will_not_renew=1)
+            SubscriberLedger(
+                subscriber_id="GPA.7777-1111-2222-10002",
+                platform="android",
+                product_id="misilaylik",
+                plan_label="Mışıl Baby Aylık VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date=yesterday,
+                converted_or_renewed_date=yesterday,
+                maturity_or_renewal_date=thirty_later,
+                auto_renew_enabled=False,
+                customer_price_try=49.99,
+                developer_proceeds_try=36.34,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="Android",
+            ),
+            # 3) 1 Ücretli Yıllık (20 gün önce, süresi dolmamış)
+            SubscriberLedger(
+                subscriber_id="791488183996540",
+                platform="ios",
+                product_id="misil_annual",
+                plan_label="Yıllık VIP",
+                status="paid_active",
+                offer_type="standard_paid",
+                started_date=twenty_days_ago,
+                converted_or_renewed_date=twenty_days_ago,
+                maturity_or_renewal_date="2027-11-10",
+                auto_renew_enabled=True,
+                customer_price_try=599.99,
+                developer_proceeds_try=403.75,
+                expected_next_price_try=599.99,
+                expected_next_proceeds_try=403.75,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # 4) 1 Ücretsiz Yıllık Kod (offer_code_trial)
+            SubscriberLedger(
+                subscriber_id="679508968652551",
+                platform="ios",
+                product_id="misil_annual",
+                plan_label="Yıllık VIP",
+                status="offer_code_trial",
+                offer_type="offer_code",
+                offer_code_name="DamlaEge2026",
+                started_date=twenty_days_ago,
+                maturity_or_renewal_date="2027-11-10",
+                auto_renew_enabled=True,
+                customer_price_try=0.0,
+                developer_proceeds_try=0.0,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # 5) 1 Hiç ödemeden iptal olan 7G Yıllık Deneme (annual_cancelled_trial=1, annual_paid=1 kalmalı!)
+            SubscriberLedger(
+                subscriber_id="238741809243135",
+                platform="ios",
+                product_id="misil_annual",
+                plan_label="Yıllık VIP",
+                status="cancelled",
+                offer_type="intro_7d_trial",
+                started_date=twenty_days_ago,
+                maturity_or_renewal_date=two_days_ago,
+                auto_renew_enabled=False,
+                customer_price_try=0.0,
+                developer_proceeds_try=0.0,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Bugün 0 kurulumlu Meta harcaması -> C5 guard doğrulanmalı
+            MetaAdDailyMetric(
+                metric_date=today,
+                campaign_id="camp_today_zero",
+                campaign_name="Mışıl - Android",
+                campaign_status="ACTIVE",
+                platform="android",
+                spend_try=114.11,
+                impressions=300,
+                clicks=12,
+                installs=0,
+                purchases=0,
+            ),
+        ])
+        db.commit()
+
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        s_all = get_resilient_analytics_summary(db, period="all", use_cache=False)
+        s_yest = get_resilient_analytics_summary(db, period="yesterday", use_cache=False)
+        s_today = get_resilient_analytics_summary(db, period="today", use_cache=False)
+
+        # Tüm 3 dönemde 6/6 çapraz-sekme mutabakat YEŞİL olmalı
+        for label, s_obj in [("all", s_all), ("yesterday", s_yest), ("today", s_today)]:
+            recon = s_obj["cross_tab_reconciliation_audit"]
+            assert recon["all_passed"] is True, f"{label} mismatches: {recon['mismatches']}"
+            assert recon["contracts_checked"] == 6
+            assert recon["contracts_passed"] == 6
+            assert len(s_obj["executive_summary"]["cards"]) == 8
+
+        # Yıllık ayrımı: 1 ücretli yıllık, 1 kodlu yıllık, 1 iptal deneme (asla 3 ücretli görünmez)
+        assert s_all["onboarding_step_funnel"]["annual_paid_purchases_count"] == 1
+        assert s_all["onboarding_step_funnel"]["annual_offer_code_count"] == 1
+        assert s_all["onboarding_step_funnel"]["annual_cancelled_trial_count"] == 1
+
+        # Dün: 0 Kesin İptal + 1 Dönem Sonu (will_not_renew) = 1 Toplam İptal Sinyali (Tab 1 & Tab 3 aynı dili konuşur)
+        assert s_yest["platform_split"]["all"]["cancelled_vip_count"] == 0
+        assert s_yest["platform_split"]["all"]["will_not_renew_vip_count"] == 1
+        assert s_yest["platform_split"]["all"]["total_cancel_signals_count"] == 1
+        assert s_yest["onboarding_step_funnel"]["cancelled_after_purchase_count"] == 1
+        assert "Dönem Sonu" in s_yest["platform_split"]["all"]["cancelled_vip_sub"]
+
+        # Bugün 0 Meta install -> Meta CPI None
+        assert s_today["meta_ads_live"]["installs"] == 0
+        assert s_today["meta_ads_live"]["cpi_try"] is None
+
+        # Dashboard HTML 200 OK + yeni UI bileşenleri
+        def _override_db():
+            yield db
+
+        app.dependency_overrides[get_db] = _override_db
+        try:
+            client = TestClient(app)
+            resp = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"})
+            assert resp.status_code == 200
+            assert 'id="executiveSummaryStrip"' in resp.text
+            assert 'id="crossTabReconAuditBadge"' in resp.text
+            assert 'id="crossTabReconciliationCard"' in resp.text
+            assert 'id="vipFamilyBridgeBanner"' in resp.text
+            assert "6/6 Mutabakat" in resp.text
+            assert "rgba(79, 70, 229" not in resp.text
+            assert "rgba(220,38,38" not in resp.text
+        finally:
+            app.dependency_overrides.clear()
+    finally:
+        db.close()
