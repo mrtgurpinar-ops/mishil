@@ -70,19 +70,25 @@ from app.services.meta_ads_service import (
 )
 try:
     from app.services.cockpit_metrics import (
+        attach_reconciliation_to_executive_summary,
         build_ab_split_ratio_meta,
         build_canonical_subscriber_snapshot,
         build_cross_tab_reconciliation_audit,
         build_executive_summary,
         build_vip_family_bridge,
+        compute_income_expense_summary,
+        parse_exec_currency_try,
     )
 except ModuleNotFoundError:
     from projects.mishil.app.services.cockpit_metrics import (
+        attach_reconciliation_to_executive_summary,
         build_ab_split_ratio_meta,
         build_canonical_subscriber_snapshot,
         build_cross_tab_reconciliation_audit,
         build_executive_summary,
         build_vip_family_bridge,
+        compute_income_expense_summary,
+        parse_exec_currency_try,
     )
 
 logger = get_logger("analytics")
@@ -8218,15 +8224,15 @@ def _build_analytics_summary(
 
     # Öncelik kuralı: Canlı Meta API satırları varsa eski manuel Meta CampaignConfig toplam harcamaya çift eklenmez;
     # Apple ASA USD kendi ayrı biriminde korunur.
+    non_meta_manual_spend_usd = round(
+        sum(
+            float(c.spend_usd or 0.0)
+            for c in cfg_rows
+            if "meta" not in str(c.channel_key or "").lower()
+        ),
+        2,
+    )
     if has_live_meta_api_data:
-        non_meta_manual_spend_usd = round(
-            sum(
-                float(c.spend_usd or 0.0)
-                for c in cfg_rows
-                if "meta" not in str(c.channel_key or "").lower()
-            ),
-            2,
-        )
         total_all_spend_usd = round(non_meta_manual_spend_usd + meta_live_spend_usd, 2)
     else:
         total_all_spend_usd = round(sum(float(c.spend_usd or 0.0) for c in cfg_rows), 2)
@@ -9574,6 +9580,10 @@ def _build_analytics_summary(
     )
     android_store_or_bridge_cvr = android_store_page_cvr_pct if google_play_page_views > 0 else android_bridge_cvr_pct
 
+    funnel_scope_canon = all_canonical_subs if period == "all" else period_canonical_subs
+    funnel_paid_expired_cnt = int(funnel_scope_canon.get("paid_expired", 0) or 0)
+    funnel_active_vip_excl_expired = max(0, int(active_vip_total or 0) - funnel_paid_expired_cnt)
+
     platform_split = {
         "all": {
             "key": "all",
@@ -9606,7 +9616,7 @@ def _build_analytics_summary(
             "vip_of_vis_pct": round((active_vip_total / max(1, total_cumulative_visits_and_clicks)) * 100, 2),
             "vip_of_imp_pct": round((active_vip_total / max(1, total_cumulative_impressions)) * 100, 2) if total_cumulative_impressions > 0 else 0.0,
             "vip_count": active_vip_total,
-            "currently_entitled_vip_count": int(all_canonical_subs.get("currently_entitled_vip_total", active_vip_total) or 0),
+            "currently_entitled_vip_count": int(funnel_scope_canon.get("currently_entitled_vip_total", active_vip_total) or 0),
             "total_vip_count": all_total_rec,
             "cancelled_vip_count": cancelled_cnt,
             "will_not_renew_vip_count": int(period_canonical_subs.get("cancelled_will_not_renew", 0) or 0),
@@ -9625,6 +9635,11 @@ def _build_analytics_summary(
             "vip_sub": (
                 f"🍏 {ios_active_cnt} Net ({ios_total_rec} Başlayan • {ios_cancelled_cnt} Kesin İptal) • "
                 f"🤖 {and_active_cnt} Net ({and_total_rec} Başlayan • {and_cancelled_cnt} Kesin İptal) • %{all_retention_rate_pct} Tutundurma"
+                + (
+                    f" • {funnel_active_vip_excl_expired} Aktif VIP + {funnel_paid_expired_cnt} Süresi Dolmuş Ücretli"
+                    if funnel_paid_expired_cnt > 0
+                    else ""
+                )
             ),
             "mrr_net_try": financial_ledger["projected_total_mrr_net_try"] if period == "all" else round(ios_mrr_net + and_mrr_net, 2),
             "mrr_gross_try": financial_ledger["projected_total_mrr_gross_try"] if period == "all" else round(ios_mrr_gross + and_mrr_gross, 2),
@@ -9648,11 +9663,20 @@ def _build_analytics_summary(
                 f"🤖 {and_cancelled_cnt} Android İptal",
                 f"✖ %{all_churn_rate_pct} Churn",
             ],
-            "meta_chips_6": [
-                f"💳 {paid_subs_cnt} Ücretli",
-                f"⏳ {intro_trial_cnt} Deneme",
-                f"🎟️ {offer_code_cnt} Kod",
-            ],
+            "meta_chips_6": (
+                [
+                    f"💳 {paid_subs_cnt} Ücretli",
+                    f"⏳ {intro_trial_cnt} Deneme",
+                    f"🎟️ {offer_code_cnt} Kod",
+                ]
+                + (
+                    [
+                        f"⌛ {funnel_paid_expired_cnt} Süresi Dolmuş ({funnel_active_vip_excl_expired} Aktif)"
+                    ]
+                    if funnel_paid_expired_cnt > 0
+                    else []
+                )
+            ),
             "onboarding_step_funnel": onboarding_step_funnel_all,
             "ab_experiment": ab_experiment_all,
         },
@@ -10276,12 +10300,49 @@ def _build_analytics_summary(
     country_dl_sum_chk = sum(int(c.get("downloads", 0) or 0) for c in country_revenue_breakdown)
     raw_country_dl_sum_chk = int(sum(ios_dl_by_country_raw.values()) + sum(android_dl_by_country.values()))
     country_gross_sum_chk = round(sum(float(c.get("realized_gross_try", 0.0) or 0.0) for c in country_revenue_breakdown), 2)
+    exec_period_net_try = float(financial_ledger["realized_net_proceeds_try"] if period == "all" else financial_ledger["period_realized_net_proceeds_try"])
+    exec_period_gross_try = float(financial_ledger["realized_gross_try"] if period == "all" else financial_ledger["period_realized_gross_try"])
+    exec_period_meta_spend_try = (
+        float(meta_ads_live.get("spend_try", 0.0) or 0.0)
+        if has_live_meta_api_data
+        else (round(meta_spend_usd * APPLE_TRENDS_USD_TRY_RATE, 2) if period == "all" else 0.0)
+    )
+    exec_period_non_meta_spend_try = round(non_meta_manual_spend_usd * APPLE_TRENDS_USD_TRY_RATE, 2) if period == "all" else 0.0
+    executive_summary = build_executive_summary(
+        period=period,
+        period_label=period_label,
+        period_net_try=exec_period_net_try,
+        period_gross_try=exec_period_gross_try,
+        period_paid_count=int(financial_ledger["paid_subs_count"] if period == "all" else financial_ledger["period_paid_subs_count"]),
+        stock_active_mrr_net_try=float(financial_ledger.get("active_paid_mrr_net_try", 0.0) or 0.0),
+        period_new_mrr_net_try=float(platform_split["all"].get("mrr_net_try", 0.0) or 0.0),
+        all_canonical_subs=all_canonical_subs,
+        period_canonical_subs=period_canonical_subs,
+        period_downloads=int(platform_split["all"]["downloads"] or 0),
+        period_ios_downloads=int(apple_downloads or 0),
+        period_android_downloads=int(google_play_downloads or 0),
+        meta_spend_try=exec_period_meta_spend_try,
+        meta_installs=int(meta_ads_live.get("installs", 0) or 0),
+        meta_cpi_try=meta_ads_live.get("cpi_try"),
+        meta_store_net_roas=meta_ads_live.get("store_net_roas"),
+        ab_meta=ab_split_meta,
+        vip_family_bridge=vip_family_bridge,
+        reconciliation_audit=None,
+        fx_usd_try_rate=APPLE_TRENDS_USD_TRY_RATE,
+        non_meta_ad_spend_try=exec_period_non_meta_spend_try,
+    )
+    exec_inc_exp_card = next(
+        (c for c in (executive_summary.get("cards") or []) if c.get("id") == "exec_income_expense_net"),
+        {},
+    )
+    observed_card_cashflow_try = parse_exec_currency_try(exec_inc_exp_card.get("value_display"))
+    independent_period_ad_spend_try = round(exec_period_meta_spend_try + exec_period_non_meta_spend_try, 2)
     cross_tab_reconciliation_audit = build_cross_tab_reconciliation_audit(
         period=period,
         platform_downloads=int(platform_split["all"]["downloads"] or 0),
         country_downloads_sum=country_dl_sum_chk,
         raw_country_downloads_sum=raw_country_dl_sum_chk,
-        period_gross_try=float(financial_ledger["realized_gross_try"] if period == "all" else financial_ledger["period_realized_gross_try"]),
+        period_gross_try=exec_period_gross_try,
         country_gross_sum_try=country_gross_sum_chk,
         period_canonical_subs=period_canonical_subs,
         all_canonical_subs=all_canonical_subs,
@@ -10296,30 +10357,15 @@ def _build_analytics_summary(
         fl_paid_total=int(financial_ledger.get("paid_subs_count", 0) or 0),
         fl_paid_entitled=int(financial_ledger.get("currently_entitled_paid_subs_count", 0) or 0),
         fl_paid_expired=int(financial_ledger.get("expired_paid_subs_count", 0) or 0),
+        period_net_try=exec_period_net_try,
+        period_ad_spend_try=independent_period_ad_spend_try,
+        reported_net_cashflow_try=observed_card_cashflow_try,
+        meta_net_profit_try=meta_ads_live.get("net_profit_try_vs_meta"),
+        non_meta_ad_spend_try=exec_period_non_meta_spend_try,
     )
-    executive_summary = build_executive_summary(
-        period=period,
-        period_label=period_label,
-        period_net_try=float(financial_ledger["realized_net_proceeds_try"] if period == "all" else financial_ledger["period_realized_net_proceeds_try"]),
-        period_gross_try=float(financial_ledger["realized_gross_try"] if period == "all" else financial_ledger["period_realized_gross_try"]),
-        period_paid_count=int(financial_ledger["paid_subs_count"] if period == "all" else financial_ledger["period_paid_subs_count"]),
-        stock_active_mrr_net_try=float(financial_ledger.get("active_paid_mrr_net_try", 0.0) or 0.0),
-        period_new_mrr_net_try=float(platform_split["all"].get("mrr_net_try", 0.0) or 0.0),
-        all_canonical_subs=all_canonical_subs,
-        period_canonical_subs=period_canonical_subs,
-        period_downloads=int(platform_split["all"]["downloads"] or 0),
-        period_ios_downloads=int(apple_downloads or 0),
-        period_android_downloads=int(google_play_downloads or 0),
-        meta_spend_try=float(meta_ads_live.get("spend_try", 0.0) or 0.0),
-        meta_installs=int(meta_ads_live.get("installs", 0) or 0),
-        meta_cpi_try=meta_ads_live.get("cpi_try"),
-        meta_store_net_roas=meta_ads_live.get("store_net_roas"),
-        ab_meta=ab_split_meta,
-        vip_family_bridge=vip_family_bridge,
-        reconciliation_audit=cross_tab_reconciliation_audit,
-        fx_usd_try_rate=APPLE_TRENDS_USD_TRY_RATE,
-    )
+    attach_reconciliation_to_executive_summary(executive_summary, cross_tab_reconciliation_audit)
     result_summary["blended_cpi_try"] = blended_cpi_try
+    result_summary["income_expense_summary"] = executive_summary["income_expense_summary"]
     result_summary["canonical_subscribers_all"] = all_canonical_subs
     result_summary["canonical_subscribers_period"] = period_canonical_subs
     result_summary["vip_family_bridge"] = vip_family_bridge
@@ -13745,8 +13791,8 @@ def analytics_dashboard_page(
     exec_cards_list = exec_sum_obj.get("cards") or []
     recon_audit_obj = s.get("cross_tab_reconciliation_audit") or {}
     recon_all_ok = bool(recon_audit_obj.get("all_passed", True))
-    recon_passed_n = int(recon_audit_obj.get("contracts_passed", 6) or 0)
-    recon_total_n = int(recon_audit_obj.get("contracts_checked", 6) or 6)
+    recon_passed_n = int(recon_audit_obj.get("contracts_passed", 7) or 0)
+    recon_total_n = int(recon_audit_obj.get("contracts_checked", 7) or 7)
     recon_badge_title = html.escape(str(recon_audit_obj.get("status_badge") or "⚖️ Çapraz Mutabakat"))
     cross_tab_audit_badge_html = (
         f'<span class="badge hide-in-pres" id="crossTabReconAuditBadge" '
@@ -13796,13 +13842,13 @@ def analytics_dashboard_page(
     executive_summary_strip_html = (
         f'<div class="bento-card" id="executiveSummaryStrip" style="margin-bottom:14px; padding:14px 16px;">'
         f'  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">'
-        f'    <div style="font-size:13.5px; font-weight:900; color:var(--text-primary);">🧭 Kurucu Karar Özeti (8 Ana Metrik • Tek Kanonik Sözlük)</div>'
+        f'    <div style="font-size:13.5px; font-weight:900; color:var(--text-primary);">🧭 Kurucu Karar Özeti ({len(exec_cards_html_parts)} Ana Metrik • Tek Kanonik Sözlük)</div>'
         f'    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">'
         f'      <span class="badge" style="background:rgba(37,99,235,0.10); color:#2563EB; font-size:10.5px;">📅 Dönem = Akış</span>'
         f'      <span class="badge" style="background:rgba(124,58,237,0.11); color:#7C3AED; font-size:10.5px;">📌 Stok = Anlık Toplam</span>'
         f'    </div>'
         f'  </div>'
-        f'  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px;">'
+        f'  <div class="exec-summary-grid">'
         f'    {"".join(exec_cards_html_parts)}'
         f'  </div>'
         f'  {recon_alert_strip_html}'
@@ -15964,6 +16010,21 @@ def analytics_dashboard_page(
             display: none;
           }}
           .bento-split-2col, .bento-split-2col-equal {{
+            grid-template-columns: 1fr;
+          }}
+        }}
+        .exec-summary-grid {{
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 10px;
+        }}
+        @media (max-width: 1024px) {{
+          .exec-summary-grid {{
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }}
+        }}
+        @media (max-width: 640px) {{
+          .exec-summary-grid {{
             grid-template-columns: 1fr;
           }}
         }}

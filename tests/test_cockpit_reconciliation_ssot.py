@@ -185,12 +185,44 @@ def test_cross_tab_reconciliation_audit_detects_real_drift():
         fl_paid_total=2,
         fl_paid_entitled=1,
         fl_paid_expired=1,
+        period_net_try=1229.32,
+        period_ad_spend_try=26949.12,
+        reported_net_cashflow_try=-100.0,  # Kasıtlı Gelir-Gider sapması!
+        meta_net_profit_try=-25719.80,
     )
     assert broken["all_passed"] is False
     failed_codes = {m["code"] for m in broken["mismatches"]}
     assert "C1_country_downloads_eq_platform" in failed_codes
     assert "C4_ab_mode_label_parity" in failed_codes
     assert "C5_zero_meta_install_cpi_guard" in failed_codes
+    assert "C7_income_expense_net_parity" in failed_codes
+
+    # C7 eksik gözlenen değer (reported_net_cashflow_try=None) sessizce geçmemeli!
+    missing_c7 = build_cross_tab_reconciliation_audit(
+        period="all",
+        platform_downloads=10,
+        country_downloads_sum=10,
+        period_gross_try=100.0,
+        country_gross_sum_try=100.0,
+        period_canonical_subs=canon,
+        all_canonical_subs=canon,
+        onb_cancel_total=4,
+        onb_cancel_hard=1,
+        onb_cancel_wnr=3,
+        tab1_cancelled_hard=1,
+        ab_active_mode="group_a",
+        ab_split_ratio="%100 Grup A Aktif",
+        meta_installs=0,
+        meta_cpi_try=None,
+        fl_paid_total=2,
+        fl_paid_entitled=1,
+        fl_paid_expired=1,
+        period_net_try=70.0,
+        period_ad_spend_try=20.0,
+        reported_net_cashflow_try=None,
+    )
+    assert missing_c7["all_passed"] is False
+    assert missing_c7["checks"]["C7_income_expense_net_parity"]["passed"] is False
 
 
 def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html():
@@ -297,7 +329,36 @@ def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html(
                 country="TR",
                 device_type="iPhone",
             ),
-            # Bugün 0 kurulumlu Meta harcaması -> C5 guard doğrulanmalı
+            # 6) 1 Süresi dolmuş ücretli (24 vs 23 köprü doğrulaması: paid_expired=1)
+            SubscriberLedger(
+                subscriber_id="602650322813562",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="standard_paid",
+                started_date=twenty_days_ago,
+                converted_or_renewed_date=twenty_days_ago,
+                maturity_or_renewal_date=two_days_ago,
+                auto_renew_enabled=False,
+                customer_price_try=149.99,
+                developer_proceeds_try=83.12,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            SubscriptionLifecycleEvent(
+                event_date=twenty_days_ago,
+                platform="ios",
+                event_type="602650322813562:will_not_renew",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                country="TR",
+                device_type="iPhone",
+                quantity=1,
+            ),
+            # Bugün 0 kurulumlu Meta harcaması -> C5 guard + negatif Gelir-Gider kartı doğrulanmalı
             MetaAdDailyMetric(
                 metric_date=today,
                 campaign_id="camp_today_zero",
@@ -318,13 +379,35 @@ def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html(
         s_yest = get_resilient_analytics_summary(db, period="yesterday", use_cache=False)
         s_today = get_resilient_analytics_summary(db, period="today", use_cache=False)
 
-        # Tüm 3 dönemde 6/6 çapraz-sekme mutabakat YEŞİL olmalı
+        # Tüm 3 dönemde 7/7 çapraz-sekme mutabakat YEŞİL + 9 kart (3x3) olmalı
         for label, s_obj in [("all", s_all), ("yesterday", s_yest), ("today", s_today)]:
             recon = s_obj["cross_tab_reconciliation_audit"]
             assert recon["all_passed"] is True, f"{label} mismatches: {recon['mismatches']}"
-            assert recon["contracts_checked"] == 6
-            assert recon["contracts_passed"] == 6
-            assert len(s_obj["executive_summary"]["cards"]) == 8
+            assert recon["contracts_checked"] == 7
+            assert recon["contracts_passed"] == 7
+            assert len(s_obj["executive_summary"]["cards"]) == 9
+            cards_by_id = {c["id"]: c for c in s_obj["executive_summary"]["cards"]}
+            assert "exec_income_expense_net" in cards_by_id
+
+        # Gelir - Gider Toplamı: all pozitif (+559.55 - 114.11 = +445.44), today negatif (0 - 114.11 = -114.11)
+        inc_all = s_all["income_expense_summary"]
+        assert inc_all["total_ad_spend_try"] == 114.11
+        assert inc_all["net_income_minus_expense_try"] == round(inc_all["period_net_income_try"] - 114.11, 2)
+        all_cards = {c["id"]: c for c in s_all["executive_summary"]["cards"]}
+        assert all_cards["exec_income_expense_net"]["value_display"].startswith("+")
+        assert all_cards["exec_income_expense_net"]["tone"] == "emerald"
+
+        today_cards = {c["id"]: c for c in s_today["executive_summary"]["cards"]}
+        assert today_cards["exec_income_expense_net"]["value_display"] == "-114.11 ₺"
+        assert today_cards["exec_income_expense_net"]["tone"] == "terracotta"
+
+        # 24 vs 23 Süresi Dolmuş Ücretli köprüsü all'da hem Huni hem Stok kartında görünmeli; yesterday'de dönem sızıntısı olmamalı
+        assert "Huni Neti:" in all_cards["exec_entitled_vip"]["subtext"]
+        assert "Süresi Dolmuş Ücretli" in s_all["platform_split"]["all"]["vip_sub"]
+        assert any("Süresi Dolmuş" in chip for chip in s_all["platform_split"]["all"]["meta_chips_6"])
+        assert "Süresi Dolmuş Ücretli" not in s_yest["platform_split"]["all"]["vip_sub"]
+        yest_cards = {c["id"]: c for c in s_yest["executive_summary"]["cards"]}
+        assert "Tüm Zamanlar Huni Neti:" in yest_cards["exec_entitled_vip"]["subtext"]
 
         # Yıllık ayrımı: 1 ücretli yıllık, 1 kodlu yıllık, 1 iptal deneme (asla 3 ücretli görünmez)
         assert s_all["onboarding_step_funnel"]["annual_paid_purchases_count"] == 1
@@ -352,10 +435,13 @@ def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html(
             resp = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"})
             assert resp.status_code == 200
             assert 'id="executiveSummaryStrip"' in resp.text
+            assert 'id="exec_income_expense_net"' in resp.text
+            assert 'class="exec-summary-grid"' in resp.text
+            assert "9 Ana Metrik" in resp.text
             assert 'id="crossTabReconAuditBadge"' in resp.text
             assert 'id="crossTabReconciliationCard"' in resp.text
             assert 'id="vipFamilyBridgeBanner"' in resp.text
-            assert "6/6 Mutabakat" in resp.text
+            assert "7/7 Mutabakat" in resp.text
             assert "rgba(79, 70, 229" not in resp.text
             assert "rgba(220,38,38" not in resp.text
         finally:

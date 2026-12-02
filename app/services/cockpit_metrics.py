@@ -176,6 +176,39 @@ def build_vip_family_bridge(
     }
 
 
+def compute_income_expense_summary(
+    *,
+    period_net_try: float,
+    period_gross_try: float,
+    meta_spend_try: float,
+    non_meta_ad_spend_try: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Tek kaynaklı (SSOT) Gelir − Gider hesaplaması (0 statik veri):
+    - Gelir: Seçili dönem mağaza net hakedişi (period_net_try)
+    - Gider: Seçili dönem canlı Meta reklam harcaması + (yalnız all döneminde) varsa diğer reklam harcamaları
+    - Net Bakiye: period_net_try - total_ad_spend_try
+    """
+    net_inc = round(_safe_float(period_net_try), 2)
+    gross_inc = round(_safe_float(period_gross_try), 2)
+    store_fees_vat = round(max(0.0, gross_inc - net_inc), 2)
+    meta_sp = round(max(0.0, _safe_float(meta_spend_try)), 2)
+    non_meta_sp = round(max(0.0, _safe_float(non_meta_ad_spend_try)), 2)
+    total_sp = round(meta_sp + non_meta_sp, 2)
+    net_cf = round(net_inc - total_sp, 2)
+    spend_src_lbl = "Meta + Diğer Reklam" if non_meta_sp > 0 else "Meta Reklam"
+    return {
+        "period_net_income_try": net_inc,
+        "period_gross_income_try": gross_inc,
+        "store_fees_and_vat_try": store_fees_vat,
+        "meta_ad_spend_try": meta_sp,
+        "non_meta_ad_spend_try": non_meta_sp,
+        "total_ad_spend_try": total_sp,
+        "net_income_minus_expense_try": net_cf,
+        "expense_source_label": spend_src_lbl,
+    }
+
+
 def build_cross_tab_reconciliation_audit(
     *,
     period: str,
@@ -197,9 +230,14 @@ def build_cross_tab_reconciliation_audit(
     fl_paid_total: int,
     fl_paid_entitled: int,
     fl_paid_expired: int,
+    period_net_try: float = 0.0,
+    period_ad_spend_try: float = 0.0,
+    reported_net_cashflow_try: Optional[float] = None,
+    meta_net_profit_try: Optional[float] = None,
+    non_meta_ad_spend_try: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Gerçek Çapraz-Sekme Muhasebe & Tutarlılık Kapısı (6 somut kontrat).
+    Gerçek Çapraz-Sekme Muhasebe & Tutarlılık Kapısı (7 somut kontrat).
     Tek bir kural bile saparsa all_passed=False döner ve sapmayı satır satır raporlar.
     """
     dl_diff = _safe_int(country_downloads_sum) - _safe_int(platform_downloads)
@@ -240,6 +278,18 @@ def build_cross_tab_reconciliation_audit(
 
     ent_sum = _safe_int(fl_paid_entitled) + _safe_int(fl_paid_expired)
     c6_pass = ent_sum == _safe_int(fl_paid_total) and _safe_int(fl_paid_total) == _safe_int(all_canonical_subs.get("paid_total"))
+
+    expected_cf = round(_safe_float(period_net_try) - _safe_float(period_ad_spend_try), 2)
+    has_reported_cf = reported_net_cashflow_try is not None
+    observed_cf: Optional[float] = round(_safe_float(reported_net_cashflow_try), 2) if has_reported_cf else None
+    cf_diff = round((observed_cf - expected_cf), 2) if observed_cf is not None else round(-expected_cf, 2)
+    meta_np_diff = 0.0
+    tab2_meta_np_ok = True
+    if observed_cf is not None and meta_net_profit_try is not None and abs(_safe_float(non_meta_ad_spend_try)) <= 0.005:
+        meta_np_diff = round(observed_cf - round(_safe_float(meta_net_profit_try), 2), 2)
+        tab2_meta_np_ok = abs(meta_np_diff) <= 0.05
+    c7_pass = bool(has_reported_cf and (abs(cf_diff) <= 0.05) and tab2_meta_np_ok)
+    c7_diff_out = cf_diff if (not has_reported_cf or abs(cf_diff) > 0.05) else meta_np_diff
 
     checks = {
         "C1_country_downloads_eq_platform": {
@@ -316,6 +366,22 @@ def build_cross_tab_reconciliation_audit(
                 else f"Uyumsuzluk: {fl_paid_entitled} + {fl_paid_expired} != {fl_paid_total} (kanonik: {all_canonical_subs.get('paid_total')})."
             ),
         },
+        "C7_income_expense_net_parity": {
+            "passed": c7_pass,
+            "severity": "critical" if not c7_pass else "ok",
+            "expected": expected_cf,
+            "observed": observed_cf,
+            "diff": c7_diff_out,
+            "detail_tr": (
+                f"Gelir − Gider tutarlı: {_safe_float(period_net_try):,.2f} ₺ (Net) − {_safe_float(period_ad_spend_try):,.2f} ₺ (Reklam) = {expected_cf:+,.2f} ₺."
+                if c7_pass
+                else (
+                    f"Gelir − Gider gözlenen kart değeri eksik (beklenen: {expected_cf:+,.2f} ₺)."
+                    if not has_reported_cf
+                    else f"Gelir − Gider sapması: Beklenen {expected_cf:+,.2f} ₺, Gözlenen {observed_cf:+,.2f} ₺ (Tab 2 Meta Net Farkı: {meta_net_profit_try}, fark: {c7_diff_out:+.2f} ₺)."
+                )
+            ),
+        },
     }
 
     total_cnt = len(checks)
@@ -362,17 +428,32 @@ def build_executive_summary(
     meta_store_net_roas: Optional[float],
     ab_meta: Dict[str, Any],
     vip_family_bridge: Dict[str, Any],
-    reconciliation_audit: Dict[str, Any],
+    reconciliation_audit: Optional[Dict[str, Any]],
     fx_usd_try_rate: float,
+    non_meta_ad_spend_try: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    8 Kartlık Sade "Kurucu Özeti" DTO'su.
+    9 Kartlık Sade "Kurucu Özeti" DTO'su (3×3 simetrik grid).
     Her kart zorunlu olarak: id, title, value_display, scope_type ('flow' | 'stock'),
     scope_badge ('📅 Seçili Dönem' | '📌 Anlık Stok'), subtext ve tone taşır.
     """
     p_lbl = str(period_label or "Tüm Zamanlar")
     flow_badge = f"📅 {p_lbl}"
     stock_badge = "📌 Anlık Stok"
+
+    inc_exp = compute_income_expense_summary(
+        period_net_try=period_net_try,
+        period_gross_try=period_gross_try,
+        meta_spend_try=meta_spend_try,
+        non_meta_ad_spend_try=non_meta_ad_spend_try,
+    )
+    net_cf = float(inc_exp["net_income_minus_expense_try"])
+    if net_cf > 0:
+        net_cf_disp = f"+{net_cf:,.2f} ₺"
+    elif net_cf < 0:
+        net_cf_disp = f"-{abs(net_cf):,.2f} ₺"
+    else:
+        net_cf_disp = "0.00 ₺"
 
     roas_disp = f"{meta_store_net_roas:.2f}x" if (meta_store_net_roas is not None and meta_spend_try > 0) else "—"
     meta_cpi_disp = f"{meta_cpi_try:.2f} ₺" if (meta_cpi_try is not None and meta_installs > 0) else "— (Atfedilen Kurulum Yok)"
@@ -382,15 +463,24 @@ def build_executive_summary(
     code_act = _safe_int(all_canonical_subs.get("offer_code_active"))
     ar_paid = _safe_int(all_canonical_subs.get("paid_auto_renewing"))
     paid_exp = _safe_int(all_canonical_subs.get("paid_expired"))
+    funnel_net_vip_equiv = entitled_vip + paid_exp
 
     can_tot = _safe_int(period_canonical_subs.get("cancelled_total_signals"))
     can_hard = _safe_int(period_canonical_subs.get("cancelled_hard"))
     can_wnr = _safe_int(period_canonical_subs.get("cancelled_will_not_renew"))
     per_started = _safe_int(period_canonical_subs.get("total_started"))
 
-    audit_ok = bool(reconciliation_audit.get("all_passed"))
-    audit_passed = _safe_int(reconciliation_audit.get("contracts_passed"))
-    audit_total = _safe_int(reconciliation_audit.get("contracts_checked"))
+    rec_obj = reconciliation_audit or {}
+    audit_ok = bool(rec_obj.get("all_passed"))
+    audit_passed = _safe_int(rec_obj.get("contracts_passed"))
+    audit_total = _safe_int(rec_obj.get("contracts_checked"))
+
+    funnel_net_lbl = "Huni Neti" if period == "all" else "Tüm Zamanlar Huni Neti"
+    entitled_vip_subtext = (
+        f"{paid_ent} aktif ücretli + {code_act} kod ({paid_exp} süresi dolmuş ücretli hariç → {funnel_net_lbl}: {funnel_net_vip_equiv}) • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
+        if paid_exp > 0
+        else f"{paid_ent} aktif ücretli + {code_act} kod • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
+    )
 
     cards = [
         {
@@ -401,6 +491,19 @@ def build_executive_summary(
             "scope_badge": flow_badge,
             "subtext": f"Brüt: {_safe_float(period_gross_try):,.2f} ₺ • {_safe_int(period_paid_count)} tahsilat (@ {fx_usd_try_rate:.2f} ₺/$)",
             "tone": "emerald",
+        },
+        {
+            "id": "exec_income_expense_net",
+            "title": "Gelir − Gider Toplamı",
+            "value_display": net_cf_disp,
+            "scope_type": "flow",
+            "scope_badge": flow_badge,
+            "subtext": (
+                f"Gelir: +{inc_exp['period_net_income_try']:,.2f} ₺ (Net) • "
+                f"Gider: -{inc_exp['total_ad_spend_try']:,.2f} ₺ ({inc_exp['expense_source_label']}) • "
+                f"Mağaza/KDV: {inc_exp['store_fees_and_vat_try']:,.2f} ₺"
+            ),
+            "tone": "emerald" if net_cf >= 0 else "terracotta",
         },
         {
             "id": "exec_stock_mrr",
@@ -421,7 +524,7 @@ def build_executive_summary(
             "value_display": f"{entitled_vip} VIP",
             "scope_type": "stock",
             "scope_badge": stock_badge,
-            "subtext": f"{paid_ent} aktif ücretli + {code_act} kod ({paid_exp} süresi dolmuş hariç) • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı",
+            "subtext": entitled_vip_subtext,
             "tone": "violet",
         },
         {
@@ -463,13 +566,13 @@ def build_executive_summary(
         {
             "id": "exec_reconciliation",
             "title": "Çapraz-Sekme Mutabakat",
-            "value_display": f"{audit_passed}/{audit_total} Yeşil" if audit_ok else f"⚠️ {reconciliation_audit.get('mismatches_count')} Sapma",
+            "value_display": f"{audit_passed}/{audit_total} Yeşil" if audit_ok else f"⚠️ {rec_obj.get('mismatches_count', 0)} Sapma",
             "scope_type": "flow",
             "scope_badge": flow_badge,
             "subtext": (
                 "Tüm 7 sekme tek kanonik sözlükle %100 mutabık."
                 if audit_ok
-                else str((reconciliation_audit.get("mismatches") or [{}])[0].get("detail_tr") or "Mutabakat uyarısı var.")
+                else str((rec_obj.get("mismatches") or [{}])[0].get("detail_tr") or "Mutabakat uyarısı var.")
             ),
             "tone": "emerald" if audit_ok else "terracotta",
         },
@@ -479,7 +582,43 @@ def build_executive_summary(
         "period": period,
         "period_label": p_lbl,
         "cards": cards,
+        "income_expense_summary": inc_exp,
         "canonical_subscribers_all": all_canonical_subs,
         "canonical_subscribers_period": period_canonical_subs,
         "vip_family_bridge": vip_family_bridge,
     }
+
+
+def parse_exec_currency_try(display_val: Any) -> Optional[float]:
+    """Kart value_display ('+445.44 ₺', '-25,719.80 ₺', '0.00 ₺') metnini bağımsız C7 doğrulaması için sayıya çevirir."""
+    raw = str(display_val or "").strip().replace("₺", "").replace(" ", "").replace(",", "").replace("−", "-")
+    if not raw:
+        return None
+    try:
+        return round(float(raw), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def attach_reconciliation_to_executive_summary(
+    executive_summary: Dict[str, Any],
+    reconciliation_audit: Dict[str, Any],
+) -> None:
+    """Bağımsız üretilen çapraz-sekme mutabakat sonucunu 9. karta (exec_reconciliation) yansıtır."""
+    audit_ok = bool(reconciliation_audit.get("all_passed"))
+    audit_passed = _safe_int(reconciliation_audit.get("contracts_passed"))
+    audit_total = _safe_int(reconciliation_audit.get("contracts_checked"))
+    for card in executive_summary.get("cards") or []:
+        if card.get("id") == "exec_reconciliation":
+            card["value_display"] = (
+                f"{audit_passed}/{audit_total} Yeşil"
+                if audit_ok
+                else f"⚠️ {reconciliation_audit.get('mismatches_count', 0)} Sapma"
+            )
+            card["subtext"] = (
+                "Tüm 7 sekme tek kanonik sözlükle %100 mutabık."
+                if audit_ok
+                else str((reconciliation_audit.get("mismatches") or [{}])[0].get("detail_tr") or "Mutabakat uyarısı var.")
+            )
+            card["tone"] = "emerald" if audit_ok else "terracotta"
+            break
