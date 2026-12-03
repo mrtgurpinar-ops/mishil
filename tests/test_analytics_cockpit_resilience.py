@@ -290,15 +290,15 @@ def test_reactivate_downgrade_rc_t0_dedup_and_trial_will_not_renew_reconcile(cli
     summary = get_resilient_analytics_summary(db_session, period="all", use_cache=False)
     fl = summary["financial_ledger"]
 
-    # 2 gerçek ücretli abone (299.98 TL Brüt / 166.24 TL Net geçmiş tahsilat), yalnız 1 tanesinin oto-yenilemesi açık (%15 SBP: 100.93 TL Net MRR)
+    # 2 gerçek ücretli abone (299.98 TL Brüt / 166.24 TL Net geçmiş tahsilat), yalnız 1 tanesinin oto-yenilemesi açık (fiili %30 Apple TSV: 83.12 TL Net MRR)
     assert fl["paid_subs_count"] == 2
     assert fl["auto_renewing_paid_subs_count"] == 1
     assert fl["non_renewing_paid_subs_count"] == 1
     assert fl["realized_gross_try"] == 299.98
     assert fl["realized_net_proceeds_try"] == 166.24
-    assert fl["active_paid_mrr_net_try"] == 100.93
+    assert fl["active_paid_mrr_net_try"] == 83.12
     assert fl["pipeline_7d_trials_count"] == 0
-    assert fl["projected_total_mrr_net_try"] == 100.93
+    assert fl["projected_total_mrr_net_try"] == 83.12
 
     # Ülke tablosundaki Türkiye MRR değeri ile üst karttaki projected_total_mrr_net_try birebir aynı olmalı
     tr_row = next(c for c in fl["country_revenue_breakdown"] if c["code"] == "TR")
@@ -1166,10 +1166,11 @@ def test_nine_step_onboarding_funnel_and_15pct_sbp_revenue_reconciliation(client
         )
     db_session.add_all(signals_to_seed)
 
-    # 3) %15 komisyon programı & 7. gün vade mutabakatı testi:
-    # Geçmiş %30 komisyonlu (83.12 TL) TSV satırı observe_proceeds_ratio çağrıldığında oranı 0.67292'nin altına düşürmemeli
-    observed_ios = observe_proceeds_ratio("ios", 149.99, 83.12)
-    assert observed_ios >= IOS_SBP_15_PROCEEDS_RATIO
+    # 3) Dinamik Apple komisyon oranı (%30 fiili TSV <-> %15 SBP otomatik geçiş) & 7. gün vade mutabakatı testi:
+    observed_ios_30 = observe_proceeds_ratio("ios", 149.99, 83.12, event_date="2026-11-21")
+    assert abs(observed_ios_30 - 0.55417) <= 0.001
+    observed_ios_15 = observe_proceeds_ratio("ios", 149.99, 100.93, event_date="2026-12-20")
+    assert observed_ios_15 >= IOS_SBP_15_PROCEEDS_RATIO
     assert get_dynamic_proceeds_ratio("android") >= ANDROID_15_PROCEEDS_RATIO
 
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1277,11 +1278,11 @@ def test_nine_step_onboarding_funnel_and_15pct_sbp_revenue_reconciliation(client
     assert fl["auto_renewing_paid_subs_count"] == 1
     assert fl["non_renewing_paid_subs_count"] == 1
     assert fl["realized_net_proceeds_try"] == 166.24  # Geçmiş %30 tahsilat (83.12 * 2) asla bozulmaz
-    assert fl["active_paid_mrr_net_try"] == 100.93    # Oto-yenilemesi açık iOS abone %15 SBP (100.93 TL)
+    assert fl["active_paid_mrr_net_try"] == 83.12     # Veritabanındaki fiili Apple %30 TSV oranı (83.12 TL)
     assert fl["reconciling_7d_trials_count"] == 1
     assert fl["reconciling_7d_mrr_net_try"] == 109.04
     assert fl["pipeline_7d_mrr_net_try"] == 109.04
-    assert fl["projected_total_mrr_net_try"] == 209.97  # 100.93 + 109.04
+    assert fl["projected_total_mrr_net_try"] == 192.16  # 83.12 + 109.04
 
     # Otomatik Sıfır Statik Veri Denetim Motoru (zero_static_data_audit) kontrolü:
     z_audit = summary["zero_static_data_audit"]

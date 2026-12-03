@@ -247,16 +247,18 @@ def _convert_try_to_usd(amount_try: float) -> float:
 
 
 # Doğrulanmış App Store / Google Play katalog tarife referansı (Brüt TRY, Net Hakediş TRY)
-# - Apple TR Small Business Program (%15 komisyon): Türkiye %20 KDV + %5 DST faktörü sonrası net oran:
+# - Apple TR Standart (%30 komisyon): Türkiye %20 KDV + %5 DST faktörü sonrası fiili TSV net oranı:
+#   0.55416 (Apple TSV kuruş paritesi: 49.99 ₺ -> 27.70 ₺, 149.99 ₺ -> 83.12 ₺, 599.99 ₺ -> 332.49 ₺).
+# - Apple TR Small Business Program (%15 komisyon): Onaylanıp Apple TSV'de fiilen devreye girdiğinde:
 #   (1 / 1.20) * 0.95 * 0.85 = 0.67292 (49.99 ₺ -> 33.64 ₺, 149.99 ₺ -> 100.93 ₺, 599.99 ₺ -> 403.75 ₺).
-#   Eski %30 komisyon dönemindeki TSV satırları (0.55417 -> 27.70 ₺ / 83.12 ₺) tarihsel olarak korunur.
 # - Google Play TR (%15 abonelik kademesi): orders/{orderId} (developerRevenueInBuyerCurrency) gerçek
 #   gözlem tabanı 0.727 (49.99 ₺ -> 36.34 ₺, 149.99 ₺ -> 109.04 ₺); gerçek API değeri varsa ham tutar önceliklidir.
+IOS_STD_30_PROCEEDS_RATIO: float = 0.55416
 IOS_SBP_15_PROCEEDS_RATIO: float = 0.67292
 ANDROID_15_PROCEEDS_RATIO: float = 0.727
 DEFAULT_PLAN_PRICING_TRY: Dict[str, tuple] = {
-    "misil_monthly": (149.99, 100.93),
-    "misil_annual": (599.99, 403.75),
+    "misil_monthly": (149.99, 83.12),
+    "misil_annual": (599.99, 332.49),
     "misilaylik": (149.99, 109.04),
     "misil": (599.99, 436.19),
 }
@@ -265,39 +267,170 @@ DEFAULT_PLAN_PRICING_TRY: Dict[str, tuple] = {
 INTRO_1M_DISCOUNTED_GROSS_TRY: float = 49.99
 
 # Mağaza TSV / Orders API gerçek gözlemlerinden dinamik güncellenen net hakediş çarpanı
-# (%15 Apple Small Business Program onaylandığı için taban 0.67292; Google Play %15 abonelik kademesinde taban 0.727).
+# (Apple varsayılan %30 fiili oran 0.55416; Apple TSV %15 SBP döndürdüğü gün otomatik 0.67292'ye geçer.
+#  Google Play %15 abonelik kademesi fiilen aktif olduğu için taban 0.727).
 _DYNAMIC_PROCEEDS_RATIOS: Dict[str, float] = {
-    "ios": IOS_SBP_15_PROCEEDS_RATIO,
+    "ios": IOS_STD_30_PROCEEDS_RATIO,
     "android": ANDROID_15_PROCEEDS_RATIO,
+}
+_DYNAMIC_PROCEEDS_OBSERVED_DATES: Dict[str, str] = {
+    "ios": "",
+    "android": "",
 }
 _PROCEEDS_RATIO_LOCK = threading.RLock()
 
 
+def _normalize_ios_observed_ratio(raw_ratio: float, country: str = "TR") -> float:
+    """TR ham Apple TSV / RevenueCat net oranını standart %30 veya %15 SBP kademesine yuvarlar; non-TR ülkelerin gerçek oranı korunur."""
+    if str(country or "TR").strip().upper() == "TR":
+        if 0.53 <= raw_ratio <= 0.58:
+            return IOS_STD_30_PROCEEDS_RATIO
+        if 0.64 <= raw_ratio <= 0.70:
+            return IOS_SBP_15_PROCEEDS_RATIO
+    return round(raw_ratio, 5)
+
+
+def _resolve_ios_ratio_from_rc_v2(gross_usd: float, proceeds_usd: float, country: str = "TR") -> float:
+    """RevenueCat V2'nin kendi proceeds_usd / gross_usd oranından fiili Apple komisyon kademesini türetir."""
+    if gross_usd > 0.0 and proceeds_usd > 0.0:
+        raw_r = float(proceeds_usd) / float(gross_usd)
+        if 0.50 <= raw_r <= 0.90:
+            return _normalize_ios_observed_ratio(raw_r, country=country)
+    return get_dynamic_proceeds_ratio("ios")
+
+
 def get_dynamic_proceeds_ratio(platform: Optional[str] = "ios") -> float:
-    """Platform bazlı en güncel gerçek net hakediş çarpanını döndürür (thread-safe, %15 program taban korumalı)."""
+    """Platform bazlı en güncel gerçek net hakediş çarpanını döndürür (thread-safe, sıfır sahte %15 varsayımı)."""
     plat = "android" if (platform or "ios").strip().lower() == "android" else "ios"
-    floor_ratio = ANDROID_15_PROCEEDS_RATIO if plat == "android" else IOS_SBP_15_PROCEEDS_RATIO
+    if plat == "ios":
+        env_sbp = str(os.environ.get("MISIL_IOS_SBP_ACTIVE") or "").strip().lower()
+        if env_sbp in ("1", "true", "yes", "on"):
+            return IOS_SBP_15_PROCEEDS_RATIO
+        if env_sbp in ("0", "false", "no", "off"):
+            return IOS_STD_30_PROCEEDS_RATIO
+    floor_ratio = ANDROID_15_PROCEEDS_RATIO if plat == "android" else IOS_STD_30_PROCEEDS_RATIO
     with _PROCEEDS_RATIO_LOCK:
-        return max(floor_ratio, float(_DYNAMIC_PROCEEDS_RATIOS.get(plat, floor_ratio)))
+        val = float(_DYNAMIC_PROCEEDS_RATIOS.get(plat, floor_ratio))
+        return max(floor_ratio, val) if plat == "android" else (val if 0.50 <= val <= 0.90 else floor_ratio)
 
 
-def observe_proceeds_ratio(platform: Optional[str], gross_try: float, net_try: float) -> float:
+def observe_proceeds_ratio(
+    platform: Optional[str],
+    gross_try: float,
+    net_try: float,
+    event_date: str = "",
+    country: str = "TR",
+) -> float:
     """
     Apple SUBSCRIBER TSV ('Developer Proceeds' / 'Customer Price') veya Google Play Orders API
     ('developerRevenueInBuyerCurrency' / 'total') üzerinden gelen gerçek tahsilat oranını gözlemler.
-    Apple Small Business Program (%15 komisyon -> 0.67292) ve Google Play (%15 komisyon -> 0.727) onaylı olduğu için
-    onay öncesi geçmiş %30 komisyonlu (0.55417) TSV satırları ileriye dönük net hakediş oranını tabanın altına çekmez.
+    - iOS: Yalnızca TR (20% KDV + 5% DST) resmi gözlemlerinden fiili Apple komisyon kademesini
+      (0.55416 %30 veya 0.67292 %15 SBP) kronolojik tarih sırasına göre izler; non-TR (örn. ABD %70)
+      işlemleri TR komisyon tespitini kirletmez.
+    - Android: Google Play %15 abonelik kademesi fiilen aktif olduğu için taban 0.727 korunur.
     """
     plat = "android" if (platform or "ios").strip().lower() == "android" else "ios"
-    floor_ratio = ANDROID_15_PROCEEDS_RATIO if plat == "android" else IOS_SBP_15_PROCEEDS_RATIO
+    ev_dt = str(event_date or "").strip()[:10]
+    cntry_u = str(country or "TR").strip().upper()
     with _PROCEEDS_RATIO_LOCK:
         if gross_try > 10.0 and net_try > 0.0:
-            ratio = round(float(net_try) / float(gross_try), 5)
-            if floor_ratio <= ratio <= 0.90:
-                _DYNAMIC_PROCEEDS_RATIOS[plat] = ratio
-            elif _DYNAMIC_PROCEEDS_RATIOS.get(plat, 0.0) < floor_ratio:
-                _DYNAMIC_PROCEEDS_RATIOS[plat] = floor_ratio
-        return max(floor_ratio, float(_DYNAMIC_PROCEEDS_RATIOS.get(plat, floor_ratio)))
+            raw_ratio = round(float(net_try) / float(gross_try), 5)
+            if plat == "android":
+                if cntry_u == "TR" and ANDROID_15_PROCEEDS_RATIO <= raw_ratio <= 0.90:
+                    _DYNAMIC_PROCEEDS_RATIOS["android"] = raw_ratio
+                    if ev_dt >= _DYNAMIC_PROCEEDS_OBSERVED_DATES.get("android", ""):
+                        _DYNAMIC_PROCEEDS_OBSERVED_DATES["android"] = ev_dt
+            else:
+                if cntry_u == "TR" and ev_dt and 0.50 <= raw_ratio <= 0.90:
+                    norm_r = _normalize_ios_observed_ratio(raw_ratio, country="TR")
+                    prev_dt = _DYNAMIC_PROCEEDS_OBSERVED_DATES.get("ios", "")
+                    if not prev_dt or ev_dt >= prev_dt:
+                        _DYNAMIC_PROCEEDS_RATIOS["ios"] = norm_r
+                        _DYNAMIC_PROCEEDS_OBSERVED_DATES["ios"] = ev_dt
+        return get_dynamic_proceeds_ratio(plat)
+
+
+def _get_ios_refunded_sids(db: Session) -> set:
+    """iOS iade edilmiş (:refund) Subscriber ID kümesini tek kaynaktan döndürür."""
+    return {
+        str(ev_t or "").split(":")[0]
+        for (ev_t,) in db.query(SubscriptionLifecycleEvent.event_type).filter(
+            SubscriptionLifecycleEvent.platform == "ios",
+            SubscriptionLifecycleEvent.event_type.like("%:refund"),
+        ).all()
+        if ev_t
+    }
+
+
+def sync_dynamic_ios_ratio_from_ledger(
+    ledger_rows: List[Any],
+    refunded_sids: Optional[set] = None,
+) -> float:
+    """
+    Mevcut veritabanındaki resmi (RC_T0/DEV/iade olmayan ve status=='paid_active') TR ücretli iOS satırlarının
+    en güncel tarihine bakarak fiili Apple komisyon oranını (%30 = 0.55416 vs %15 SBP = 0.67292) belirler.
+    Non-TR (örn. ABD %70 vergisiz %30 komisyon) ve iade/iptal satırları TR SBP tespit havuzuna karıştırılmaz.
+    """
+    env_sbp = str(os.environ.get("MISIL_IOS_SBP_ACTIVE") or "").strip().lower()
+    if env_sbp in ("1", "true", "yes", "on"):
+        with _PROCEEDS_RATIO_LOCK:
+            _DYNAMIC_PROCEEDS_RATIOS["ios"] = IOS_SBP_15_PROCEEDS_RATIO
+        return IOS_SBP_15_PROCEEDS_RATIO
+    if env_sbp in ("0", "false", "no", "off"):
+        with _PROCEEDS_RATIO_LOCK:
+            _DYNAMIC_PROCEEDS_RATIOS["ios"] = IOS_STD_30_PROCEEDS_RATIO
+        return IOS_STD_30_PROCEEDS_RATIO
+
+    ref_set = refunded_sids or set()
+    dated_ratios: Dict[str, List[float]] = {}
+    for row in ledger_rows or []:
+        if isinstance(row, dict):
+            plat = str(row.get("platform") or "ios").strip().lower()
+            sid = str(row.get("subscriber_id") or "").strip()
+            st_r = str(row.get("status") or "").strip().lower()
+            cntry_r = str(row.get("country") or "TR").strip().upper()
+            g_val = float(row.get("customer_price_try") or 0.0)
+            n_val = float(row.get("developer_proceeds_try") or 0.0)
+            dt_s = str(row.get("converted_or_renewed_date") or row.get("started_date") or "").strip()[:10]
+        else:
+            plat = str(getattr(row, "platform", "ios") or "ios").strip().lower()
+            sid = str(getattr(row, "subscriber_id", "") or "").strip()
+            st_r = str(getattr(row, "status", "") or "").strip().lower()
+            cntry_r = str(getattr(row, "country", "TR") or "TR").strip().upper()
+            g_val = float(getattr(row, "customer_price_try", 0.0) or 0.0)
+            n_val = float(getattr(row, "developer_proceeds_try", 0.0) or 0.0)
+            dt_s = str(getattr(row, "converted_or_renewed_date", None) or getattr(row, "started_date", None) or "").strip()[:10]
+        if (
+            plat != "ios"
+            or cntry_r != "TR"
+            or st_r != "paid_active"
+            or sid in ref_set
+            or sid.startswith("RC_T0_")
+            or sid.startswith("DEV_")
+        ):
+            continue
+        if g_val > 10.0 and n_val > 0.0:
+            r_val = round(n_val / g_val, 5)
+            if 0.50 <= r_val <= 0.90:
+                dated_ratios.setdefault(dt_s or "0000-00-00", []).append(r_val)
+
+    with _PROCEEDS_RATIO_LOCK:
+        if not dated_ratios:
+            _DYNAMIC_PROCEEDS_RATIOS["ios"] = IOS_STD_30_PROCEEDS_RATIO
+            _DYNAMIC_PROCEEDS_OBSERVED_DATES["ios"] = ""
+            return IOS_STD_30_PROCEEDS_RATIO
+        latest_dt = max(dated_ratios.keys())
+        latest_vals = dated_ratios[latest_dt]
+        # En güncel resmi TR Apple gününde tek bir %30 (<0.60) TSV satırı bile varsa Apple hâlâ %30 kesiyordur
+        if any(v < 0.60 for v in latest_vals):
+            resolved = IOS_STD_30_PROCEEDS_RATIO
+        elif all(v >= 0.64 for v in latest_vals):
+            resolved = IOS_SBP_15_PROCEEDS_RATIO
+        else:
+            resolved = _normalize_ios_observed_ratio(sum(latest_vals) / len(latest_vals), country="TR")
+        _DYNAMIC_PROCEEDS_RATIOS["ios"] = resolved
+        _DYNAMIC_PROCEEDS_OBSERVED_DATES["ios"] = latest_dt
+        return resolved
 
 
 def _extract_single_period_standard_ref(
@@ -400,8 +533,8 @@ def _resolve_expected_trial_pricing(
         base_g, base_n = DEFAULT_PLAN_PRICING_TRY["misil" if is_ann else "misilaylik"]
     else:
         base_g, base_n = DEFAULT_PLAN_PRICING_TRY["misil_annual" if is_ann else "misil_monthly"]
-    # Dinamik oran varsayılan %15 program tabanından farklıysa yeni net oranı uygula
-    default_static_ratio = ANDROID_15_PROCEEDS_RATIO if plat == "android" else IOS_SBP_15_PROCEEDS_RATIO
+    # Dinamik oran varsayılan katalog oranından farklıysa güncel net oranı uygula
+    default_static_ratio = ANDROID_15_PROCEEDS_RATIO if plat == "android" else IOS_STD_30_PROCEEDS_RATIO
     if abs(net_ratio - default_static_ratio) > 0.005:
         return (base_g, round(base_g * net_ratio, 2))
     return (base_g, base_n)
@@ -1512,8 +1645,10 @@ def sync_revenuecat_v2_production_bridge(
                         raw_gross_usd = float(v_sub.get("gross_usd") or 0.0)
                         raw_proc_usd = float(v_sub.get("proceeds_usd") or 0.0)
                         is_paid = raw_gross_usd > 0
-                        std_g, std_n = _resolve_expected_trial_pricing(prod_id, 0.0, 0.0, "ios")
-                        ios_ratio = get_dynamic_proceeds_ratio("ios")
+                        v_cntry = str(v_sub.get("country") or "TR").strip().upper()
+                        ios_ratio = _resolve_ios_ratio_from_rc_v2(raw_gross_usd, raw_proc_usd, country=v_cntry) if is_paid else get_dynamic_proceeds_ratio("ios")
+                        std_g, _ = _resolve_expected_trial_pricing(prod_id, 0.0, 0.0, "ios")
+                        std_n = round(std_g * ios_ratio, 2)
                         is_intro_t0 = False
                         if is_paid:
                             est_try_from_usd = round(raw_gross_usd * APPLE_TRENDS_USD_TRY_RATE, 2)
@@ -2269,13 +2404,7 @@ def _reconcile_ios_ledger_and_cancellations(
         changed = True
 
 
-    refunded_sids = {
-        (ev.event_type or "").split(":")[0]
-        for ev in db.query(SubscriptionLifecycleEvent).filter(
-            SubscriptionLifecycleEvent.platform == "ios",
-            SubscriptionLifecycleEvent.event_type.like("%:refund"),
-        ).all()
-    }
+    refunded_sids = _get_ios_refunded_sids(db)
     will_not_renew_sids = {
         (ev.event_type or "").split(":")[0]
         for ev in db.query(SubscriptionLifecycleEvent).filter(
@@ -2283,6 +2412,52 @@ def _reconcile_ios_ledger_and_cancellations(
             SubscriptionLifecycleEvent.event_type.like("%:will_not_renew"),
         ).all()
     }
+
+    # 0) Fiili TR iOS komisyon oranını en güncel resmi TR Apple TSV satırlarından belirle;
+    #    Apple'ın kendi TSV'sinin TR'de %30 kestiğini kanıtladığı tarih ve öncesinde (max_official_30_date)
+    #    eski /subscriber-sync veya T-0 tahminiyle sahte %15 (67.3%) yazılmış aktif TR satırları idempotent onarılır.
+    #    İade (refunded_sids), iptal (status != paid_active) ve non-TR (ABD/AB vb.) satırları asla değiştirilmez.
+    active_ios_ratio = sync_dynamic_ios_ratio_from_ledger(ios_rows, refunded_sids=refunded_sids)
+    max_official_30_date = ""
+    for _r30 in ios_rows:
+        _sid30 = str(_r30.subscriber_id or "").strip()
+        _cntry30 = str(getattr(_r30, "country", "TR") or "TR").strip().upper()
+        _g30 = float(_r30.customer_price_try or 0.0)
+        _n30 = float(_r30.developer_proceeds_try or 0.0)
+        if (
+            _cntry30 == "TR"
+            and _r30.status == "paid_active"
+            and _sid30 not in refunded_sids
+            and not _sid30.startswith("RC_T0_")
+            and not _sid30.startswith("DEV_")
+            and _g30 > 10.0
+            and _n30 > 0.0
+        ):
+            if (_n30 / _g30) < 0.60:
+                _d30 = str(_r30.converted_or_renewed_date or _r30.started_date or "").strip()[:10]
+                if _d30 > max_official_30_date:
+                    max_official_30_date = _d30
+
+    if max_official_30_date and active_ios_ratio < 0.60:
+        for _r_fix in ios_rows:
+            _sid_fix = str(_r_fix.subscriber_id or "").strip()
+            _cntry_fix = str(getattr(_r_fix, "country", "TR") or "TR").strip().upper()
+            _g_fix = float(_r_fix.customer_price_try or 0.0)
+            _n_fix = float(_r_fix.developer_proceeds_try or 0.0)
+            if (
+                _cntry_fix != "TR"
+                or _r_fix.status != "paid_active"
+                or _sid_fix in refunded_sids
+                or _g_fix <= 10.0
+                or _n_fix <= 0.0
+            ):
+                continue
+            _dt_fix = str(_r_fix.converted_or_renewed_date or _r_fix.started_date or "").strip()[:10]
+            _is_stale_fake_15 = abs((_n_fix / _g_fix) - IOS_SBP_15_PROCEEDS_RATIO) <= 0.015
+            # Resmi TR TSV satırı en son %30 Apple gününde/öncesinde sahte %15 ile ezildiyse VEYA T-0 köprü satırı hâlâ %15 tahmini taşıyorsa gerçek %30 netine çek
+            if _is_stale_fake_15 and (_sid_fix.startswith("RC_T0_") or (_dt_fix and _dt_fix <= max_official_30_date)):
+                _r_fix.developer_proceeds_try = round(_g_fix * IOS_STD_30_PROCEEDS_RATIO, 2)
+                changed = True
 
     # 1) Ücretli aktif (paid_active) auto_renew_enabled / downgrade onarımı + Yıllık 7G deneme (Default_Intro) 599.99 TL tarife onarımı
     for r in ios_rows:
@@ -2316,22 +2491,36 @@ def _reconcile_ios_ledger_and_cancellations(
                         r.expected_next_price_try = round(float(r.customer_price_try), 2)
                     changed = True
                 if (r.expected_next_proceeds_try or 0.0) <= 0:
-                    r.expected_next_proceeds_try = round(
-                        float(r.expected_next_price_try or r.customer_price_try) * get_dynamic_proceeds_ratio("ios"), 2
-                    )
-                    changed = True
-                elif (r.expected_next_price_try or 0.0) > 0:
-                    sbp15_expected_net = round(float(r.expected_next_price_try) * get_dynamic_proceeds_ratio("ios"), 2)
-                    if float(r.expected_next_proceeds_try or 0.0) < (sbp15_expected_net - 0.50):
-                        r.expected_next_proceeds_try = sbp15_expected_net
+                    r_cntry_u = str(getattr(r, "country", "TR") or "TR").strip().upper()
+                    base_next_price = float(r.expected_next_price_try or r.customer_price_try or 0.0)
+                    if base_next_price > 0.0:
+                        if r_cntry_u == "TR":
+                            r.expected_next_proceeds_try = round(base_next_price * active_ios_ratio, 2)
+                            changed = True
+                        elif float(r.customer_price_try or 0.0) > 0.0 and float(r.developer_proceeds_try or 0.0) > 0.0:
+                            own_ratio = float(r.developer_proceeds_try) / float(r.customer_price_try)
+                            r.expected_next_proceeds_try = round(base_next_price * own_ratio, 2)
+                            changed = True
+                        else:
+                            r.expected_next_proceeds_try = round(base_next_price * active_ios_ratio, 2)
+                            changed = True
+                elif (r.expected_next_price_try or 0.0) > 0 and str(getattr(r, "country", "TR") or "TR").strip().upper() == "TR":
+                    cur_expected_net = round(float(r.expected_next_price_try) * active_ios_ratio, 2)
+                    if abs(float(r.expected_next_proceeds_try or 0.0) - cur_expected_net) > 0.50:
+                        r.expected_next_proceeds_try = cur_expected_net
                         changed = True
 
         if r.offer_type == "intro_1m_discounted":
             continue
-        if r.status == "offer_code_trial" and r.auto_renew_enabled and (r.expected_next_price_try or 0.0) > 0:
-            sbp15_cg_net = round(float(r.expected_next_price_try) * get_dynamic_proceeds_ratio("ios"), 2)
-            if float(r.expected_next_proceeds_try or 0.0) < (sbp15_cg_net - 0.50):
-                r.expected_next_proceeds_try = sbp15_cg_net
+        if (
+            r.status == "offer_code_trial"
+            and r.auto_renew_enabled
+            and (r.expected_next_price_try or 0.0) > 0
+            and str(getattr(r, "country", "TR") or "TR").strip().upper() == "TR"
+        ):
+            cur_cg_net = round(float(r.expected_next_price_try) * active_ios_ratio, 2)
+            if abs(float(r.expected_next_proceeds_try or 0.0) - cur_cg_net) > 0.50:
+                r.expected_next_proceeds_try = cur_cg_net
                 changed = True
         if r.status == "intro_free_trial" and r.subscriber_id in will_not_renew_sids:
             if r.auto_renew_enabled or r.status != "cancelled" or (r.expected_next_price_try or 0.0) > 0:
@@ -2390,10 +2579,15 @@ def _reconcile_ios_ledger_and_cancellations(
             r.expected_next_price_try = std_g
             r.expected_next_proceeds_try = std_n
             changed = True
-        elif r.status == "intro_free_trial" and r.auto_renew_enabled and (r.expected_next_price_try or 0.0) > 0:
-            sbp15_trial_net = round(float(r.expected_next_price_try) * get_dynamic_proceeds_ratio("ios"), 2)
-            if float(r.expected_next_proceeds_try or 0.0) < (sbp15_trial_net - 0.50):
-                r.expected_next_proceeds_try = sbp15_trial_net
+        elif (
+            r.status == "intro_free_trial"
+            and r.auto_renew_enabled
+            and (r.expected_next_price_try or 0.0) > 0
+            and str(getattr(r, "country", "TR") or "TR").strip().upper() == "TR"
+        ):
+            cur_trial_net = round(float(r.expected_next_price_try) * active_ios_ratio, 2)
+            if abs(float(r.expected_next_proceeds_try or 0.0) - cur_trial_net) > 0.50:
+                r.expected_next_proceeds_try = cur_trial_net
                 changed = True
 
     # 2) SUBSCRIPTION_EVENT (Event='Cancel') kohort eşleşmesi
@@ -3044,9 +3238,9 @@ def _sync_live_store_apis_inner(days_back: int = 5) -> Dict[str, Any]:
                                         p_ccy = (rd.get("Proceeds Currency") or c_ccy).strip().upper()
                                         c_price_try = _convert_to_try(raw_c_price, c_ccy)
                                         d_proc_try = _convert_to_try(raw_d_proc, p_ccy)
-                                        if c_price_try > 0 and d_proc_try > 0 and not (rd.get("Refund") or "").strip().lower() == "yes":
-                                            observe_proceeds_ratio("ios", c_price_try, d_proc_try)
                                         cntry = (rd.get("Country") or "TR").strip().upper()
+                                        if c_price_try > 0 and d_proc_try > 0 and not (rd.get("Refund") or "").strip().lower() == "yes":
+                                            observe_proceeds_ratio("ios", c_price_try, d_proc_try, event_date=ev_date, country=cntry)
                                         dev = (rd.get("Device") or "iPhone").strip()
                                         refund_flag = (rd.get("Refund") or "").strip().lower() == "yes"
                                         is_annual = "Yillik" in sub_name or "6809228257" in (rd.get("Subscription Apple ID") or "")
@@ -3169,6 +3363,20 @@ def _sync_live_store_apis_inner(days_back: int = 5) -> Dict[str, Any]:
                                                     existing_sub.maturity_or_renewal_date = (dt_conv + timedelta(days=365 if is_annual else 30)).strftime("%Y-%m-%d")
                                                 except Exception:
                                                     pass
+                                            elif (
+                                                c_price_try > 0
+                                                and d_proc_try > 0
+                                                and not refund_flag
+                                                and existing_sub.converted_or_renewed_date == ev_date
+                                                and abs(float(existing_sub.customer_price_try or 0.0) - c_price_try) <= 0.50
+                                                and abs(float(existing_sub.developer_proceeds_try or 0.0) - d_proc_try) > 0.25
+                                            ):
+                                                # Apple SUBSCRIBER TSV aynı tarih + aynı brüt tutarda gerçek Developer Proceeds değerini
+                                                # taşıdığında önceki iyimser T-0 veya tahmini net tutarı yetkili kaynak olarak günceller.
+                                                existing_sub.developer_proceeds_try = round(d_proc_try, 2)
+                                                if existing_sub.auto_renew_enabled:
+                                                    existing_sub.expected_next_price_try = std_price_try if is_discounted_intro_paid else c_price_try
+                                                    existing_sub.expected_next_proceeds_try = std_proc_try if is_discounted_intro_paid else round(d_proc_try, 2)
                                             elif existing_sub.status == "offer_code_trial" and not is_offer_code and c_price_try <= 0:
                                                 existing_sub.status = "intro_free_trial"
                                                 existing_sub.offer_type = "free_trial_1m" if is_1m_free_trial_tsv else "intro_7d_trial"
@@ -7104,8 +7312,11 @@ def _build_analytics_summary(
             return _assign_deterministic_ab_variant(row_duid)
         return None
 
+    summary_refunded_sids = _get_ios_refunded_sids(db)
+    sync_dynamic_ios_ratio_from_ledger(ledger_rows_db, refunded_sids=summary_refunded_sids)
     for r in ledger_rows_db:
         r_plat = "android" if (r.platform or "ios").lower() == "android" else "ios"
+        r_cntry_upper = str(getattr(r, "country", "TR") or "TR").strip().upper()
         net_ratio = get_dynamic_proceeds_ratio(r_plat)
         pf_bucket = plat_fin[r_plat]
 
@@ -7133,16 +7344,16 @@ def _build_analytics_summary(
                 r.expected_next_price_try = resolved_gross
                 r.expected_next_proceeds_try = resolved_net
                 healed_trial_pricing = True
-            else:
-                min_15_trial_net = round(float(r.expected_next_price_try) * net_ratio, 2)
-                if (r.expected_next_proceeds_try or 0.0) < (min_15_trial_net - 1.0):
-                    r.expected_next_proceeds_try = min_15_trial_net
+            elif r_cntry_upper == "TR":
+                expected_trial_net = round(float(r.expected_next_price_try) * net_ratio, 2)
+                if abs(float(r.expected_next_proceeds_try or 0.0) - expected_trial_net) > 1.0:
+                    r.expected_next_proceeds_try = expected_trial_net
                     healed_trial_pricing = True
         elif r.status in ("paid_active", "offer_code_trial") and r.auto_renew_enabled and r.offer_type != "intro_1m_discounted":
-            if (r.expected_next_price_try or 0.0) > 0:
-                min_15_next_net = round(float(r.expected_next_price_try) * net_ratio, 2)
-                if (r.expected_next_proceeds_try or 0.0) < (min_15_next_net - 1.0):
-                    r.expected_next_proceeds_try = min_15_next_net
+            if (r.expected_next_price_try or 0.0) > 0 and r_cntry_upper == "TR":
+                expected_next_net = round(float(r.expected_next_price_try) * net_ratio, 2)
+                if abs(float(r.expected_next_proceeds_try or 0.0) - expected_next_net) > 1.0:
+                    r.expected_next_proceeds_try = expected_next_net
                     healed_trial_pricing = True
 
         lifecycle_stage = r.status
@@ -7363,7 +7574,7 @@ def _build_analytics_summary(
             proc_src = "google_play_orders_api_or_15pct"
             proc_src_lbl = f"Google Play %{eff_ratio_pct:.1f}"
         elif sid_str_r.startswith("RC_T0_"):
-            proc_src = "rc_t0_bridge_est_15pct"
+            proc_src = "rc_t0_bridge_est_30pct" if eff_ratio_pct < 60.0 else "rc_t0_bridge_est_15pct"
             proc_src_lbl = f"T-0 Tahmini %{eff_ratio_pct:.1f}"
         elif eff_ratio_pct < 60.0:
             proc_src = "apple_tsv_30pct"
@@ -7879,7 +8090,11 @@ def _build_analytics_summary(
         "fx_usd_try_rate": APPLE_TRENDS_USD_TRY_RATE,
         "ios_proceeds_ratio_pct": round(get_dynamic_proceeds_ratio("ios") * 100.0, 1),
         "android_proceeds_ratio_pct": round(get_dynamic_proceeds_ratio("android") * 100.0, 1),
-        "commission_program_badge": "🏷️ %15 Komisyon Programı Aktif (Apple SBP %15 & Google Play %15)",
+        "commission_program_badge": (
+            "🏷️ %15 Komisyon Programı Aktif (Apple SBP %15 & Google Play %15)"
+            if get_dynamic_proceeds_ratio("ios") >= 0.64
+            else f"🏷️ Fiili Komisyon: Apple %30 (%{round(get_dynamic_proceeds_ratio('ios') * 100.0, 1)} Net) • Google Play %15 (%{round(get_dynamic_proceeds_ratio('android') * 100.0, 1)} Net)"
+        ),
         "cancelled_subs_count": cancelled_cnt,
         "churn_rate_pct": all_churn_rate_pct,
         "auto_renew_on_pct": auto_renew_on_pct,
@@ -10012,7 +10227,7 @@ def _build_analytics_summary(
         )
     )
     c3_fin_live = bool(
-        get_dynamic_proceeds_ratio("ios") >= IOS_SBP_15_PROCEEDS_RATIO
+        get_dynamic_proceeds_ratio("ios") >= IOS_STD_30_PROCEEDS_RATIO
         and get_dynamic_proceeds_ratio("android") >= ANDROID_15_PROCEEDS_RATIO
         and financial_ledger["active_vip_subs_count"]
         == (
@@ -10756,7 +10971,15 @@ def sync_client_subscriber_ledger(
         0.0 if verified_rc_v2 else payload.developer_proceeds_try,
         plat,
     )
-    net_ratio = get_dynamic_proceeds_ratio(plat)
+    if verified_rc_v2 and plat == "ios" and isinstance(rc_v2, dict):
+        net_ratio = _resolve_ios_ratio_from_rc_v2(
+            float(rc_v2.get("gross_usd") or 0.0),
+            float(rc_v2.get("proceeds_usd") or 0.0),
+            country=cntry_clean,
+        )
+        std_net = round(std_gross * net_ratio, 2)
+    else:
+        net_ratio = get_dynamic_proceeds_ratio(plat)
     is_intro_payload = (
         raw_offer_type == "intro_1m_discounted"
         or (plat == "android" and str(offer_code_nm or "").strip().lower() == "intro-first-month")
@@ -10819,7 +11042,12 @@ def sync_client_subscriber_ledger(
             .first()
         )
         if existing_by_rc is not None:
-            if clean_sid.startswith("GPA.") or not existing_by_rc.subscriber_id.startswith("GPA."):
+            is_existing_official_apple = bool(
+                plat == "ios" and str(existing_by_rc.subscriber_id or "").strip().isdigit()
+            )
+            if (clean_sid.startswith("GPA.") or not existing_by_rc.subscriber_id.startswith("GPA.")) and not (
+                is_existing_official_apple and clean_sid.startswith("RC_T0_")
+            ):
                 existing_by_rc.subscriber_id = clean_sid
             else:
                 clean_sid = existing_by_rc.subscriber_id
@@ -10862,8 +11090,15 @@ def sync_client_subscriber_ledger(
         if norm_ab_trigger and not getattr(existing, "ab_trigger_group", None):
             existing.ab_trigger_group = norm_ab_trigger
         if c_gross > 0:
-            existing.customer_price_try = c_gross
-            existing.developer_proceeds_try = c_net
+            is_official_apple_paid_row = bool(
+                existing.platform == "ios"
+                and str(existing.subscriber_id or "").strip().isdigit()
+                and float(existing.customer_price_try or 0.0) > 0.0
+                and float(existing.developer_proceeds_try or 0.0) > 0.0
+            )
+            if not (verified_rc_v2 and is_official_apple_paid_row):
+                existing.customer_price_try = c_gross
+                existing.developer_proceeds_try = c_net
             existing.converted_or_renewed_date = (
                 payload.converted_or_renewed_date
                 or rc_conv_dt_str

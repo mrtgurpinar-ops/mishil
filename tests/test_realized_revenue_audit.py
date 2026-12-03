@@ -331,11 +331,11 @@ def test_yesterday_includes_ios_t0_bridge_when_apple_anchor_lags_and_identity_de
         fl_yest = s_yest["financial_ledger"]
         sr_yest = fl_yest["store_reconciliation"]["yesterday_t1"]
 
-        # Dün penceresinde hem iOS T-0 (33.64 TL) hem Android (36.34 TL) = 99.98 brüt / 69.98 net olmalı!
+        # Dün penceresinde resmi Apple TSV (27.70 TL %30) mevcutken T-0 köprüsü de gerçek %30 (27.70 TL) netine çekilir -> 27.70 + 36.34 = 64.04 TL!
         assert fl_yest["period_realized_gross_try"] == 99.98
-        assert fl_yest["period_realized_net_proceeds_try"] == 69.98
+        assert fl_yest["period_realized_net_proceeds_try"] == 64.04
         assert sr_yest["ios_t0_bridge_count"] == 1
-        assert sr_yest["ios_t0_bridge_net_try"] == 33.64
+        assert sr_yest["ios_t0_bridge_net_try"] == 27.70
         assert len(s_yest["subscriber_ledger"]) == 2
         yest_sids = {r["subscriber_id"] for r in s_yest["subscriber_ledger"]}
         assert "RC_T0_34000300293138" in yest_sids
@@ -523,5 +523,357 @@ def test_expired_non_renewing_paid_subscriber_and_proceeds_source_metadata():
             assert "%67.3" in resp.text
         finally:
             app.dependency_overrides.clear()
+    finally:
+        db.close()
+
+
+def test_apple_30pct_tsv_authoritative_heals_inflated_15pct_and_protects_from_subscriber_sync(monkeypatch):
+    """
+    v4.58.27: Apple resmi TSV fiilen %30 (55.4% -> 27.70 / 83.12 / 332.49 TL) döndürürken:
+    1) Eski /subscriber-sync veya T-0 tahminiyle sahte %15 (67.3% -> 33.64 / 100.93 / 403.75 TL) yazılmış
+       iOS satırları (<= max_official_30_date + RC_T0_*) idempotent olarak gerçek %30 netine onarılır.
+    2) commission_program_badge dürüstçe Apple %30 gösterir ve /subscriber-sync (verified_rc_v2) resmi
+       sayısal Apple Subscriber ID'sini veya developer_proceeds_try değerini bir daha asla ezemez.
+    """
+    from app.api.v1.endpoints import analytics as an_mod
+
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        db.add_all([
+            # Resmi TSV satırı (%30 gerçek) — en güncel Apple günü 2026-12-01
+            SubscriberLedger(
+                subscriber_id="518496644022205",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date="2026-12-01",
+                converted_or_renewed_date="2026-12-01",
+                maturity_or_renewal_date="2026-12-31",
+                auto_renew_enabled=True,
+                customer_price_try=49.99,
+                developer_proceeds_try=27.70,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=100.93,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Eski /subscriber-sync tarafından 332.49 -> 403.75 ezilmiş yıllık iOS satırı
+            SubscriberLedger(
+                subscriber_id="791488183996540",
+                rc_app_user_id="$RCAnonymousID:annual_ios_user",
+                platform="ios",
+                product_id="misil_annual",
+                plan_label="Yıllık VIP",
+                status="paid_active",
+                offer_type="standard_paid",
+                started_date="2026-10-28",
+                converted_or_renewed_date="2026-11-04",
+                maturity_or_renewal_date="2027-11-04",
+                auto_renew_enabled=False,
+                customer_price_try=599.99,
+                developer_proceeds_try=403.75,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Eski /subscriber-sync tarafından 83.12 -> 100.93 ezilmiş aylık 149.99 satırı
+            SubscriberLedger(
+                subscriber_id="259753775786416",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="standard_paid",
+                started_date="2026-10-30",
+                converted_or_renewed_date="2026-11-15",
+                maturity_or_renewal_date="2026-12-15",
+                auto_renew_enabled=False,
+                customer_price_try=149.99,
+                developer_proceeds_try=100.93,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Aynı gün (2026-12-01) sahte %15 (33.64) kalmış iOS satırı
+            SubscriberLedger(
+                subscriber_id="427631130632344",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date="2026-12-01",
+                converted_or_renewed_date="2026-12-01",
+                maturity_or_renewal_date="2026-12-31",
+                auto_renew_enabled=False,
+                customer_price_try=49.99,
+                developer_proceeds_try=33.64,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Sonraki gün (2026-12-02) RC_T0_* köprü satırı (sahte 33.64 -> gerçek 27.70)
+            SubscriberLedger(
+                subscriber_id="RC_T0_90003613090767",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date="2026-12-02",
+                converted_or_renewed_date="2026-12-02",
+                maturity_or_renewal_date="2027-01-02",
+                auto_renew_enabled=True,
+                customer_price_try=49.99,
+                developer_proceeds_try=33.64,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=100.93,
+                country="TR",
+                device_type="iPhone",
+            ),
+        ])
+        db.commit()
+
+        _reconcile_ios_ledger_and_cancellations(db)
+        db.commit()
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        summary = get_resilient_analytics_summary(db, period="all", use_cache=False)
+        fl = summary["financial_ledger"]
+        by_sid = {r["subscriber_id"]: r for r in summary["subscriber_ledger"]}
+
+        assert by_sid["791488183996540"]["developer_proceeds_try"] == 332.49
+        assert by_sid["259753775786416"]["developer_proceeds_try"] == 83.12
+        assert by_sid["427631130632344"]["developer_proceeds_try"] == 27.70
+        assert by_sid["RC_T0_90003613090767"]["developer_proceeds_try"] == 27.70
+        assert by_sid["RC_T0_90003613090767"]["proceeds_source"] == "rc_t0_bridge_est_30pct"
+        assert fl["realized_gross_try"] == 899.95
+        assert fl["realized_net_proceeds_try"] == 498.71
+        assert fl["ios_proceeds_ratio_pct"] == 55.4
+        assert "Apple %30" in fl["commission_program_badge"]
+        assert summary["zero_static_data_audit"]["all_passed"] is True
+        assert summary["cross_tab_reconciliation_audit"]["all_passed"] is True
+
+        # /subscriber-sync (verified_rc_v2) mevcut resmi Apple TSV satırının net tutarını veya ID'sini asla ezememeli!
+        monkeypatch.setattr(
+            an_mod,
+            "verify_revenuecat_v2_customer",
+            lambda _cid: {
+                "platform": "ios",
+                "product_id": "misil_annual",
+                "store_subscription_identifier": "730002791856915",
+                "auto_renew_enabled": False,
+                "rc_status": "active",
+                "starts_at_date": "2026-10-28",
+                "current_period_starts_at_date": "2026-11-04",
+                "ends_at_date": "2027-11-04",
+                "gross_usd": 12.0,
+                "proceeds_usd": 8.07,  # Kasıtlı %15 göndermeyi dene -> resmi TSV 332.49 korunmalı!
+                "country": "TR",
+            },
+        )
+
+        def _override_db():
+            yield db
+
+        app.dependency_overrides[get_db] = _override_db
+        try:
+            client = TestClient(app)
+            res = client.post(
+                "/api/v1/analytics/subscriber-sync",
+                json={
+                    "subscriber_id": "$RCAnonymousID:annual_ios_user",
+                    "platform": "ios",
+                    "product_id": "misil_annual",
+                    "status": "paid_active",
+                },
+            )
+            assert res.status_code == 200
+            row_ann = db.query(SubscriberLedger).filter_by(subscriber_id="791488183996540").first()
+            assert row_ann is not None
+            assert row_ann.developer_proceeds_try == 332.49
+        finally:
+            app.dependency_overrides.clear()
+    finally:
+        db.close()
+
+
+def test_apple_sbp_15pct_auto_activates_when_newer_tsv_reports_67_3pct():
+    """
+    v4.58.27: Gelecekte Apple Small Business Program (%15) aktifleşip daha yeni tarihli Apple TSV satırı
+    %67.3 (33.64 / 49.99) döndürdüğünde:
+    - Geçmiş %30 satırlar (83.12 TL) tarihsel olarak korunur,
+    - Yeni %15 satırlar (33.64 TL) korunur,
+    - Aktif iOS oranı otomatik %67.3, MRR 100.93 TL ve rozet 'Apple SBP %15' olur.
+    """
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        db.add_all([
+            # Eski %30 dönemi (2026-11-21)
+            SubscriberLedger(
+                subscriber_id="455612656912233",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="standard_paid",
+                started_date="2026-11-14",
+                converted_or_renewed_date="2026-11-21",
+                maturity_or_renewal_date="2026-12-21",
+                auto_renew_enabled=False,
+                customer_price_try=149.99,
+                developer_proceeds_try=83.12,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Yeni %15 SBP dönemi (2026-12-20) — Apple TSV resmi %15 neti (33.64 TL)
+            SubscriberLedger(
+                subscriber_id="999888777666555",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date="2026-12-20",
+                converted_or_renewed_date="2026-12-20",
+                maturity_or_renewal_date="2027-01-20",
+                auto_renew_enabled=True,
+                customer_price_try=49.99,
+                developer_proceeds_try=33.64,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=83.12,  # Otomatik %15 (100.93) güncellenmeli!
+                country="TR",
+                device_type="iPhone",
+            ),
+            SubscriptionLifecycleEvent(
+                event_date="2026-11-21",
+                platform="ios",
+                event_type="455612656912233:will_not_renew",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                country="TR",
+                device_type="iPhone",
+                quantity=1,
+            ),
+        ])
+        db.commit()
+
+        _reconcile_ios_ledger_and_cancellations(db)
+        db.commit()
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        summary = get_resilient_analytics_summary(db, period="all", use_cache=False)
+        fl = summary["financial_ledger"]
+
+        assert fl["realized_gross_try"] == 199.98
+        assert fl["realized_net_proceeds_try"] == 116.76  # 83.12 + 33.64 (eski %30 + yeni %15)
+        assert fl["ios_proceeds_ratio_pct"] == 67.3
+        assert fl["active_paid_mrr_net_try"] == 100.93
+        assert "Apple SBP %15" in fl["commission_program_badge"]
+    finally:
+        db.close()
+
+
+def test_non_tr_70pct_and_refunded_rows_are_isolated_from_tr_commission_detection():
+    """
+    Codex P1 Regresyon Koruması:
+    1) ABD (country='US') vergisiz %30 Apple komisyonu (%70 net) daha yeni bir tarihte gelse dahi
+       TR Apple SBP %15 tespitini kirletmemeli; kendi gerçek net tutarı da TR oranına yuvarlanmamalı.
+    2) İade/iptal (status='cancelled' / :refund) satırları onarım döngüsü tarafından asla değiştirilmemeli.
+    """
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        db.add_all([
+            # Resmi TR %30 satırı (2026-12-01)
+            SubscriberLedger(
+                subscriber_id="518496644022205",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="intro_1m_discounted",
+                started_date="2026-12-01",
+                converted_or_renewed_date="2026-12-01",
+                maturity_or_renewal_date="2026-12-31",
+                auto_renew_enabled=True,
+                customer_price_try=49.99,
+                developer_proceeds_try=27.70,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=83.12,
+                country="TR",
+                device_type="iPhone",
+            ),
+            # Daha yeni tarihli ABD (US) %30 komisyonlu (%70 net, KDV yok, oto-yenileme açık) satırı -> TR SBP %15 sanılmamalı, expected_next_proceeds_try da TR oranına çekilmemeli!
+            SubscriberLedger(
+                subscriber_id="888777666555444",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="paid_active",
+                offer_type="standard_paid",
+                started_date="2026-12-05",
+                converted_or_renewed_date="2026-12-05",
+                maturity_or_renewal_date="2027-01-05",
+                auto_renew_enabled=True,
+                customer_price_try=213.82,
+                developer_proceeds_try=149.67,
+                expected_next_price_try=213.82,
+                expected_next_proceeds_try=149.67,
+                country="US",
+                device_type="iPhone",
+            ),
+            # İade/iptal kaydı (onarımla dokunulmamalı!)
+            SubscriberLedger(
+                subscriber_id="777666555444333",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                status="cancelled",
+                offer_type="standard_paid",
+                started_date="2026-11-20",
+                converted_or_renewed_date="2026-11-20",
+                maturity_or_renewal_date="2026-12-20",
+                auto_renew_enabled=False,
+                customer_price_try=149.99,
+                developer_proceeds_try=100.93,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+                device_type="iPhone",
+            ),
+            SubscriptionLifecycleEvent(
+                event_date="2026-11-22",
+                platform="ios",
+                event_type="777666555444333:refund",
+                product_id="misil_monthly",
+                plan_label="Aylık Esnek VIP",
+                country="TR",
+                device_type="iPhone",
+                quantity=1,
+            ),
+        ])
+        db.commit()
+
+        _reconcile_ios_ledger_and_cancellations(db)
+        db.commit()
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        summary = get_resilient_analytics_summary(db, period="all", use_cache=False)
+        fl = summary["financial_ledger"]
+        by_sid = {r["subscriber_id"]: r for r in summary["subscriber_ledger"]}
+
+        # TR oranı hâlâ %30 (55.4%) kalmalı; US 149.67 (hem net hem expected_next) ve iade 100.93 aynen korunmalı!
+        assert fl["ios_proceeds_ratio_pct"] == 55.4
+        assert "Apple %30" in fl["commission_program_badge"]
+        assert by_sid["888777666555444"]["developer_proceeds_try"] == 149.67
+        assert by_sid["888777666555444"]["expected_next_proceeds_try"] == 149.67
+        assert by_sid["777666555444333"]["developer_proceeds_try"] == 100.93
     finally:
         db.close()
