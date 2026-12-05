@@ -1,6 +1,8 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../../../lib/api-client';
-import { scheduleSleepNotification } from '../notifications';
+import { getStoredNotificationSettings } from '../../notifications/careNotificationEngine';
+import { cancelSweetSpotNotification, syncSweetSpotNotification } from '../../notifications/sweetSpotNotificationEngine';
 import { useAppStore } from '../../../store/useAppStore';
 
 export interface WakeWindowResponse {
@@ -46,13 +48,27 @@ export const useWakeWindow = () => {
     onSuccess: async (data) => {
       queryClient.setQueryData(['wake-window', activeBaby?.id], data);
 
-      // Schedule local push notification 15 mins before next sleep
-      if (data.notification_time && activeBaby) {
-        await scheduleSleepNotification({
+      // Schedule local push notification 15 mins before next sleep (strictly gated by VIP & user settings)
+      if (data.notification_time && data.next_sleep_time && activeBaby) {
+        const [[, rAct], [, rPln], notifSettings] = await Promise.all([
+          AsyncStorage.multiGet(['@mishil_subscription_active', '@mishil_subscription_plan']),
+          Promise.resolve([null, null]),
+          getStoredNotificationSettings(),
+        ]).then(([pairs, , settings]) => [pairs[0], pairs[1], settings] as const);
+        const isVipActive = rAct === 'true' || rPln === 'family_vip';
+        const nextSleepEpochMs = new Date(data.next_sleep_time).getTime();
+        await syncSweetSpotNotification({
           babyName: activeBaby.name,
-          notificationTime: data.notification_time,
-          nextSleepTime: data.next_sleep_time,
+          nextSleepEpochMs,
+          hasValidWakeLog: true,
+          isVipActive,
+          sweetSpotAlertEnabled: notifSettings.sweetSpotAlertEnabled !== false,
+          routineSleepEnabled: notifSettings.routineSleepEnabled,
+          routineTime: notifSettings.routineTime,
+          lang: notifSettings.lang,
         });
+      } else {
+        await cancelSweetSpotNotification('missing_wake_window_data');
       }
     },
   });

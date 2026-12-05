@@ -53,6 +53,19 @@ import {
   normalizeCareLang,
   CareLang,
 } from '../features/notifications/careNotificationEngine';
+import {
+  syncSweetSpotNotification,
+  cancelSweetSpotNotification,
+  extractSweetSpotTapFromResponse,
+} from '../features/notifications/sweetSpotNotificationEngine';
+import {
+  UNIVERSAL_BRIDGE_VERSION,
+  UniversalNotificationRoute,
+  UniversalSyncResult,
+  syncUniversalNotificationGroup,
+  cancelUniversalNotificationGroup,
+  claimUniversalNotificationTap,
+} from '../features/notifications/universalNotificationBridge';
 import { storage, APP_LANG_KEY } from '../lib/storage';
 import { triggerNativeStoreReview, NATIVE_REVIEW_STORAGE_KEY } from '../features/review/storeReviewService';
 import { isSleepDeepLink, extractFamilyInviteCodeFromDeepLink } from '../app/+native-intent';
@@ -112,6 +125,9 @@ const INJECT_APP_META = `
   window.MishilNative.nursingLockScreenV2 = true;
   window.MishilNative.introEligibilityBridge = true;
   window.MishilNative.campaignPushBridge = true;
+  window.MishilNative.sweetSpotAlertBridge = true;
+  window.MishilNative.universalNotifBridge = true;
+  window.MishilNative.universalNotifBridgeVersion = ${UNIVERSAL_BRIDGE_VERSION};
   true;
 `;
 
@@ -155,6 +171,7 @@ export default function MishilUnifiedWebView() {
   const statusRef = useRef<Status>('loading');
   const pendingSleepDeepLinkRef = useRef(false);
   const pendingInviteCodeRef = useRef<string | null>(null);
+  const pendingUniversalRouteRef = useRef<UniversalNotificationRoute | null>(null);
   const pendingCampaignTapQueueRef = useRef<Array<{ pulseId: string; ctaAction: CampaignCtaAction; dedupKey: string }>>([]);
 
   const isPurchaseLockActive = useCallback(() => {
@@ -288,6 +305,54 @@ export default function MishilUnifiedWebView() {
     `);
   }, [sendLockscreenStateSync]);
 
+  // Evrensel bildirim tıklamasında yalnızca allowlist içindeki sabit sekme/görünüm rotalarına yönlendir
+  const focusRouteInWebView = useCallback((route: UniversalNotificationRoute) => {
+    let navScript = `if (typeof switchTab === 'function') switchTab('home');`;
+    switch (route) {
+      case 'sweetspot':
+        navScript = `if (typeof switchTab === 'function') switchTab('home'); if (typeof switchHomeSegment === 'function') switchHomeSegment('sweetspot');`;
+        break;
+      case 'timeline':
+        navScript = `if (typeof switchTab === 'function') switchTab('home'); if (typeof switchHomeSegment === 'function') switchHomeSegment('timeline');`;
+        break;
+      case 'family':
+        navScript = `if (typeof switchTab === 'function') switchTab('home'); if (typeof window.openFamilyQuickHub === 'function') window.openFamilyQuickHub();`;
+        break;
+      case 'sounds':
+      case 'coach':
+      case 'analytics':
+      case 'settings':
+      case 'home':
+        navScript = `if (typeof switchTab === 'function') switchTab('${route}');`;
+        break;
+    }
+    webviewRef.current?.injectJavaScript(`
+      (function(){
+        try {
+          var onbDone = localStorage.getItem('mishil_onboarding_completed') === 'true';
+          if (onbDone) {
+            ${navScript}
+          }
+        } catch (e) {}
+        true;
+      })();
+    `);
+  }, []);
+
+  const sendUniversalNotifResult = useCallback((requestId: unknown, result: UniversalSyncResult) => {
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(requestId)) return;
+    webviewRef.current?.injectJavaScript(`
+      (function(){
+        try {
+          window.dispatchEvent(new MessageEvent('message', {
+            data: JSON.stringify({ type: 'UNIVERSAL_NOTIF_RESULT', requestId: ${JSON.stringify(requestId)}, result: ${JSON.stringify(result)} })
+          }));
+        } catch (e) {}
+        true;
+      })();
+    `);
+  }, []);
+
   useEffect(() => {
     let lastHandledAt = 0;
     const handleIncomingDeepLink = (url?: string | null) => {
@@ -358,6 +423,31 @@ export default function MishilUnifiedWebView() {
   useEffect(() => {
     const handleNotificationResponse = async (response: any) => {
       try {
+        if (extractSweetSpotTapFromResponse(response)) {
+          if (typeof Notifications.clearLastNotificationResponseAsync === 'function') {
+            void Notifications.clearLastNotificationResponseAsync().catch(() => {});
+          }
+          if (statusRef.current === 'ready') {
+            focusSleepViewInWebView();
+          } else {
+            pendingSleepDeepLinkRef.current = true;
+          }
+          return;
+        }
+        const univTap = claimUniversalNotificationTap(response);
+        if (univTap) {
+          if (typeof Notifications.clearLastNotificationResponseAsync === 'function') {
+            void Notifications.clearLastNotificationResponseAsync().catch(() => {});
+          }
+          if (univTap.shouldHandle) {
+            if (statusRef.current === 'ready') {
+              focusRouteInWebView(univTap.targetTab);
+            } else {
+              pendingUniversalRouteRef.current = univTap.targetTab;
+            }
+          }
+          return;
+        }
         const claim = await claimCampaignNotificationTapIfUnhandled(response);
         if (!claim.shouldHandle || !claim.pulseId || !claim.ctaAction) return;
         const tapItem = {
@@ -401,7 +491,7 @@ export default function MishilUnifiedWebView() {
         sub.remove();
       }
     };
-  }, [dispatchCampaignTapToWebView]);
+  }, [dispatchCampaignTapToWebView, focusSleepViewInWebView, focusRouteInWebView]);
 
   // Android geri tuşu — WebView geçmişinde geri git
   useEffect(() => {
@@ -552,6 +642,18 @@ export default function MishilUnifiedWebView() {
         void getOfferings().catch(() => {});
         void syncEntitlementToWebView();
         void nativeLiveSleep.reconcileNativeLiveSleepOnLaunch().then(() => sendLockscreenStateSync());
+        if (statusRef.current === 'ready') {
+          webviewRef.current?.injectJavaScript(`
+            (function() {
+              try {
+                if (typeof window.syncSweetSpotNotificationToNative === 'function') {
+                  window.syncSweetSpotNotificationToNative({ force: true });
+                }
+              } catch (e) {}
+              true;
+            })();
+          `);
+        }
       }
     });
     return () => sub.remove();
@@ -771,6 +873,11 @@ export default function MishilUnifiedWebView() {
         pendingInviteCodeRef.current = null;
         focusSleepViewInWebView(codeToApply);
       }
+      if (pendingUniversalRouteRef.current) {
+        const routeToApply = pendingUniversalRouteRef.current;
+        pendingUniversalRouteRef.current = null;
+        focusRouteInWebView(routeToApply);
+      }
       if (pendingCampaignTapQueueRef.current.length > 0) {
         const tapsToApply = pendingCampaignTapQueueRef.current.splice(0, pendingCampaignTapQueueRef.current.length);
         for (const tap of tapsToApply) {
@@ -788,6 +895,9 @@ export default function MishilUnifiedWebView() {
           window.MishilNative.storeReviewBridge = true;
           window.MishilNative.quotaBridge = true;
           window.MishilNative.liveSleepBridge = true;
+          window.MishilNative.sweetSpotAlertBridge = true;
+          window.MishilNative.universalNotifBridge = true;
+          window.MishilNative.universalNotifBridgeVersion = ${UNIVERSAL_BRIDGE_VERSION};
         }
         true;
       })();
@@ -1173,8 +1283,23 @@ export default function MishilUnifiedWebView() {
                   },
                   updatedSettings
                 );
+                if (updatedSettings.sweetSpotAlertEnabled === false) {
+                  await cancelSweetSpotNotification('disabled_in_settings');
+                } else {
+                  webviewRef.current?.injectJavaScript(`
+                    (function() {
+                      try {
+                        if (typeof window.syncSweetSpotNotificationToNative === 'function') {
+                          window.syncSweetSpotNotificationToNative({ force: true });
+                        }
+                      } catch (e) {}
+                      true;
+                    })();
+                  `);
+                }
               } else {
                 await cancelAllCareNotifications();
+                await cancelSweetSpotNotification('not_vip');
               }
               webToast(
                 nextLang === 'de'
@@ -1260,6 +1385,9 @@ export default function MishilUnifiedWebView() {
 
         case 'LIVE_SLEEP_START':
           if (msg.startEpochMs) {
+            if (msg.mode !== 'nursing') {
+              void cancelSweetSpotNotification('live_sleep_started');
+            }
             await nativeLiveSleep.startNativeLiveSleep({
               startEpochMs: Number(msg.startEpochMs),
               sleepLabel: String(msg.sleepLabel || ''),
@@ -1563,6 +1691,52 @@ export default function MishilUnifiedWebView() {
               true;
             })();
           `);
+          break;
+        }
+
+        case 'SYNC_SWEETSPOT_NOTIFICATION': {
+          const [rAct, rPln, notifSettings] = await Promise.all([
+            AsyncStorage.getItem('@mishil_subscription_active'),
+            AsyncStorage.getItem('@mishil_subscription_plan'),
+            getStoredNotificationSettings(),
+          ]);
+          const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+          const isVip = rAct === 'true' || rPln === 'family_vip';
+          await syncSweetSpotNotification({
+            ...payload,
+            isVipActive: isVip,
+            sweetSpotAlertEnabled:
+              notifSettings.sweetSpotAlertEnabled !== false && payload.sweetSpotAlertEnabled !== false,
+            routineSleepEnabled: notifSettings.routineSleepEnabled,
+            routineTime: notifSettings.routineTime,
+            lang: payload.lang || notifSettings.lang || appLangRef.current,
+          });
+          break;
+        }
+
+        case 'LOCAL_NOTIF_SYNC_GROUP': {
+          const [rAct, rPln] = await Promise.all([
+            AsyncStorage.getItem('@mishil_subscription_active'),
+            AsyncStorage.getItem('@mishil_subscription_plan'),
+          ]);
+          const isVip = rAct === 'true' || rPln === 'family_vip';
+          const rawPayload =
+            msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload)
+              ? { ...msg.payload }
+              : {};
+          rawPayload.isVipActive = isVip;
+          const res = await syncUniversalNotificationGroup(rawPayload);
+          sendUniversalNotifResult(msg.requestId, res);
+          break;
+        }
+
+        case 'LOCAL_NOTIF_CANCEL_GROUP': {
+          const groupTag =
+            typeof msg.groupTag === 'string'
+              ? msg.groupTag
+              : (msg.payload && typeof msg.payload.groupTag === 'string' ? msg.payload.groupTag : '');
+          const res = await cancelUniversalNotificationGroup(groupTag);
+          sendUniversalNotifResult(msg.requestId, res);
           break;
         }
 

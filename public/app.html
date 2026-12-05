@@ -6058,6 +6058,14 @@
             <input type="checkbox" id="notif-toggle-routine" onchange="updateCareNotificationSettings()" checked style="transform: scale(1.2); accent-color: #E8A855;" />
           </div>
 
+          <div id="notif-row-sweetspot" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,0.06);">
+            <div>
+              <div style="font-size: 13px; font-weight: 600; color: #FFF;">✨ MışılSpot™ 15 Dk Önce Uyarısı</div>
+              <div style="font-size: 11px; color: var(--text-muted);">Bir sonraki ideal uyku penceresine 15 dk kala yerel uyarı (22:00–07:00 sessiz)</div>
+            </div>
+            <input type="checkbox" id="notif-toggle-sweetspot" onchange="updateCareNotificationSettings()" checked style="transform: scale(1.2); accent-color: #E8A855;" />
+          </div>
+
           <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,0.06);">
             <div>
               <div style="font-size: 13px; font-weight: 600; color: #FFF;">⚡ Büyüme Sıçraması (Atak Haftası)</div>
@@ -7250,6 +7258,10 @@
     liveSleepBridge: !!(window.MishilNative && window.MishilNative.liveSleepBridge),
     nursingLockScreenV2: !!(window.MishilNative && window.MishilNative.nursingLockScreenV2),
     introEligibilityBridge: !!(window.MishilNative && window.MishilNative.introEligibilityBridge),
+    campaignPushBridge: !!(window.MishilNative && window.MishilNative.campaignPushBridge),
+    sweetSpotAlertBridge: !!(window.MishilNative && window.MishilNative.sweetSpotAlertBridge),
+    universalNotifBridge: !!(window.MishilNative && window.MishilNative.universalNotifBridge),
+    universalNotifBridgeVersion: Number(window.MishilNative && window.MishilNative.universalNotifBridgeVersion) || 0,
 
     haptic: function(level) {
       if (window.ReactNativeWebView) {
@@ -7384,6 +7396,76 @@
       }
     }
   };
+
+  // Evrensel Yerel Bildirim Köprüsü JS SDK (Build >= 79 veya sonraki native köprülerle sıfır-build genişleme)
+  (function initUniversalNotifSdk() {
+    var pendingRequests = {};
+    var reqSeq = 0;
+
+    function resolvePending(reqId, result) {
+      if (!reqId || !pendingRequests[reqId]) return;
+      var entry = pendingRequests[reqId];
+      delete pendingRequests[reqId];
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.resolve(result);
+    }
+
+    window.addEventListener('message', function(event) {
+      try {
+        var msg = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        if (msg && msg.type === 'UNIVERSAL_NOTIF_RESULT' && msg.requestId) {
+          resolvePending(msg.requestId, msg.result || { ok: false, action: 'noop', reason: 'empty_result' });
+        }
+      } catch (_ume) {}
+    });
+
+    function postWithReply(messageObj) {
+      if (!window.ReactNativeWebView || typeof window.ReactNativeWebView.postMessage !== 'function') {
+        return Promise.resolve({ ok: false, action: 'noop', reason: 'web_platform' });
+      }
+      if (!window.MishilNative || !window.MishilNative.universalNotifBridge) {
+        return Promise.resolve({ ok: false, action: 'noop', reason: 'unsupported_build' });
+      }
+      reqSeq += 1;
+      var reqId = 'unotif_' + Date.now() + '_' + reqSeq;
+      return new Promise(function(resolve) {
+        var timer = setTimeout(function() {
+          resolvePending(reqId, { ok: false, action: 'noop', reason: 'timeout' });
+        }, 10000);
+        pendingRequests[reqId] = { resolve: resolve, timer: timer };
+        try {
+          messageObj.requestId = reqId;
+          window.ReactNativeWebView.postMessage(JSON.stringify(messageObj));
+        } catch (_pmErr) {
+          resolvePending(reqId, { ok: false, action: 'noop', reason: 'post_message_error' });
+        }
+      });
+    }
+
+    window.MishilNative.notifications = {
+      isSupported: function() {
+        return Boolean(
+          window.ReactNativeWebView &&
+          typeof window.ReactNativeWebView.postMessage === 'function' &&
+          window.MishilNative &&
+          window.MishilNative.universalNotifBridge
+        );
+      },
+      syncGroup: function(groupTag, items, opts) {
+        var options = opts || {};
+        var payload = {
+          groupTag: groupTag,
+          items: Array.isArray(items) ? items : []
+        };
+        if (options.channelKey !== undefined) payload.channelKey = options.channelKey;
+        if (options.requiresVip !== undefined) payload.requiresVip = options.requiresVip;
+        return postWithReply({ type: 'LOCAL_NOTIF_SYNC_GROUP', payload: payload });
+      },
+      cancelGroup: function(groupTag) {
+        return postWithReply({ type: 'LOCAL_NOTIF_CANCEL_GROUP', groupTag: groupTag });
+      }
+    };
+  })();
 
   // Apple StoreKit & Web uyumlu yasal bağlantı açıcı (EULA / Privacy)
   function openLegalUrl(e, url) {
@@ -7782,7 +7864,7 @@
   // native → window.__MISHIL_APP__ (injectedJavaScriptBeforeContentLoaded);
   // tarayıcı önizlemesinde WEB_APP_META fallback.
   // =========================================================================
-  const WEB_APP_META = { version: '4.58.23', build: 'web', platform: 'web', native: false };
+  const WEB_APP_META = { version: '4.58.28', build: 'web', platform: 'web', native: false };
   function appMeta() { return window.__MISHIL_APP__ || WEB_APP_META; }
   function getAppPlatform() {
     const meta = appMeta();
@@ -8036,7 +8118,17 @@
 
   // En yeni en üstte. app.html tek kaynak — projects/mishil/CHANGELOG.md ile senkron tutulur.
   const CHANGELOG_ENTRIES = [
-    { v: '4.58.23', date: '1 Aralık 2026', dateEn: 'December 1, 2026', dateDe: '1. Dezember 2026', latest: true, items: [
+    { v: '4.58.28', date: '5 Aralık 2026', dateEn: 'December 5, 2026', dateDe: '5. Dezember 2026', latest: true, items: [
+      '🌙 15 Dk Dinamik MışılSpot™ Uyku Uyarısı: Bebeğin sıradaki uyku penceresine 15 dakika kala akıllı bildirim gönderir; gece sessiz saatlerini, aktif uykuyu ve akşam rutini saatini otomatik gözetir.',
+      '🔔 Evrensel Yerel Bildirim Köprüsü v1: Yeni nesil hatırlatma grupları, gelişmiş bildirim eşzamanlılık kararlılığı ve VIP erişim güvenliği sağlandı.'
+    ], itemsEn: [
+      '🌙 15-Min Dynamic MışılSpot™ Sleep Alert: Notifies 15 minutes before the next sleep window while respecting quiet hours, active sleep, and evening routine timing.',
+      '🔔 Universal Local Notification Bridge v1: Enabled next-generation reminder groups with serialized scheduling reliability and native VIP verification.'
+    ], itemsDe: [
+      '🌙 Dynamische 15-Min-MışılSpot™-Schlaferinnerung: Benachrichtigt 15 Minuten vor dem nächsten Schlaffenster unter Berücksichtigung von Ruhezeiten, aktivem Schlaf und Abendroutine.',
+      '🔔 Universelle Lokale Benachrichtigungsbrücke v1: Neue Erinnerungs-Gruppen mit serialisierter Zustellungsstabilität und nativer VIP-Prüfung.'
+    ] },
+    { v: '4.58.23', date: '1 Aralık 2026', dateEn: 'December 1, 2026', dateDe: '1. Dezember 2026', items: [
       '🎵 Kesintisiz Stüdyo Ninniler & Sesler (Zero-Gap Mastering): 30 ninni, anne karnı, beyaz/pembe gürültü ve doğa sesinin tamamı döngü sınırındaki kesinti/sessizlik kaldırılarak uzun sürekli akış (.m4a + .mp3) ve yerel önbellekli donanım gapless motorla yeniden master edildi.',
       '🔉 Durdururken Kademeli Kapanış (Fade-Out): Kademeli Kısarak Kapat (Fade-Out) açıkken durdur butonuna basıldığında ses aniden kesilmek yerine yumuşakça azalarak kapanır.'
     ], itemsEn: [
@@ -14656,6 +14748,7 @@
 
     renderFamilyMembers();
     if (typeof updateSubscriptionStatusUI === 'function') updateSubscriptionStatusUI();
+    if (typeof syncSweetSpotNotificationToNative === 'function') syncSweetSpotNotificationToNative({ force: true });
   }
 
   let inFlightFamilyCloudSyncPromise = null;
@@ -18658,6 +18751,7 @@
             );
       }
     }
+    if (typeof syncSweetSpotNotificationToNative === 'function') syncSweetSpotNotificationToNative();
   }
 
   // Pro özellik kapısı (v4.55.0 Hard Paywall):
@@ -19044,6 +19138,8 @@
       wakeWindowMin: wakeWindowMinutes,
       isOverdue: isOverdue,
       needsWakeCalibration: needsWakeCalibration,
+      hasValidWakeLog: validWakeTs > 0,
+      isFuture: isFuture,
       statusNote: statusNote
     };
   }
@@ -20341,6 +20437,9 @@
       hapticImpact('medium');
       broadcastRealtimeEvent('SLEEP_STARTED', { by: role, startTime: sleepStartTime.toISOString() });
       syncLiveSleepToNative('START', sleepStartTime);
+      if (typeof syncSweetSpotNotificationToNative === 'function') {
+        syncSweetSpotNotificationToNative({ immediate: true, force: true });
+      }
       if (typeof updateLiveSleepStartUI === 'function') updateLiveSleepStartUI();
       if (typeof syncMomBreakDrawerVisibility === 'function') syncMomBreakDrawerVisibility();
       if (isOnHomeSweetspot) {
@@ -20520,6 +20619,9 @@
       }
       broadcastRealtimeEvent('SLEEP_COMPLETED', { by: role, duration_mins: totalMins });
       syncLiveSleepToNative('STOP');
+      if (typeof syncSweetSpotNotificationToNative === 'function') {
+        syncSweetSpotNotificationToNative({ immediate: true, force: true });
+      }
       if (typeof updateLiveSleepStartUI === 'function') updateLiveSleepStartUI();
       if (totalMins >= 180 && typeof openEditRoutineModal === 'function') {
         setTimeout(() => {
@@ -20697,6 +20799,9 @@
                 const remoteStart = (msg.payload && msg.payload.startTime) ? msg.payload.startTime : new Date().toISOString();
                 localStorage.setItem('mishil_live_sleep_start', remoteStart);
                 checkAndRestoreLiveSleep();
+                if (typeof syncSweetSpotNotificationToNative === 'function') {
+                  syncSweetSpotNotificationToNative({ immediate: true, force: true });
+                }
               } catch (_wsStart) {}
             }
           } else if (msg.type === 'SLEEP_COMPLETED') {
@@ -21456,6 +21561,7 @@
     checkAndRestoreLiveSleep();
     loadStoredNotificationSettings();
     syncHomeConversionBanners();
+    if (typeof syncSweetSpotNotificationToNative === 'function') syncSweetSpotNotificationToNative();
   }
 
   // Ayarlar > Bebek Profili kaydet
@@ -21537,17 +21643,24 @@
     try {
       const vToggle = document.getElementById('notif-toggle-vaccine');
       const rToggle = document.getElementById('notif-toggle-routine');
+      const sToggle = document.getElementById('notif-toggle-sweetspot');
+      const sRow = document.getElementById('notif-row-sweetspot');
       const lToggle = document.getElementById('notif-toggle-leap');
       const tInput = document.getElementById('notif-time-routine');
       const fSelect = document.getElementById('notif-freq-routine');
 
       if (vToggle && typeof settings.vaccineEnabled === 'boolean') vToggle.checked = settings.vaccineEnabled;
       if (rToggle && typeof settings.routineSleepEnabled === 'boolean') rToggle.checked = settings.routineSleepEnabled;
+      if (sToggle) sToggle.checked = settings.sweetSpotAlertEnabled !== false;
+      if (sRow && window.MishilNative && window.MishilNative.isNative && !window.MishilNative.sweetSpotAlertBridge) {
+        sRow.style.display = 'none';
+      }
       if (lToggle && typeof settings.leapWeeksEnabled === 'boolean') lToggle.checked = settings.leapWeeksEnabled;
       if (tInput && settings.routineTime) tInput.value = settings.routineTime;
       if (fSelect && settings.routineFrequency) fSelect.value = settings.routineFrequency;
 
       updateNotificationSummaryBadge(settings);
+      if (typeof syncSweetSpotNotificationToNative === 'function') syncSweetSpotNotificationToNative();
     } catch (e) {
       console.warn('applyNotificationSettings error:', e);
     }
@@ -21561,6 +21674,9 @@
     if (settings.vaccineEnabled) activeList.push(trEnDe('Aşı', 'Vaccines', 'Impfen'));
     if (settings.leapWeeksEnabled) activeList.push(trEnDe('Atak', 'Leaps', 'Sprünge'));
     if (settings.routineSleepEnabled) activeList.push(trEnDe('Uyku', 'Bedtime', 'Schlaf'));
+    if (settings.sweetSpotAlertEnabled !== false && (!window.MishilNative || !window.MishilNative.isNative || window.MishilNative.sweetSpotAlertBridge)) {
+      activeList.push('MışılSpot');
+    }
     summary.textContent = activeList.length > 0
       ? trEnDe(activeList.join(', ') + ' Bildirimleri Aktif', `${activeList.join(', ')} Alerts Active`, `${activeList.join(', ')} aktiv`)
       : trEnDe('Bildirimler Kapalı', 'Notifications Off', 'Mitteilungen aus');
@@ -21570,6 +21686,7 @@
     hapticPulse();
     const vToggle = document.getElementById('notif-toggle-vaccine');
     const rToggle = document.getElementById('notif-toggle-routine');
+    const sToggle = document.getElementById('notif-toggle-sweetspot');
     const lToggle = document.getElementById('notif-toggle-leap');
     const tInput = document.getElementById('notif-time-routine');
     const fSelect = document.getElementById('notif-freq-routine');
@@ -21577,6 +21694,7 @@
     const settings = {
       vaccineEnabled: vToggle ? vToggle.checked : true,
       routineSleepEnabled: rToggle ? rToggle.checked : true,
+      sweetSpotAlertEnabled: sToggle ? sToggle.checked : true,
       leapWeeksEnabled: lToggle ? lToggle.checked : true,
       routineTime: (tInput && tInput.value) || '20:30',
       routineFrequency: (fSelect && fSelect.value) || 'daily',
@@ -21596,11 +21714,16 @@
         }));
       } catch (err) {}
     }
+    syncSweetSpotNotificationToNative({ immediate: true, force: true });
   }
   window.updateCareNotificationSettings = updateCareNotificationSettings;
 
   function loadStoredNotificationSettings() {
     try {
+      const sRow = document.getElementById('notif-row-sweetspot');
+      if (sRow && window.MishilNative && window.MishilNative.isNative && !window.MishilNative.sweetSpotAlertBridge) {
+        sRow.style.display = 'none';
+      }
       const raw = localStorage.getItem('mishil_notification_settings');
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -21608,6 +21731,103 @@
       }
     } catch (e) {}
   }
+
+  let _sweetSpotSyncTimer = null;
+  let _lastSweetSpotSyncSig = '';
+  function syncSweetSpotNotificationToNative(opts) {
+    const options = opts || {};
+    if (!window.ReactNativeWebView || typeof window.ReactNativeWebView.postMessage !== 'function') return;
+    if (window.MishilNative && window.MishilNative.isNative && !window.MishilNative.sweetSpotAlertBridge) return;
+
+    const sendNow = () => {
+      try {
+        const baby = typeof getBaby === 'function' ? getBaby() : null;
+        const calc = baby && typeof calculateMışılSpot === 'function' ? calculateMışılSpot(baby.bdate) : null;
+        const isVip = typeof isSubscriptionCurrentlyActive === 'function' ? isSubscriptionCurrentlyActive() : false;
+        const liveSleeping = isBabyCurrentlyLiveSleeping() || (typeof isSleeping !== 'undefined' && Boolean(isSleeping));
+        const lang = typeof getAppLang === 'function' ? getAppLang() : 'tr';
+
+        let sweetSpotAlertEnabled = true;
+        const sToggle = document.getElementById('notif-toggle-sweetspot');
+        if (sToggle) {
+          sweetSpotAlertEnabled = Boolean(sToggle.checked);
+        } else {
+          try {
+            const rawSet = localStorage.getItem('mishil_notification_settings');
+            if (rawSet) {
+              const parsedSet = JSON.parse(rawSet);
+              if (typeof parsedSet.sweetSpotAlertEnabled === 'boolean') {
+                sweetSpotAlertEnabled = parsedSet.sweetSpotAlertEnabled;
+              }
+            }
+          } catch (_eSet) {}
+        }
+
+        const nextSleepEpochMs = (calc && calc.nextSleepDate && typeof calc.nextSleepDate.getTime === 'function')
+          ? calc.nextSleepDate.getTime()
+          : null;
+
+        const payload = {
+          babyName: baby ? baby.name : '',
+          nextSleepEpochMs: nextSleepEpochMs,
+          hasValidWakeLog: Boolean(calc && calc.hasValidWakeLog),
+          needsWakeCalibration: Boolean(calc && calc.needsWakeCalibration),
+          isOverdue: Boolean(calc && calc.isOverdue),
+          isLiveSleeping: Boolean(liveSleeping),
+          isFuture: Boolean(calc && calc.isFuture),
+          isVipActive: Boolean(isVip),
+          subscriptionPlan: localStorage.getItem('mishil_subscription_plan') || undefined,
+          sweetSpotAlertEnabled: sweetSpotAlertEnabled,
+          lang: lang,
+        };
+
+        const eligibleShape = Boolean(
+          payload.isVipActive &&
+          payload.sweetSpotAlertEnabled &&
+          !payload.isFuture &&
+          payload.hasValidWakeLog &&
+          !payload.needsWakeCalibration &&
+          !payload.isOverdue &&
+          !payload.isLiveSleeping &&
+          typeof payload.nextSleepEpochMs === 'number'
+        );
+        const sigEpoch = eligibleShape ? Math.round(payload.nextSleepEpochMs) : 0;
+        const sig = [
+          payload.babyName,
+          sigEpoch,
+          payload.hasValidWakeLog ? 1 : 0,
+          payload.needsWakeCalibration ? 1 : 0,
+          payload.isOverdue ? 1 : 0,
+          payload.isLiveSleeping ? 1 : 0,
+          payload.isFuture ? 1 : 0,
+          payload.isVipActive ? 1 : 0,
+          payload.sweetSpotAlertEnabled ? 1 : 0,
+          payload.lang,
+        ].join('|');
+
+        if (!options.force && sig === _lastSweetSpotSyncSig) {
+          return;
+        }
+        _lastSweetSpotSyncSig = sig;
+
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'SYNC_SWEETSPOT_NOTIFICATION',
+          payload: payload
+        }));
+      } catch (_errSyncSpot) {}
+    };
+
+    if (_sweetSpotSyncTimer) {
+      clearTimeout(_sweetSpotSyncTimer);
+      _sweetSpotSyncTimer = null;
+    }
+    if (options.immediate) {
+      sendNow();
+    } else {
+      _sweetSpotSyncTimer = setTimeout(sendNow, 350);
+    }
+  }
+  window.syncSweetSpotNotificationToNative = syncSweetSpotNotificationToNative;
 
 
   function openChangelogModal() {
@@ -22833,6 +23053,8 @@
     "Aşı gününden 3 gün ve 1 gün önce sabah 10:30'da uyarır": "Notifies at 10:30 AM 3 days and 1 day before due date",
     "🌙 Akşam Uyku Rutini (\"Uyudu mu?\")": "🌙 Bedtime Routine Check (\"Asleep Yet?\")",
     "Her akşam sakinleştirici ses ve uyku kontrol bildirimi": "Nightly soothing sound and sleep check-in reminder",
+    "✨ MışılSpot™ 15 Dk Önce Uyarısı": "✨ MışılSpot™ 15-Min Early Alert",
+    "Bir sonraki ideal uyku penceresine 15 dk kala yerel uyarı (22:00–07:00 sessiz)": "Local alert 15 min before the next ideal sleep window (quiet 22:00–07:00)",
     "⚡ Büyüme Sıçraması (Atak Haftası)": "⚡ Growth Leap (Wonder Weeks) Alerts",
     "Uyku gerilemesi ve huysuzluk dönemlerinde şefkat desteği": "Gentle guidance during sleep regressions and fussy phases",
     "⏰ Akşam Kontrol Saati": "⏰ Evening Check-In Time",
@@ -23722,6 +23944,8 @@
     "Aşı gününden 3 gün ve 1 gün önce sabah 10:30'da uyarır": "Erinnert 3 Tage und 1 Tag vor Fälligkeit um 10:30 Uhr",
     "🌙 Akşam Uyku Rutini (\"Uyudu mu?\")": "🌙 Abendroutine-Check („Schläft es schon?“)",
     "Her akşam sakinleştirici ses ve uyku kontrol bildirimi": "Abendliche Erinnerung an Einschlafklang und Schlafprotokoll",
+    "✨ MışılSpot™ 15 Dk Önce Uyarısı": "✨ MışılSpot™ 15-Min.-Vorabhinweis",
+    "Bir sonraki ideal uyku penceresine 15 dk kala yerel uyarı (22:00–07:00 sessiz)": "Lokaler Hinweis 15 Min. vor dem nächsten Schlaffenster (Ruhezeit 22:00–07:00)",
     "⚡ Büyüme Sıçraması (Atak Haftası)": "⚡ Entwicklungssprung-Hinweise",
     "Uyku gerilemesi ve huysuzluk dönemlerinde şefkat desteği": "Sanfte Begleitung bei Schlafregressionen und unruhigen Phasen",
     "⏰ Akşam Kontrol Saati": "⏰ Uhrzeit Abend-Check",

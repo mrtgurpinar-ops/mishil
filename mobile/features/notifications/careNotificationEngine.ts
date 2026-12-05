@@ -2,10 +2,34 @@ import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { AppLang } from '../../lib/storage';
+import { cancelAllUniversalNotifications } from './universalNotificationBridge';
 
 export type CareLang = AppLang;
 export type RoutineFrequencyMode = 'daily' | 'smart_4d';
 export type BabyAgeBracket = 'newborn_0_3m' | 'infant_4_8m' | 'toddler_9m_plus';
+
+/**
+ * iOS 64 yerel bildirim limitine karşı ortak kota bütçesi:
+ * Care (max 14) + SweetSpot (max 1) + Universal (max 40) = 55 <= 64 (IOS_SAFE_TOTAL_CAP).
+ */
+export const CARE_WINDOW_DAYS = 14;
+
+let careSyncGeneration = 0;
+let careQueueTail: Promise<void> = Promise.resolve();
+
+function enqueueCareSerialized<T>(fn: () => Promise<T>): Promise<T> {
+  const run = careQueueTail.then(fn, fn);
+  careQueueTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+export function __resetCareNotificationEngineForTests(): void {
+  careSyncGeneration = 0;
+  careQueueTail = Promise.resolve();
+}
 
 export const GENERIC_BABY_NAMES = new Set([
   'Bebeğim',
@@ -30,6 +54,7 @@ export interface NotificationSettings {
   vaccineEnabled: boolean;
   routineSleepEnabled: boolean;
   leapWeeksEnabled: boolean;
+  sweetSpotAlertEnabled?: boolean;
   routineTime: string; // e.g. "20:30"
   routineFrequency?: RoutineFrequencyMode; // 'daily' (her akşam) veya 'smart_4d' (haftada 4 gün)
   lang?: CareLang;
@@ -76,6 +101,7 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   vaccineEnabled: true,
   routineSleepEnabled: true,
   leapWeeksEnabled: true,
+  sweetSpotAlertEnabled: true,
   routineTime: '20:30',
   routineFrequency: 'daily',
   lang: 'tr',
@@ -650,89 +676,153 @@ export async function saveStoredNotificationSettings(
  * 14 Günlük Kayan Pencere Bildirimlerini OS Takvimine Senkronize Eder.
  * Eski planlanmış care bildirimlerini temizler ve yeni listeyi rezerve eder.
  */
-export async function syncCareNotifications(
+export function syncCareNotifications(
   baby: BabyProfileData,
   customSettings?: NotificationSettings
 ): Promise<{ scheduledCount: number; scheduledItems: CareNotificationPlanItem[] }> {
   if (Platform.OS === 'web') {
-    return { scheduledCount: 0, scheduledItems: [] };
+    return Promise.resolve({ scheduledCount: 0, scheduledItems: [] });
   }
 
-  try {
-    const settings = customSettings || (await getStoredNotificationSettings());
-    const plan = buildCareNotificationPlan(baby, settings, new Date(), 14);
+  const myGen = ++careSyncGeneration;
 
-    // Bildirim izinlerini kontrol et
+  return enqueueCareSerialized(async () => {
+    try {
+      if (myGen !== careSyncGeneration) {
+        return { scheduledCount: 0, scheduledItems: [] };
+      }
+
+      const settings = customSettings || (await getStoredNotificationSettings());
+      if (myGen !== careSyncGeneration) {
+        return { scheduledCount: 0, scheduledItems: [] };
+      }
+
+      const plan = buildCareNotificationPlan(baby, settings, new Date(), CARE_WINDOW_DAYS);
+
+      // Bildirim izinlerini kontrol et
+      const { status: existingStatus } = await Notifications.getPermissionsAsync();
+      let finalStatus = existingStatus;
+      if (existingStatus !== 'granted') {
+        const { status } = await Notifications.requestPermissionsAsync();
+        finalStatus = status;
+      }
+
+      if (myGen !== careSyncGeneration || finalStatus !== 'granted') {
+        return { scheduledCount: 0, scheduledItems: [] };
+      }
+
+      // Mevcut planlanmış bildirimleri listele ve sadece MISIL_CARE_NOTIFICATION olanları iptal et
+      const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+      if (myGen !== careSyncGeneration) {
+        return { scheduledCount: 0, scheduledItems: [] };
+      }
+
+      for (const notif of scheduled) {
+        const data = notif.content.data as any;
+        if (data && data.isMishilCareNotification) {
+          await Notifications.cancelScheduledNotificationAsync(notif.identifier).catch(() => {});
+        }
+      }
+
+      if (myGen !== careSyncGeneration) {
+        return { scheduledCount: 0, scheduledItems: [] };
+      }
+
+      // Yeni planı OS kuyruğuna rezerve et; araya yeni sync/iptal girerse kısmen eklenenleri geri al
+      const createdIds: string[] = [];
+      let count = 0;
+      for (const item of plan) {
+        if (myGen !== careSyncGeneration) {
+          for (const createdId of createdIds) {
+            await Notifications.cancelScheduledNotificationAsync(createdId).catch(() => {});
+          }
+          return { scheduledCount: 0, scheduledItems: [] };
+        }
+        try {
+          const newId = await Notifications.scheduleNotificationAsync({
+            content: {
+              title: item.title,
+              body: item.body,
+              sound: true,
+              data: {
+                isMishilCareNotification: true,
+                careType: item.type,
+                careId: item.id,
+                variantIndex: item.variantIndex,
+              },
+            },
+            trigger: {
+              type: Notifications.SchedulableTriggerInputTypes.DATE,
+              date: item.date,
+            },
+          });
+          if (newId) createdIds.push(newId);
+          count++;
+        } catch (scheduleErr) {
+          console.warn(`[CareNotification] Planlanamadı (${item.id}):`, scheduleErr);
+        }
+      }
+
+      if (myGen !== careSyncGeneration) {
+        for (const createdId of createdIds) {
+          await Notifications.cancelScheduledNotificationAsync(createdId).catch(() => {});
+        }
+        return { scheduledCount: 0, scheduledItems: [] };
+      }
+
+      return { scheduledCount: count, scheduledItems: plan };
+    } catch (err) {
+      console.warn('[CareNotification] syncCareNotifications hatası:', err);
+      return { scheduledCount: 0, scheduledItems: [] };
+    }
+  });
+}
+
+/**
+ * Bildirim izinlerini kontrol eder ve gerekirse kullanıcıdan ister.
+ */
+export async function requestNotificationPermissions(): Promise<boolean> {
+  if (Platform.OS === 'web') return false;
+  try {
     const { status: existingStatus } = await Notifications.getPermissionsAsync();
     let finalStatus = existingStatus;
     if (existingStatus !== 'granted') {
       const { status } = await Notifications.requestPermissionsAsync();
       finalStatus = status;
     }
-
-    if (finalStatus !== 'granted') {
-      return { scheduledCount: 0, scheduledItems: [] };
-    }
-
-    // Mevcut planlanmış bildirimleri listele ve sadece MISIL_CARE_NOTIFICATION olanları iptal et
-    const scheduled = await Notifications.getAllScheduledNotificationsAsync();
-    for (const notif of scheduled) {
-      const data = notif.content.data as any;
-      if (data && data.isMishilCareNotification) {
-        await Notifications.cancelScheduledNotificationAsync(notif.identifier).catch(() => {});
-      }
-    }
-
-    // Yeni planı OS kuyruğuna rezerve et
-    let count = 0;
-    for (const item of plan) {
-      try {
-        await Notifications.scheduleNotificationAsync({
-          content: {
-            title: item.title,
-            body: item.body,
-            sound: true,
-            data: {
-              isMishilCareNotification: true,
-              careType: item.type,
-              careId: item.id,
-              variantIndex: item.variantIndex,
-            },
-          },
-          trigger: {
-            type: Notifications.SchedulableTriggerInputTypes.DATE,
-            date: item.date,
-          },
-        });
-        count++;
-      } catch (scheduleErr) {
-        console.warn(`[CareNotification] Planlanamadı (${item.id}):`, scheduleErr);
-      }
-    }
-
-    return { scheduledCount: count, scheduledItems: plan };
+    return finalStatus === 'granted';
   } catch (err) {
-    console.warn('[CareNotification] syncCareNotifications hatası:', err);
-    return { scheduledCount: 0, scheduledItems: [] };
+    console.warn('[CareNotification] requestNotificationPermissions hatası:', err);
+    return false;
   }
 }
 
 /**
- * Abonelik sona erdiğinde veya kilitli Hard Paywall durumunda bekleyen Mışıl bakım bildirimlerini temizler.
+ * Abonelik sona erdiğinde veya kilitli Hard Paywall durumunda bekleyen Mışıl bakım, MışılSpot ve VIP evrensel bildirimlerini temizler.
  */
-export async function cancelAllCareNotifications(): Promise<void> {
-  if (Platform.OS === 'web') return;
-  try {
-    const scheduled = await Notifications.getAllScheduledNotificationsAsync();
-    for (const notif of scheduled) {
-      const data = notif.content?.data as any;
-      if (data && data.isMishilCareNotification) {
-        await Notifications.cancelScheduledNotificationAsync(notif.identifier).catch(() => {});
+export function cancelAllCareNotifications(): Promise<void> {
+  if (Platform.OS === 'web') return Promise.resolve();
+  const myGen = ++careSyncGeneration;
+  // Evrensel VIP nesil kilidini senkron artır ki eşzamanlı devam eden VIP sync anında superseded olsun
+  const universalCancelPromise = cancelAllUniversalNotifications('vip_expired', { vipOnly: true });
+
+  return enqueueCareSerialized(async () => {
+    try {
+      const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+      for (const notif of scheduled) {
+        const data = notif.content?.data as any;
+        if (data && (data.isMishilCareNotification || data.isMishilSweetSpotNotification)) {
+          await Notifications.cancelScheduledNotificationAsync(notif.identifier).catch(() => {});
+        }
       }
+      await universalCancelPromise;
+      if (myGen !== careSyncGeneration) {
+        return;
+      }
+    } catch (err) {
+      console.warn('[CareNotification] cancelAllCareNotifications hatası:', err);
     }
-  } catch (err) {
-    console.warn('[CareNotification] cancelAllCareNotifications hatası:', err);
-  }
+  });
 }
 
 export const STORAGE_KEY_CAMPAIGN_PUSH_PREFIX = '@mishil_campaign_push_done_';

@@ -37,9 +37,38 @@ function loadCareNotificationEngine() {
   });
   const mod = { exports: {} };
   const customRequire = (id) => {
-    if (id === 'expo-notifications') return {};
+    if (id === 'expo-notifications') {
+      return {
+        getAllScheduledNotificationsAsync: async () => [],
+        cancelScheduledNotificationAsync: async () => {},
+        scheduleNotificationAsync: async () => 'mock-id',
+        setNotificationChannelAsync: async () => {},
+        AndroidImportance: { DEFAULT: 3, HIGH: 4 },
+      };
+    }
     if (id === 'react-native') return { Platform: { OS: 'ios' } };
     if (id === '@react-native-async-storage/async-storage') return { getItem: async () => null, setItem: async () => {} };
+    if (id === './universalNotificationBridge') {
+      const bridgePath = path.resolve(__dirname, '../features/notifications/universalNotificationBridge.ts');
+      const bridgeSource = fs.readFileSync(bridgePath, 'utf8');
+      const bridgeTranspiled = ts.transpileModule(bridgeSource, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2020,
+        },
+      });
+      const bridgeMod = { exports: {} };
+      const bridgeFn = new Function(
+        'exports',
+        'require',
+        'module',
+        '__filename',
+        '__dirname',
+        bridgeTranspiled.outputText
+      );
+      bridgeFn(bridgeMod.exports, customRequire, bridgeMod, bridgePath, path.dirname(bridgePath));
+      return bridgeMod.exports;
+    }
     return require(id);
   };
   const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', transpiled.outputText);

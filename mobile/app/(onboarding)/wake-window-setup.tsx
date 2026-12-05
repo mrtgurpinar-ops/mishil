@@ -7,7 +7,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { BreathingMoonIndicator } from '../../components/BreathingMoonIndicator';
 import { useWakeWindow } from '../../features/wake-window/hooks/useWakeWindow';
-import { requestNotificationPermissions } from '../../features/wake-window/notifications';
+import { requestNotificationPermissions } from '../../features/notifications/careNotificationEngine';
 
 export default function WakeWindowSetupScreen() {
   const router = useRouter();

@@ -1,8 +1,8 @@
 import { ExpoConfig, ConfigContext } from 'expo/config';
 
 // Uygulama sürümü tek yerden — hem iOS buildNumber hem Android versionCode ile hizalı
-const APP_VERSION = '4.58.23';
-const BUILD_NUMBER = 78;
+const APP_VERSION = '4.58.28';
+const BUILD_NUMBER = 79;
 
 // Resmi Meta (Facebook) App Events & iOS 14+ SKAdNetwork kimlikleri
 const META_APP_ID = process.env.EXPO_PUBLIC_META_APP_ID || '1093539003520092';
