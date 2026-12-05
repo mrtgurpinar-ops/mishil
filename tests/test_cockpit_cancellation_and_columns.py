@@ -265,7 +265,7 @@ def test_unexpired_renewal_cancelled_stays_active_and_three_column_parity(client
     exec_cards = {c["id"]: c for c in (data.get("executive_summary", {}).get("cards") or [])}
     assert exec_cards["exec_entitled_vip"]["value_display"] == "3 VIP"
     assert "1 yenileme açık + 1 yenileme iptal" in exec_cards["exec_entitled_vip"]["subtext"]
-    assert "+ 1 deneme" in exec_cards["exec_entitled_vip"]["subtext"]
+    assert "+ 1 🎁 Grup B (İlk Ay ₺0 Abone)" in exec_cards["exec_entitled_vip"]["subtext"]
     assert "Yenileme İptal (Vade Sonuna Kadar Aktif)" in exec_cards["exec_cancel_signals"]["subtext"]
     tr_all = next(c for c in fl["country_revenue_breakdown"] if c["code"] == "TR")
     assert tr_all["active_vip_count"] == 3  # Alya + Beren + Cem

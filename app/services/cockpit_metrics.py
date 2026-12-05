@@ -109,8 +109,8 @@ def build_canonical_subscriber_snapshot(
     """
     Zenginleştirilmiş subscriber_ledger satırlarından tek kanonik abone/iptal sözlüğünü üretir.
     Her sekme (Tab 1, Tab 2, Tab 3, Tab 6, Kurucu Özeti) aynı tanımları paylaşır:
-      - cancelled_hard: status == 'cancelled' (erişimi bitmiş kesin iptal)
-      - cancelled_will_not_renew: status != 'cancelled' ama auto_renew_enabled == False (dönem sonu iptal)
+      - cancelled_hard: status == 'cancelled' veya vadesi dolmuş yenilemesi kapalı ücretli (is_expired_paid)
+      - cancelled_will_not_renew: süresi dolmamış (vade sonuna kadar aktif) ama auto_renew_enabled == False (dönem sonu iptal)
       - cancelled_total_signals: cancelled_hard + cancelled_will_not_renew
       - paid_currently_entitled: paid_active ve süresi dolmamış (is_expired_paid == False)
       - paid_expired: paid_active ama yenilemesi kapalı ve vadesi geçmiş
@@ -147,12 +147,13 @@ def build_canonical_subscriber_snapshot(
             paid_total += 1
             if is_exp:
                 paid_expired += 1
+                cancelled_hard += 1
             else:
                 paid_entitled += 1
-            if ar:
-                paid_auto_renew += 1
-            else:
-                cancelled_wnr += 1
+                if ar:
+                    paid_auto_renew += 1
+                else:
+                    cancelled_wnr += 1
             if is_ann and gross > 0.0:
                 annual_paid += 1
         elif st == "offer_code_trial":
@@ -565,7 +566,6 @@ def build_executive_summary(
     )
     paid_wnr_entitled = max(0, paid_ent - ar_paid)
     paid_exp = _safe_int(all_canonical_subs.get("paid_expired"))
-    funnel_net_vip_equiv = entitled_vip + paid_exp
 
     stock_mrr_val = round(_safe_float(stock_active_mrr_net_try), 2)
     trial_mrr_val = round(_safe_float(pipeline_trial_mrr_net_try), 2)
@@ -575,7 +575,7 @@ def build_executive_summary(
         else round(stock_mrr_val + trial_mrr_val, 2)
     )
     trial_mrr_part = (
-        f" + {ar_trials} oto-yenilemeli Grup B/deneme ({trial_mrr_val:,.2f} ₺)"
+        f" + {ar_trials} oto-yenilemeli 🎁 Grup B (İlk Ay ₺0 Abone) ({trial_mrr_val:,.2f} ₺)"
         if (ar_trials > 0 or trial_mrr_val > 0)
         else ""
     )
@@ -596,17 +596,16 @@ def build_executive_summary(
 
     rec_obj = reconciliation_audit or {}
 
-    funnel_net_lbl = "Huni Neti" if period == "all" else "Tüm Zamanlar Huni Neti"
     paid_split_txt = (
         f"{paid_ent} aktif ücretli ({ar_paid} yenileme açık + {paid_wnr_entitled} yenileme iptal • vade sonuna kadar aktif)"
         if paid_wnr_entitled > 0
         else f"{paid_ent} aktif ücretli"
     )
-    trial_part_txt = f" + {trial_act} deneme" if trial_act > 0 else ""
+    trial_part_txt = f" + {trial_act} 🎁 Grup B (İlk Ay ₺0 Abone)" if trial_act > 0 else ""
+    expired_note_txt = f" • {paid_exp} süresi dolmuş ücretli İptal/Biten havuzunda" if paid_exp > 0 else ""
     entitled_vip_subtext = (
-        f"{paid_split_txt}{trial_part_txt} + {code_act} kod ({paid_exp} süresi dolmuş ücretli hariç → {funnel_net_lbl}: {funnel_net_vip_equiv}) • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
-        if paid_exp > 0
-        else f"{paid_split_txt}{trial_part_txt} + {code_act} kod • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
+        f"{paid_split_txt}{trial_part_txt} + {code_act} kod • "
+        f"{vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı{expired_note_txt}"
     )
 
     if plat_clean == "ios":

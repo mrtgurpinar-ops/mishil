@@ -5382,8 +5382,9 @@ def _build_baby_family_directory(
                 meta["app_version"] = s_ver
 
     now_utc = datetime.now(timezone.utc)
+    now_tr_date = now_utc.astimezone(tz_tr).date()
     now_utc_naive = now_utc.replace(tzinfo=None)
-    grace_cutoff_date = (now_utc - timedelta(days=SUBSCRIPTION_GRACE_PERIOD_DAYS)).date()
+    grace_cutoff_date = now_tr_date - timedelta(days=SUBSCRIPTION_GRACE_PERIOD_DAYS)
 
     active_Statuses = {"paid_active", "intro_free_trial", "offer_code_trial"}
 
@@ -5394,7 +5395,7 @@ def _build_baby_family_directory(
         mat_dt = _parse_iso_date_safe(str(l_dict.get("maturity_or_renewal_date") or ""))
         auto_ren_val = bool(l_dict.get("auto_renew_enabled", True))
         if not auto_ren_val:
-            if mat_dt is not None and mat_dt.date() < now_utc.date():
+            if mat_dt is not None and mat_dt.date() < now_tr_date:
                 return False
             return True
         if mat_dt is not None and mat_dt.date() < grace_cutoff_date:
@@ -7538,6 +7539,8 @@ def _build_analytics_summary(
             if is_expired_paid_row:
                 expired_paid_subs_cnt += 1
                 pf_bucket["expired_paid_cnt"] += 1
+                cancelled_cnt += 1
+                pf_bucket["cancelled_cnt"] += 1
                 lifecycle_stage = "expired_paid"
                 lifecycle_badge = (
                     "⌛ Süresi Dolmuş Yıllık VIP (Yenileme Kapalı)"
@@ -7599,9 +7602,14 @@ def _build_analytics_summary(
         elif r.status == "intro_free_trial":
             intro_trial_cnt += 1
             pf_bucket["trial_cnt"] += 1
+            is_1m_free_any = (r.offer_type == "free_trial_1m" or "trial" in str(r.product_id or "").lower())
             if not r.auto_renew_enabled:
                 lifecycle_stage = "intro_trial_renewal_cancelled"
-                lifecycle_badge = "⏳ Deneme Aktif (Yenileme İptal • Vade Sonu Pasif)"
+                lifecycle_badge = (
+                    "🎁 Grup B (İlk Ay ₺0 • Yenileme İptal • Vade Sonu Pasif)"
+                    if is_1m_free_any
+                    else "⏳ Tarihsel 7G Deneme (Yenileme İptal • Vade Sonu Pasif)"
+                )
                 trial_progress_pct = 100
             else:
                 next_gross = float(r.expected_next_price_try or resolved_gross)
@@ -7651,7 +7659,7 @@ def _build_analytics_summary(
                         elapsed_days = 0
                     trial_progress_pct = max(0, min(90, round((elapsed_days / float(total_trial_days)) * 100)))
                     lifecycle_badge = (
-                        f"🎁 Grup B • İlk Ay Ücretsiz ({elapsed_days}/30 Gün)"
+                        f"🎁 Grup B (İlk Ay ₺0 Abone • {elapsed_days}/30 Gün)"
                         if is_1m_free_trial
                         else f"⏳ Tarihsel Deneme ({elapsed_days}/7 Gün)"
                     )
@@ -7691,7 +7699,7 @@ def _build_analytics_summary(
                 "cancelled": 0,
             }
         cohort_by_start_date[s_dt]["started_total"] += 1
-        if r.status != "cancelled" and (r.status == "paid_active" or r.auto_renew_enabled):
+        if r.status != "cancelled" and not is_expired_paid_row and not is_trial_expired_row and (r.status == "paid_active" or r.auto_renew_enabled):
             cohort_by_start_date[s_dt]["active_retained"] += 1
         else:
             cohort_by_start_date[s_dt]["cancelled"] += 1
@@ -7728,7 +7736,7 @@ def _build_analytics_summary(
         sid_str_r = str(r.subscriber_id or "")
         if r_gross <= 0:
             proc_src = "free_or_zero"
-            proc_src_lbl = "Ücretsiz / Deneme"
+            proc_src_lbl = "🎁 İlk Ay ₺0 Abone / Ücretsiz"
         elif r_plat == "android":
             proc_src = "google_play_orders_api_or_15pct"
             proc_src_lbl = f"Google Play %{eff_ratio_pct:.1f}"
@@ -7824,7 +7832,8 @@ def _build_analytics_summary(
         else 0.0
     )
 
-    active_vip_total = paid_subs_cnt + offer_code_cnt + intro_trial_cnt
+    currently_entitled_paid_cnt = max(0, paid_subs_cnt - expired_paid_subs_cnt)
+    active_vip_total = currently_entitled_paid_cnt + offer_code_cnt + intro_trial_cnt
     if len(ledger_rows_db) > 0:
         apple_vip = active_vip_total
     else:
@@ -8267,8 +8276,9 @@ def _build_analytics_summary(
         "paid_subs_count": paid_subs_cnt,
         "auto_renewing_paid_subs_count": auto_renewing_paid_subs_cnt,
         "non_renewing_paid_subs_count": non_renewing_paid_subs_cnt,
+        "active_non_renewing_paid_subs_count": max(0, currently_entitled_paid_cnt - auto_renewing_paid_subs_cnt),
         "expired_paid_subs_count": expired_paid_subs_cnt,
-        "currently_entitled_paid_subs_count": max(0, paid_subs_cnt - expired_paid_subs_cnt),
+        "currently_entitled_paid_subs_count": currently_entitled_paid_cnt,
         "fx_usd_try_rate": APPLE_TRENDS_USD_TRY_RATE,
         "ios_proceeds_ratio_pct": round(get_dynamic_proceeds_ratio("ios") * 100.0, 1),
         "android_proceeds_ratio_pct": round(get_dynamic_proceeds_ratio("android") * 100.0, 1),
@@ -9027,10 +9037,15 @@ def _build_analytics_summary(
                 if bool(r_it.get("is_annual_product")) or _is_annual_product(r_it.get("product_id"))
             )
             monthly_started_c = max(0, started_c - annual_started_c)
-            active_paid_c = sum(1 for r_it in rows if r_it.get("status") == "paid_active")
+            active_paid_c = sum(
+                1 for r_it in rows
+                if r_it.get("status") == "paid_active" and not bool(r_it.get("is_expired_paid", False))
+            )
             auto_renew_c = sum(
                 1 for r_it in rows
-                if r_it.get("status") != "cancelled" and bool(r_it.get("auto_renew_enabled", True))
+                if r_it.get("status") != "cancelled"
+                and not bool(r_it.get("is_expired_paid", False))
+                and bool(r_it.get("auto_renew_enabled", True))
             )
             active_trial_c = sum(
                 1 for r_it in rows
@@ -9038,12 +9053,17 @@ def _build_analytics_summary(
             )
             cancelled_c = sum(
                 1 for r_it in rows
-                if r_it.get("status") == "cancelled"
+                if r_it.get("status") == "cancelled" or bool(r_it.get("is_expired_paid", False))
             )
-            hard_cancelled_c = sum(1 for r_it in rows if r_it.get("status") == "cancelled")
+            hard_cancelled_c = sum(
+                1 for r_it in rows
+                if r_it.get("status") == "cancelled" or bool(r_it.get("is_expired_paid", False))
+            )
             will_not_renew_c = sum(
                 1 for r_it in rows
-                if r_it.get("status") != "cancelled" and not bool(r_it.get("auto_renew_enabled", True))
+                if r_it.get("status") != "cancelled"
+                and not bool(r_it.get("is_expired_paid", False))
+                and not bool(r_it.get("auto_renew_enabled", True))
             )
             post_purchase_cancelled_c = hard_cancelled_c + will_not_renew_c
             ios_post_cancel_c = sum(
@@ -9216,7 +9236,7 @@ def _build_analytics_summary(
                 lead_var = "group_b_free_trial_1m"
                 win_badge = f"🎁 Grup B Önde ({gb_stats['active_subs_count']} Aktif • +{gb_stats['projected_mrr_net_try']:.2f} ₺ Net MRR)"
                 win_diag = (
-                    f"🎁 Grup B (İlk Ay Ücretsiz • 30 Gün 0 ₺) 30 günlük deneme havuzu (+{gb_stats['pipeline_30d_net_try']:.2f} ₺ Net) ve "
+                    f"🎁 Grup B (İlk Ay ₺0 Abone • 30 Gün 0 ₺) vade havuzu (+{gb_stats['pipeline_30d_net_try']:.2f} ₺ Net) ve "
                     f"beklenen Net MRR ({gb_stats['projected_mrr_net_try']:.2f} ₺/Ay) ile Grup A'nın ({ga_stats['projected_mrr_net_try']:.2f} ₺/Ay) önünde."
                 )
             else:
@@ -9248,8 +9268,8 @@ def _build_analytics_summary(
         }
         gb_obj = {
             "key": "group_b_free_trial_1m",
-            "label": "🎁 Grup B: İlk Ay Ücretsiz (30 Gün ₺0 ➔ ₺149,99/ay)",
-            "short_label": "🎁 Grup B (30 Gün ₺0)",
+            "label": "🎁 Grup B (İlk Ay ₺0 Abone • 30 Gün ₺0 ➔ ₺149,99/ay)",
+            "short_label": "🎁 Grup B (İlk Ay ₺0 Abone)",
             "offer_type": "free_trial_1m",
             **gb_stats,
         }
@@ -9326,10 +9346,10 @@ def _build_analytics_summary(
         _ab_d["is_ab_comparison_active"] = _ab_meta_p["is_ab_comparison_active"]
         _ab_d["mode_short_label"] = _ab_meta_p["mode_short_label"]
         if _eff_mode == "group_b" and int((_ab_d.get("group_b") or {}).get("started_subs_count", 0) or 0) == 0:
-            _ab_d["winner_badge"] = "🎁 Grup B Aktif (30 Gün ₺0 Ücretsiz) • 🔥 Grup A Pasif"
+            _ab_d["winner_badge"] = "🎁 Grup B Aktif (İlk Ay ₺0 Abone) • 🔥 Grup A Pasif"
             _ab_d["winner_diagnosis_tr"] = (
-                "🎁 Grup B (İlk Ay Ücretsiz • 30 Gün 0 ₺ ➔ 149.99 ₺/ay) kokpit üzerinden canlıya alındı; "
-                "yeni aboneler 30 günlük ücretsiz deneme havuzuna ve Meta StartTrial hunisine kaydediliyor."
+                "🎁 Grup B (İlk Ay ₺0 Abone • 30 Gün 0 ₺ ➔ 149.99 ₺/ay) kokpit üzerinden canlıya alındı; "
+                "yeni aboneler ilk ay ₺0 abonelik havuzuna ve Meta StartTrial hunisine kaydediliyor."
             )
         elif _eff_mode == "mixed":
             _ab_d["winner_badge"] = _ab_meta_p["mode_short_label"]
@@ -9645,7 +9665,7 @@ def _build_analytics_summary(
     )
 
     if period == "all":
-        ios_paid_cnt = int(plat_fin["ios"]["paid_cnt"])
+        ios_paid_cnt = max(0, int(plat_fin["ios"]["paid_cnt"]) - int(plat_fin["ios"]["expired_paid_cnt"]))
         ios_trial_cnt = int(plat_fin["ios"]["trial_cnt"])
         ios_code_cnt = int(plat_fin["ios"]["code_cnt"])
         ios_cancelled_cnt = int(plat_fin["ios"]["cancelled_cnt"])
@@ -9654,7 +9674,7 @@ def _build_analytics_summary(
         ios_mrr_gross = round(plat_fin["ios"]["paid_mrr_gross"] + plat_fin["ios"]["pipeline_mrr_gross"], 2)
         ios_realized_net = round(plat_fin["ios"]["realized_net"], 2)
 
-        and_paid_cnt = int(plat_fin["android"]["paid_cnt"])
+        and_paid_cnt = max(0, int(plat_fin["android"]["paid_cnt"]) - int(plat_fin["android"]["expired_paid_cnt"]))
         and_trial_cnt = int(plat_fin["android"]["trial_cnt"])
         and_code_cnt = int(plat_fin["android"]["code_cnt"])
         and_cancelled_cnt = int(plat_fin["android"]["cancelled_cnt"])
@@ -9663,10 +9683,16 @@ def _build_analytics_summary(
         and_mrr_gross = round(plat_fin["android"]["paid_mrr_gross"] + plat_fin["android"]["pipeline_mrr_gross"], 2)
         and_realized_net = round(plat_fin["android"]["realized_net"], 2)
     else:
-        ios_paid_cnt = sum(1 for s in ios_subs_list if s.get("status") == "paid_active")
-        ios_trial_cnt = sum(1 for s in ios_subs_list if s.get("status") == "intro_free_trial" and s.get("auto_renew_enabled"))
+        ios_paid_cnt = sum(
+            1 for s in ios_subs_list
+            if s.get("status") == "paid_active" and not bool(s.get("is_expired_paid", False))
+        )
+        ios_trial_cnt = sum(1 for s in ios_subs_list if s.get("status") == "intro_free_trial")
         ios_code_cnt = sum(1 for s in ios_subs_list if s.get("status") == "offer_code_trial")
-        ios_cancelled_cnt = sum(1 for s in ios_subs_list if s.get("status") == "cancelled" or (s.get("status") != "paid_active" and not s.get("auto_renew_enabled")))
+        ios_cancelled_cnt = sum(
+            1 for s in ios_subs_list
+            if s.get("status") == "cancelled" or bool(s.get("is_expired_paid", False))
+        )
         ios_active_cnt = ios_paid_cnt + ios_trial_cnt + ios_code_cnt
         ios_realized_net = round(float(win_selected.get("ios_net_try", 0.0) or 0.0), 2)
         ios_mrr_net = round(
@@ -9686,10 +9712,16 @@ def _build_analytics_summary(
             2,
         )
 
-        and_paid_cnt = sum(1 for s in android_subs_list if s.get("status") == "paid_active")
-        and_trial_cnt = sum(1 for s in android_subs_list if s.get("status") == "intro_free_trial" and s.get("auto_renew_enabled"))
+        and_paid_cnt = sum(
+            1 for s in android_subs_list
+            if s.get("status") == "paid_active" and not bool(s.get("is_expired_paid", False))
+        )
+        and_trial_cnt = sum(1 for s in android_subs_list if s.get("status") == "intro_free_trial")
         and_code_cnt = sum(1 for s in android_subs_list if s.get("status") == "offer_code_trial")
-        and_cancelled_cnt = sum(1 for s in android_subs_list if s.get("status") == "cancelled" or (s.get("status") != "paid_active" and not s.get("auto_renew_enabled")))
+        and_cancelled_cnt = sum(
+            1 for s in android_subs_list
+            if s.get("status") == "cancelled" or bool(s.get("is_expired_paid", False))
+        )
         and_active_cnt = and_paid_cnt + and_trial_cnt + and_code_cnt
         and_realized_net = round(float(win_selected.get("android_net_try", 0.0) or 0.0), 2)
         and_mrr_net = round(
@@ -9972,14 +10004,14 @@ def _build_analytics_summary(
     and_started_vip_of_dl_pct = min(100.0, round((and_total_rec / max(1, google_play_downloads)) * 100, 1)) if google_play_downloads > 0 else 0.0
 
     ios_vip_sub_str = (
-        f"Toplam {ios_total_rec} Kayıt ({ios_active_cnt} Aktif • {ios_cancelled_cnt} İptal / %{ios_churn_rate_pct} Churn) — "
-        f"{ios_paid_cnt} Ücretli ({ios_realized_net:.2f} ₺) • {ios_trial_cnt} 7G Deneme (+{plat_fin['ios']['pipeline_net']:.2f} ₺) • {ios_code_cnt} Kodlu"
+        f"Toplam {ios_total_rec} Kayıt ({ios_active_cnt} Aktif • {ios_cancelled_cnt} İptal/Biten / %{ios_churn_rate_pct} Churn) — "
+        f"{ios_paid_cnt} Aktif Ücretli ({ios_realized_net:.2f} ₺) • 🎁 {ios_trial_cnt} Grup B (İlk Ay ₺0 • +{plat_fin['ios']['pipeline_net']:.2f} ₺) • {ios_code_cnt} Kodlu"
         if ios_cancelled_cnt > 0
-        else f"{ios_paid_cnt} Ücretli ({ios_realized_net:.2f} ₺) • {ios_trial_cnt} 7G Deneme (+{plat_fin['ios']['pipeline_net']:.2f} ₺) • {ios_code_cnt} Kodlu"
+        else f"{ios_paid_cnt} Aktif Ücretli ({ios_realized_net:.2f} ₺) • 🎁 {ios_trial_cnt} Grup B (İlk Ay ₺0 • +{plat_fin['ios']['pipeline_net']:.2f} ₺) • {ios_code_cnt} Kodlu"
     )
     and_vip_sub_str = (
-        f"{and_active_cnt} Aktif Android VIP (Toplam {and_total_rec} Kayıt • {and_cancelled_cnt} İptal / %{and_churn_rate_pct} Churn) — "
-        f"{and_paid_cnt} Ücretli ({and_realized_net:.2f} ₺) • {and_trial_cnt} 7G Deneme (+{plat_fin['android']['pipeline_net']:.2f} ₺) • {and_code_cnt} Kodlu"
+        f"{and_active_cnt} Aktif Android VIP (Toplam {and_total_rec} Kayıt • {and_cancelled_cnt} İptal/Biten / %{and_churn_rate_pct} Churn) — "
+        f"{and_paid_cnt} Aktif Ücretli ({and_realized_net:.2f} ₺) • 🎁 {and_trial_cnt} Grup B (İlk Ay ₺0 • +{plat_fin['android']['pipeline_net']:.2f} ₺) • {and_code_cnt} Kodlu"
         if and_total_rec > 0
         else f"0 Aktif Abone • Google Play API'de {len(gp_catalog)} Aktif Paket (599.99 ₺/Yıl & 149.99 ₺/Ay) Yayında"
     )
@@ -10001,7 +10033,6 @@ def _build_analytics_summary(
 
     funnel_scope_canon = all_canonical_subs if period == "all" else period_canonical_subs
     funnel_paid_expired_cnt = int(funnel_scope_canon.get("paid_expired", 0) or 0)
-    funnel_active_vip_excl_expired = max(0, int(active_vip_total or 0) - funnel_paid_expired_cnt)
 
     platform_split = {
         "all": {
@@ -10047,18 +10078,14 @@ def _build_analytics_summary(
             "vip_display": f"{active_vip_total} Net Abone" if cancelled_cnt > 0 else f"{active_vip_total} VIP",
             "started_vip_sub": f"Toplam {all_total_rec} Başlayan VIP (🍏 {ios_total_rec} iOS • 🤖 {and_total_rec} Android — Kurulumdan %{all_started_vip_of_dl_pct} Dönüşüm)",
             "cancelled_vip_sub": (
-                f"Kesin İptal: {cancelled_cnt} (🍏 {ios_cancelled_cnt} iOS • 🤖 {and_cancelled_cnt} Android) • "
-                f"Dönem Sonu (Yenileme Kapalı): {int(period_canonical_subs.get('cancelled_will_not_renew', 0) or 0)} • "
+                f"Kesin İptal / Süresi Dolan: {cancelled_cnt} (🍏 {ios_cancelled_cnt} iOS • 🤖 {and_cancelled_cnt} Android"
+                + (f" — {funnel_paid_expired_cnt} Süresi Dolmuş Ücretli dahil" if funnel_paid_expired_cnt > 0 else "")
+                + f") • Dönem Sonu (Yenileme Kapalı): {int(period_canonical_subs.get('cancelled_will_not_renew', 0) or 0)} • "
                 f"Toplam İptal Sinyali: {int(period_canonical_subs.get('cancelled_total_signals', cancelled_cnt) or 0)} (%{all_churn_rate_pct} Churn)"
             ),
             "vip_sub": (
-                f"🍏 {ios_active_cnt} Net ({ios_total_rec} Başlayan • {ios_cancelled_cnt} Kesin İptal) • "
-                f"🤖 {and_active_cnt} Net ({and_total_rec} Başlayan • {and_cancelled_cnt} Kesin İptal) • %{all_retention_rate_pct} Tutundurma"
-                + (
-                    f" • {funnel_active_vip_excl_expired} Aktif VIP + {funnel_paid_expired_cnt} Süresi Dolmuş Ücretli"
-                    if funnel_paid_expired_cnt > 0
-                    else ""
-                )
+                f"🍏 {ios_active_cnt} Aktif ({ios_total_rec} Başlayan • {ios_cancelled_cnt} İptal/Biten) • "
+                f"🤖 {and_active_cnt} Aktif ({and_total_rec} Başlayan • {and_cancelled_cnt} İptal/Biten) • %{all_retention_rate_pct} Tutundurma"
             ),
             "mrr_net_try": financial_ledger["projected_total_mrr_net_try"] if period == "all" else round(ios_mrr_net + and_mrr_net, 2),
             "mrr_gross_try": financial_ledger["projected_total_mrr_gross_try"] if period == "all" else round(ios_mrr_gross + and_mrr_gross, 2),
@@ -10082,20 +10109,11 @@ def _build_analytics_summary(
                 f"🤖 {and_cancelled_cnt} Android İptal",
                 f"✖ %{all_churn_rate_pct} Churn",
             ],
-            "meta_chips_6": (
-                [
-                    f"💳 {paid_subs_cnt} Ücretli",
-                    f"⏳ {intro_trial_cnt} Deneme",
-                    f"🎟️ {offer_code_cnt} Kod",
-                ]
-                + (
-                    [
-                        f"⌛ {funnel_paid_expired_cnt} Süresi Dolmuş ({funnel_active_vip_excl_expired} Aktif)"
-                    ]
-                    if funnel_paid_expired_cnt > 0
-                    else []
-                )
-            ),
+            "meta_chips_6": [
+                f"💳 {currently_entitled_paid_cnt if period == 'all' else paid_subs_cnt} Aktif Ücretli",
+                f"🎁 {intro_trial_cnt} Grup B (₺0)",
+                f"🎟️ {offer_code_cnt} Kod",
+            ],
             "onboarding_step_funnel": onboarding_step_funnel_all,
             "ab_experiment": ab_experiment_all,
         },
@@ -10157,8 +10175,8 @@ def _build_analytics_summary(
                 f"%{ios_churn_rate_pct} iOS Churn",
             ],
             "meta_chips_6": [
-                f"💳 {ios_paid_cnt} Ücretli",
-                f"⏳ {ios_trial_cnt} Deneme",
+                f"💳 {ios_paid_cnt} Aktif Ücretli",
+                f"🎁 {ios_trial_cnt} Grup B (₺0)",
                 f"🎟️ {ios_code_cnt} Kod",
             ],
             "onboarding_step_funnel": onboarding_step_funnel_ios,
@@ -10230,8 +10248,8 @@ def _build_analytics_summary(
                 f"%{and_churn_rate_pct} Android Churn",
             ],
             "meta_chips_6": [
-                f"💳 {and_paid_cnt} Ücretli",
-                f"⏳ {and_trial_cnt} Deneme",
+                f"💳 {and_paid_cnt} Aktif Ücretli",
+                f"🎁 {and_trial_cnt} Grup B (₺0)",
             ],
             "onboarding_step_funnel": onboarding_step_funnel_android,
             "ab_experiment": ab_experiment_android,
@@ -10435,7 +10453,7 @@ def _build_analytics_summary(
         and get_dynamic_proceeds_ratio("android") >= ANDROID_15_PROCEEDS_RATIO
         and financial_ledger["active_vip_subs_count"]
         == (
-            financial_ledger["paid_subs_count"]
+            financial_ledger["currently_entitled_paid_subs_count"]
             + financial_ledger["pipeline_7d_trials_count"]
             + financial_ledger["offer_code_subs_count"]
         )
@@ -10895,6 +10913,7 @@ def _build_analytics_summary(
                 "all_paid_subs_count": int(financial_ledger.get("paid_subs_count", 0) or 0),
                 "auto_renewing_paid_subs_count": int(financial_ledger.get("auto_renewing_paid_subs_count", 0) or 0),
                 "non_renewing_paid_subs_count": int(financial_ledger.get("non_renewing_paid_subs_count", 0) or 0),
+                "active_non_renewing_paid_subs_count": int(financial_ledger.get("active_non_renewing_paid_subs_count", 0) or 0),
                 "paid_countries_count": int(paid_countries_count),
                 "vip_countries_count": int(vip_countries_count),
                 "download_countries_count": int(download_countries_count),
@@ -11069,6 +11088,7 @@ def _build_analytics_summary(
             "all_paid_subs_count": p_paid_tot_cnt,
             "auto_renewing_paid_subs_count": p_paid_ar_cnt,
             "non_renewing_paid_subs_count": p_paid_nr_cnt,
+            "active_non_renewing_paid_subs_count": max(0, p_paid_nr_cnt - int(plat_fin[plat_k]["expired_paid_cnt"])),
             "paid_countries_count": p_paid_countries,
             "vip_countries_count": p_vip_countries,
             "download_countries_count": max(p_vip_countries, 1 if (apple_downloads if plat_k == "ios" else google_play_downloads) > 0 else 0),
@@ -14745,7 +14765,7 @@ def analytics_dashboard_page(
             st_badge = '<span class="badge" style="background:rgba(37,99,235,0.14); color:#2563EB;">🔄 Mutabakatta (7/7 Gün)</span>'
             bar_color = "#3B82F6"
         else:
-            st_badge = f'<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706;">{html.escape(str(sl.get("lifecycle_badge", "⏳ 7 Günlük Deneme")))}</span>'
+            st_badge = f'<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706;">{html.escape(str(sl.get("lifecycle_badge", "🎁 Grup B (İlk Ay ₺0 Abone)")))}</span>'
             bar_color = "#F59E0B"
 
         ar_badge = (
@@ -15732,7 +15752,7 @@ def analytics_dashboard_page(
               <!-- GRUP B: İLK AY ÜCRETSİZ (30 GÜN ₺0 ➔ ₺149,99/ay) -->
               <div class="step-box" id="abCardGroupB" style="border-left:4px solid #059669;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
-                  <div class="step-num" style="color:#059669; margin-bottom:0;">🎁 GRUP B • İLK AY ÜCRETSİZ (30G)</div>
+                  <div class="step-num" style="color:#059669; margin-bottom:0;">🎁 GRUP B • İLK AY ₺0 ABONE (30G)</div>
                   <span class="badge" style="background:rgba(16,185,129,0.15); color:#059669; font-size:10.5px;">{ab_b_badge_lbl}</span>
                 </div>
                 <div class="step-val" style="color:#059669;" id="abGroupBActiveVal">{ab_b_act} Aktif VIP <span style="font-size:13px; color:var(--text-muted);">({int(ab_b.get('started_vip_count', 0) or 0)} Başlayan)</span></div>
@@ -15777,7 +15797,7 @@ def analytics_dashboard_page(
                     <th>Aktif / İptal (Churn)</th>
                     <th>🍏 / 🤖</th>
                     <th>Gün-0 Tahsilat (Net ₺)</th>
-                    <th>Deneme Havuzu (30G/7G)</th>
+                    <th>🎁 Grup B (İlk Ay ₺0) / 7G Havuzu</th>
                     <th>Beklenen Net MRR</th>
                   </tr>
                 </thead>
@@ -15794,14 +15814,14 @@ def analytics_dashboard_page(
                     <td style="font-weight:800; color:#7C3AED; font-variant-numeric:tabular-nums;">{float(ab_a.get('projected_mrr_net_try', 0.0) or 0.0):.2f} ₺/Ay (%{float(ab_a.get('mrr_share_pct', 0.0) or 0.0)})</td>
                   </tr>
                   <tr style="background:rgba(16,185,129,0.06);">
-                    <td><strong>🎁 Grup B: İlk Ay Ücretsiz (30G)</strong> <span style="font-size:11px; color:var(--text-muted);">(30G ₺0 ➔ ₺149,99/ay)</span></td>
+                    <td><strong>🎁 Grup B (İlk Ay ₺0 Abone)</strong> <span style="font-size:11px; color:var(--text-muted);">(30G ₺0 ➔ ₺149,99/ay)</span></td>
                     <td style="font-variant-numeric:tabular-nums;"><strong>{int(ab_b.get('paywall_views', 0) or 0)}</strong> ➔ <strong>{int(ab_b.get('cta_clicks', 0) or 0)}</strong> (%{float(ab_b.get('cta_of_view_pct', 0.0) or 0.0)})</td>
                     <td style="font-variant-numeric:tabular-nums;">{int(ab_b.get('purchase_cancelled', 0) or 0)} (%{float(ab_b.get('cancel_of_cta_pct', 0.0) or 0.0)})</td>
                     <td style="font-weight:800; color:#059669;">{int(ab_b.get('started_vip_count', 0) or 0)}</td>
                     <td style="font-variant-numeric:tabular-nums;"><strong style="color:#059669;">{ab_b_act} Aktif</strong> • {int(ab_b.get('cancelled_vip_count', 0) or 0)} İptal (%{float(ab_b.get('churn_rate_pct', 0.0) or 0.0)})</td>
                     <td>🍏 {int(ab_b.get('ios_active_count', 0) or 0)} • 🤖 {int(ab_b.get('android_active_count', 0) or 0)}</td>
                     <td style="font-weight:700; color:#059669; font-variant-numeric:tabular-nums;">{float(ab_b.get('realized_net_try', 0.0) or 0.0):.2f} ₺</td>
-                    <td style="font-weight:700; color:#D97706; font-variant-numeric:tabular-nums;">+{float(ab_b.get('pipeline_trial_mrr_net_try', 0.0) or 0.0):.2f} ₺ ({int(ab_b.get('trial_active_count', 0) or 0)} Deneme)</td>
+                    <td style="font-weight:700; color:#D97706; font-variant-numeric:tabular-nums;">+{float(ab_b.get('pipeline_trial_mrr_net_try', 0.0) or 0.0):.2f} ₺ ({int(ab_b.get('trial_active_count', 0) or 0)} Grup B ₺0)</td>
                     <td style="font-weight:800; color:#7C3AED; font-variant-numeric:tabular-nums;">{float(ab_b.get('projected_mrr_net_try', 0.0) or 0.0):.2f} ₺/Ay (%{float(ab_b.get('mrr_share_pct', 0.0) or 0.0)})</td>
                   </tr>
                   <tr>
@@ -18432,15 +18452,15 @@ def analytics_dashboard_page(
             </div>
 
             <div class="bento-card">
-              <div class="card-label">⏳ 3. AKTİF DENEME &amp; VADE HAVUZU (30G / 7G)<span class="sr-only">⏳ 3. AKTİF 7G DENEME &amp; MUTABAKAT</span></div>
+              <div class="card-label">🎁 3. GRUP B (İLK AY ₺0 ABONE) &amp; VADE HAVUZU<span class="sr-only">⏳ 3. AKTİF 7G DENEME &amp; MUTABAKAT</span></div>
               <div class="big-num" id="tab2Kpi3Val" style="color:#D97706;">+{fl['pipeline_7d_mrr_net_try']:.2f} ₺</div>
               <div class="kpi-micro-meta" id="tab2Kpi3Meta">
-                <span class="kpi-micro-chip">🎁 30G Ücretsiz: {fl.get('active_30d_trials_count', 0)} (+{fl.get('active_30d_mrr_net_try', 0.0):.2f} ₺)</span>
-                <span class="kpi-micro-chip">⏳ 7G Tarihsel: {fl.get('active_legacy_7d_trials_count', 0)} (+{fl.get('active_legacy_7d_mrr_net_try', 0.0):.2f} ₺)</span>
+                <span class="kpi-micro-chip">🎁 Grup B (İlk Ay ₺0 Abone): {fl.get('active_30d_trials_count', 0)} (+{fl.get('active_30d_mrr_net_try', 0.0):.2f} ₺)</span>
+                <span class="kpi-micro-chip">⏳ 7G Tarihsel (Eski): {fl.get('active_legacy_7d_trials_count', 0)} (+{fl.get('active_legacy_7d_mrr_net_try', 0.0):.2f} ₺)</span>
                 <span class="kpi-micro-chip">🔄 Mutabakat: {fl['reconciling_7d_trials_count']}</span>
               </div>
               <div class="card-desc" id="tab2Kpi3Desc">
-                Toplam Deneme Havuzu: <strong>{fl['pipeline_7d_trials_count']} Abone (+{fl['pipeline_7d_mrr_net_try']:.2f} ₺ Net / {fl['pipeline_7d_mrr_gross_try']:.2f} ₺ Brüt)</strong> — 🎁 Grup B 30G Ücretsiz: <strong>{fl.get('active_30d_trials_count', 0)} abone (+{fl.get('active_30d_mrr_net_try', 0.0):.2f} ₺)</strong> • ⏳ Tarihsel 7G Deneme: <strong>{fl.get('active_legacy_7d_trials_count', 0)} abone (+{fl.get('active_legacy_7d_mrr_net_try', 0.0):.2f} ₺)</strong> • Vade mutabakatında: <strong>{fl['reconciling_7d_trials_count']} abone</strong>.
+                Vade Havuzu: <strong>{fl['pipeline_7d_trials_count']} Abone (+{fl['pipeline_7d_mrr_net_try']:.2f} ₺ Net / {fl['pipeline_7d_mrr_gross_try']:.2f} ₺ Brüt)</strong> — 🎁 Grup B (İlk Ay ₺0 Abone): <strong>{fl.get('active_30d_trials_count', 0)} abone (+{fl.get('active_30d_mrr_net_try', 0.0):.2f} ₺)</strong> • ⏳ Tarihsel 7G (Eski): <strong>{fl.get('active_legacy_7d_trials_count', 0)} abone (+{fl.get('active_legacy_7d_mrr_net_try', 0.0):.2f} ₺)</strong> • Vade mutabakatında: <strong>{fl['reconciling_7d_trials_count']} abone</strong>.
               </div>
             </div>
 
@@ -18450,11 +18470,11 @@ def analytics_dashboard_page(
               <div class="kpi-micro-meta" id="tab2Kpi4Meta">
                 <span class="kpi-micro-chip">🍏 {ps_ios.get('mrr_net_try', fl['projected_total_mrr_net_try']):.2f} ₺</span>
                 <span class="kpi-micro-chip">🤖 {ps_and.get('mrr_net_try', 0.0):.2f} ₺</span>
-                <span class="kpi-micro-chip">💳 {fl.get('auto_renewing_paid_subs_count', fl['paid_subs_count'])}/{fl['paid_subs_count']} Oto-Yenileme</span>
+                <span class="kpi-micro-chip">💳 {fl.get('auto_renewing_paid_subs_count', fl.get('currently_entitled_paid_subs_count', fl['paid_subs_count']))}/{fl.get('currently_entitled_paid_subs_count', fl['paid_subs_count'])} Oto-Yenileme</span>
                 <span class="kpi-micro-chip">🏷️ %15 Komisyon</span>
               </div>
               <div class="card-desc" id="tab2Kpi4Desc">
-                🍏 Apple (%15 SBP): <strong>{ps_ios.get('mrr_net_try', fl['projected_total_mrr_net_try']):.2f} ₺ Net/Ay</strong> ({ps_ios.get('vip_count', f_vip)} Aktif / {ps_ios.get('total_vip_count', len(sub_ledger))} Kayıt • <strong>{fl.get('auto_renewing_paid_subs_count', fl['paid_subs_count'])} Oto-Yenileme Açık</strong>, <strong>{fl.get('non_renewing_paid_subs_count', 0)} Dönem Sonu Bitecek</strong>) • 🤖 Google Play (%15): <strong>{ps_and.get('mrr_net_try', 0.0):.2f} ₺ Net/Ay</strong> ({ps_and.get('vip_count', 0)} Abone).
+                🍏 Apple (%15 SBP): <strong>{ps_ios.get('mrr_net_try', fl['projected_total_mrr_net_try']):.2f} ₺ Net/Ay</strong> ({ps_ios.get('vip_count', f_vip)} Aktif / {ps_ios.get('total_vip_count', len(sub_ledger))} Kayıt • <strong>{fl.get('auto_renewing_paid_subs_count', fl['paid_subs_count'])} Oto-Yenileme Açık</strong>, <strong>{fl.get('active_non_renewing_paid_subs_count', fl.get('non_renewing_paid_subs_count', 0))} Dönem Sonu Bitecek</strong>) • 🤖 Google Play (%15): <strong>{ps_and.get('mrr_net_try', 0.0):.2f} ₺ Net/Ay</strong> ({ps_and.get('vip_count', 0)} Abone).
               </div>
             </div>
           </div>
@@ -18576,7 +18596,7 @@ def analytics_dashboard_page(
               <div class="period-pills" id="onbAbCohortPills">
                 <button type="button" class="period-pill active" id="onbCohortBtn_all" onclick="switchOnboardingAbCohort('all')">🌐 Kümülatif ({onb_total_devs} Cihaz)</button>
                 <button type="button" class="period-pill" id="onbCohortBtn_group_a" onclick="switchOnboardingAbCohort('group_a')">🔥 A Grubu: İlk Ay ₺49,99 ({onb_ga_total_devs} Cihaz • 💳 {onb_purch_a})</button>
-                <button type="button" class="period-pill" id="onbCohortBtn_group_b" onclick="switchOnboardingAbCohort('group_b')">🎁 B Grubu: 30G Ücretsiz{' [⏸️ Pasif]' if (onb_gb_total_devs == 0 and onb_purch_b == 0) else ''} ({onb_gb_total_devs} Cihaz • 💳 {onb_purch_b})</button>
+                <button type="button" class="period-pill" id="onbCohortBtn_group_b" onclick="switchOnboardingAbCohort('group_b')">🎁 B Grubu: İlk Ay ₺0 Abone{' [⏸️ Pasif]' if (onb_gb_total_devs == 0 and onb_purch_b == 0) else ''} ({onb_gb_total_devs} Cihaz • 💳 {onb_purch_b})</button>
               </div>
               <div class="kpi-micro-meta" id="onbFunnelContinuationMeta" style="margin:0;">
                 <span class="kpi-micro-chip">🚀 Açılış: {int(onb_f.get('first_open_unique_devices', 0) or 0)}</span>
@@ -21082,7 +21102,7 @@ def analytics_dashboard_page(
             if (svg3) {{
               var mRows = [
                 {{ lbl: 'Oto-Yenilemeli Ücretli (' + _safeNum(mrrObj.paid_ar_cnt) + ')', val: mrrPaid, col: '#2563EB' }},
-                {{ lbl: 'Grup B / Deneme Havuzu (' + _safeNum(mrrObj.trial_ar_cnt) + ')', val: mrrTrial, col: '#059669' }},
+                {{ lbl: '🎁 Grup B (İlk Ay ₺0 Abone) (' + _safeNum(mrrObj.trial_ar_cnt) + ')', val: mrrTrial, col: '#059669' }},
                 {{ lbl: 'Yenileme İptal Riski (' + _safeNum(mrrObj.non_renew_cnt) + ' hariç)', val: mrrRisk, col: '#C86446' }}
               ];
               var mMax = Math.max(10, mrrPaid, mrrTrial, mrrRisk, mrrTot);
@@ -21404,21 +21424,22 @@ def analytics_dashboard_page(
             var t2k3D = document.getElementById('tab2Kpi3Desc');
             if (t2k3V) t2k3V.textContent = '+' + Number(fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺';
             if (t2k3M) t2k3M.innerHTML =
-              '<span class="kpi-micro-chip">🎁 30G Ücretsiz: ' + Number(fs.active_30d_trials_count || 0) + ' (+' + Number(fs.active_30d_mrr_net_try || 0).toFixed(2) + ' ₺)</span>' +
-              '<span class="kpi-micro-chip">⏳ 7G Tarihsel: ' + Number(fs.active_legacy_7d_trials_count || 0) + ' (+' + Number(fs.active_legacy_7d_mrr_net_try || 0).toFixed(2) + ' ₺)</span>' +
+              '<span class="kpi-micro-chip">🎁 Grup B (İlk Ay ₺0 Abone): ' + Number(fs.active_30d_trials_count || 0) + ' (+' + Number(fs.active_30d_mrr_net_try || 0).toFixed(2) + ' ₺)</span>' +
+              '<span class="kpi-micro-chip">⏳ 7G Tarihsel (Eski): ' + Number(fs.active_legacy_7d_trials_count || 0) + ' (+' + Number(fs.active_legacy_7d_mrr_net_try || 0).toFixed(2) + ' ₺)</span>' +
               '<span class="kpi-micro-chip">🔄 Mutabakat: ' + Number(fs.reconciling_trials_count || 0) + '</span>';
             if (t2k3D) t2k3D.textContent =
-              'Deneme Havuzu: ' + Number(fs.pipeline_trials_count || 0) + ' abone (+' + Number(fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺ Net / ' + Number(fs.pipeline_mrr_gross_try || 0).toFixed(2) + ' ₺ Brüt).';
+              '🎁 Grup B (İlk Ay ₺0 Abone) & Vade Havuzu: ' + Number(fs.pipeline_trials_count || 0) + ' abone (+' + Number(fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺ Net / ' + Number(fs.pipeline_mrr_gross_try || 0).toFixed(2) + ' ₺ Brüt).';
 
             var t2k4V = document.getElementById('tab2Kpi4Val');
             var t2k4M = document.getElementById('tab2Kpi4Meta');
             var t2k4D = document.getElementById('tab2Kpi4Desc');
+            var activeNrCnt = Number(fs.active_non_renewing_paid_subs_count !== undefined ? fs.active_non_renewing_paid_subs_count : (fs.non_renewing_paid_subs_count || 0));
             if (t2k4V) t2k4V.textContent = Number(fs.projected_total_mrr_net_try || 0).toFixed(2) + ' ₺';
             if (t2k4M) t2k4M.innerHTML =
-              '<span class="kpi-micro-chip">💳 ' + Number(fs.auto_renewing_paid_subs_count || 0) + '/' + Number(fs.all_paid_subs_count || 0) + ' Oto-Yenileme</span>' +
-              '<span class="kpi-micro-chip">🎁 Deneme MRR: +' + Number(fs.pipeline_monthly_mrr_net_try || fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺</span>';
+              '<span class="kpi-micro-chip">💳 ' + Number(fs.auto_renewing_paid_subs_count || 0) + '/' + Number(Number(fs.auto_renewing_paid_subs_count || 0) + activeNrCnt) + ' Oto-Yenileme</span>' +
+              '<span class="kpi-micro-chip">🎁 Grup B (₺0) MRR: +' + Number(fs.pipeline_monthly_mrr_net_try || fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺</span>';
             if (t2k4D) t2k4D.textContent =
-              'Ücretli MRR: ' + Number(fs.stock_active_mrr_net_try || 0).toFixed(2) + ' ₺ + Oto-yenilemeli deneme: +' + Number(fs.pipeline_monthly_mrr_net_try || 0).toFixed(2) + ' ₺ (' + Number(fs.non_renewing_paid_subs_count || 0) + ' dönem sonu bitecek hariç).';
+              'Ücretli MRR: ' + Number(fs.stock_active_mrr_net_try || 0).toFixed(2) + ' ₺ + Oto-yenilemeli 🎁 Grup B (İlk Ay ₺0 Abone): +' + Number(fs.pipeline_monthly_mrr_net_try || 0).toFixed(2) + ' ₺ (' + activeNrCnt + ' dönem sonu bitecek hariç).';
 
             var rBadge = document.getElementById('roasStatusBadge');
             if (rBadge) {{
@@ -21476,7 +21497,7 @@ def analytics_dashboard_page(
             var rootPB = Number(allCohortObj.ab_b_purchases_count !== undefined ? allCohortObj.ab_b_purchases_count : (allCohortObj.ab_b_vip_started_unique_devices || 0));
             if (btnAllC) btnAllC.textContent = '🌐 Kümülatif (' + Number(allCohortObj.total_tracked_onboarding_devices || 0) + ' Cihaz)';
             if (btnGaC) btnGaC.textContent = '🔥 A Grubu: İlk Ay ₺49,99 (' + Number(gaCohortObj.total_tracked_onboarding_devices || 0) + ' Cihaz • 💳 ' + rootPA + ')';
-            if (btnGbC) btnGbC.textContent = '🎁 B Grubu: 30G Ücretsiz (' + Number(gbCohortObj.total_tracked_onboarding_devices || 0) + ' Cihaz • 💳 ' + rootPB + ')';
+            if (btnGbC) btnGbC.textContent = '🎁 B Grubu: İlk Ay ₺0 Abone (' + Number(gbCohortObj.total_tracked_onboarding_devices || 0) + ' Cihaz • 💳 ' + rootPB + ')';
             var devBadge = document.getElementById('onbFunnelDevicesBadge');
             var compBadge = document.getElementById('onbFunnelCompletionBadge');
             var purchBadge = document.getElementById('onbFunnelPurchasesBadge');

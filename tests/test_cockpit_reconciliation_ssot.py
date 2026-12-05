@@ -152,9 +152,9 @@ def test_cross_tab_reconciliation_audit_detects_real_drift():
         {"status": "intro_free_trial", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 0.0},
         {"status": "cancelled", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": True, "customer_price_try": 0.0},
     ])
-    # Yalnız status=='cancelled' kesin iptaldir; offer_code/trial auto_renew=False olanlar hâlâ hak sahibi + dönem sonu iptaldir!
-    assert canon["cancelled_hard"] == 1
-    assert canon["cancelled_will_not_renew"] == 3
+    # status=='cancelled' ve is_expired_paid==True erişimi bitmiş kesin iptal/süresi dolan; offer_code/trial auto_renew=False olanlar hâlâ hak sahibi + dönem sonu iptaldir!
+    assert canon["cancelled_hard"] == 2
+    assert canon["cancelled_will_not_renew"] == 2
     assert canon["cancelled_total_signals"] == 4
     assert canon["paid_currently_entitled"] == 1
     assert canon["paid_expired"] == 1
@@ -207,9 +207,9 @@ def test_cross_tab_reconciliation_audit_detects_real_drift():
         period_canonical_subs=canon,
         all_canonical_subs=canon,
         onb_cancel_total=4,
-        onb_cancel_hard=1,
-        onb_cancel_wnr=3,
-        tab1_cancelled_hard=1,
+        onb_cancel_hard=2,
+        onb_cancel_wnr=2,
+        tab1_cancelled_hard=2,
         ab_active_mode="group_a",
         ab_split_ratio="%100 Grup A Aktif",
         meta_installs=0,
@@ -401,13 +401,20 @@ def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html(
         assert today_cards["exec_income_expense_net"]["value_display"] == "-114.11 ₺"
         assert today_cards["exec_income_expense_net"]["tone"] == "terracotta"
 
-        # 24 vs 23 Süresi Dolmuş Ücretli köprüsü all'da hem Huni hem Stok kartında görünmeli; yesterday'de dönem sızıntısı olmamalı
-        assert "Huni Neti:" in all_cards["exec_entitled_vip"]["subtext"]
-        assert "Süresi Dolmuş Ücretli" in s_all["platform_split"]["all"]["vip_sub"]
-        assert any("Süresi Dolmuş" in chip for chip in s_all["platform_split"]["all"]["meta_chips_6"])
+        # Tekil Aktif VIP Eşitlemesi (#813562 süresi dolmuş ücretli aktiften çıkarılır, 149.99 TL tahsilat korunur)
+        assert s_all["platform_split"]["all"]["vip_count"] == s_all["platform_split"]["all"]["currently_entitled_vip_count"]
+        assert s_all["platform_split"]["all"]["vip_count"] == s_all["financial_ledger"]["active_vip_subs_count"]
+        assert s_all["platform_split"]["all"]["vip_count"] == 4
+        assert s_all["platform_split"]["all"]["cancelled_vip_count"] == 2
+        assert s_all["platform_split"]["all"]["total_vip_count"] - s_all["platform_split"]["all"]["cancelled_vip_count"] == s_all["platform_split"]["all"]["vip_count"]
+        assert s_all["financial_ledger"]["expired_paid_subs_count"] == 1
+        assert s_all["financial_ledger"]["realized_gross_try"] >= 149.99
+        assert s_all["zero_static_data_audit"]["all_passed"] is True
+        assert "Huni Neti:" not in all_cards["exec_entitled_vip"]["subtext"]
+        assert "Süresi Dolmuş Ücretli" in s_all["platform_split"]["all"]["cancelled_vip_sub"]
         assert "Süresi Dolmuş Ücretli" not in s_yest["platform_split"]["all"]["vip_sub"]
         yest_cards = {c["id"]: c for c in s_yest["executive_summary"]["cards"]}
-        assert "Tüm Zamanlar Huni Neti:" in yest_cards["exec_entitled_vip"]["subtext"]
+        assert "Tüm Zamanlar Huni Neti:" not in yest_cards["exec_entitled_vip"]["subtext"]
 
         # Yıllık ayrımı: 1 ücretli yıllık, 1 kodlu yıllık, 1 iptal deneme (asla 3 ücretli görünmez)
         assert s_all["onboarding_step_funnel"]["annual_paid_purchases_count"] == 1
@@ -697,6 +704,20 @@ def test_mixed_ab_mode_unknown_fallback_and_exec_stock_mrr_with_active_days():
         assert all_c["exec_stock_mrr"]["pipeline_trial_mrr_net_try"] == 109.04
         assert all_c["exec_app_active_days"]["value_display"] == "10 Gün"
         assert "31,730.63 ₺" in all_c["exec_meta_roas"]["value_display"]
+        assert "🎁 Grup B (İlk Ay ₺0 Abone)" in all_c["exec_stock_mrr"]["subtext"]
+        assert "🎁 Grup B (İlk Ay ₺0 Abone)" in all_c["exec_entitled_vip"]["subtext"]
+
+        def _override_db_mixed():
+            yield db
+
+        app.dependency_overrides[get_db] = _override_db_mixed
+        try:
+            dash_mixed_resp = TestClient(app).get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"})
+            assert dash_mixed_resp.status_code == 200
+            assert "🎁 Grup B (İlk Ay ₺0 Abone)" in dash_mixed_resp.text
+            assert "Grup B/deneme" not in dash_mixed_resp.text
+        finally:
+            app.dependency_overrides.clear()
 
         ios_fl = s_res["financial_ledger_by_platform"]["ios"]
         and_fl = s_res["financial_ledger_by_platform"]["android"]
