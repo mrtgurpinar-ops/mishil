@@ -461,7 +461,9 @@ def build_executive_summary(
     entitled_vip = _safe_int(all_canonical_subs.get("currently_entitled_vip_total"))
     paid_ent = _safe_int(all_canonical_subs.get("paid_currently_entitled"))
     code_act = _safe_int(all_canonical_subs.get("offer_code_active"))
+    trial_act = _safe_int(all_canonical_subs.get("trial_active"))
     ar_paid = _safe_int(all_canonical_subs.get("paid_auto_renewing"))
+    paid_wnr_entitled = max(0, paid_ent - ar_paid)
     paid_exp = _safe_int(all_canonical_subs.get("paid_expired"))
     funnel_net_vip_equiv = entitled_vip + paid_exp
 
@@ -476,10 +478,16 @@ def build_executive_summary(
     audit_total = _safe_int(rec_obj.get("contracts_checked"))
 
     funnel_net_lbl = "Huni Neti" if period == "all" else "Tüm Zamanlar Huni Neti"
+    paid_split_txt = (
+        f"{paid_ent} aktif ücretli ({ar_paid} yenileme açık + {paid_wnr_entitled} yenileme iptal • vade sonuna kadar aktif)"
+        if paid_wnr_entitled > 0
+        else f"{paid_ent} aktif ücretli"
+    )
+    trial_part_txt = f" + {trial_act} deneme" if trial_act > 0 else ""
     entitled_vip_subtext = (
-        f"{paid_ent} aktif ücretli + {code_act} kod ({paid_exp} süresi dolmuş ücretli hariç → {funnel_net_lbl}: {funnel_net_vip_equiv}) • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
+        f"{paid_split_txt}{trial_part_txt} + {code_act} kod ({paid_exp} süresi dolmuş ücretli hariç → {funnel_net_lbl}: {funnel_net_vip_equiv}) • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
         if paid_exp > 0
-        else f"{paid_ent} aktif ücretli + {code_act} kod • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
+        else f"{paid_split_txt}{trial_part_txt} + {code_act} kod • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
     )
 
     cards = [
@@ -533,7 +541,7 @@ def build_executive_summary(
             "value_display": f"{can_tot} İptal",
             "scope_type": "flow",
             "scope_badge": flow_badge,
-            "subtext": f"Kesin: {can_hard} • Dönem Sonu (Yenileme Kapalı): {can_wnr} (Başlayan: {per_started})",
+            "subtext": f"Kesin İptal (Pasif): {can_hard} • Yenileme İptal (Vade Sonuna Kadar Aktif): {can_wnr} (Başlayan: {per_started})",
             "tone": "terracotta" if can_tot > 0 else "emerald",
         },
         {

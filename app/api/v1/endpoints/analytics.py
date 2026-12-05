@@ -1363,6 +1363,9 @@ def _fetch_rc_v2_customer_production_subs(
         start_dt = _parse_rc_v2_date(sub.get("starts_at"))
         period_start_dt = _parse_rc_v2_date(sub.get("current_period_starts_at")) or start_dt
         exp_dt = _parse_rc_v2_date(sub.get("current_period_ends_at"))
+        cancelled_at_dt = _parse_rc_v2_date(
+            sub.get("unsubscribe_detected_at") or sub.get("cancelled_at") or sub.get("unsubscribed_at")
+        )
         rc_status = str(sub.get("status") or "").lower()
         ar_status = str(sub.get("auto_renewal_status") or "").lower()
         rev_usd = sub.get("total_revenue_in_usd") or {}
@@ -1394,6 +1397,7 @@ def _fetch_rc_v2_customer_production_subs(
             "starts_at_date": start_dt,
             "current_period_starts_at_date": period_start_dt,
             "ends_at_date": exp_dt,
+            "cancelled_at_date": cancelled_at_dt,
             "store_subscription_identifier": str(sub.get("store_subscription_identifier") or ""),
             "country": str(sub.get("country") or "TR").upper(),
             "gross_usd": gross_usd,
@@ -1597,6 +1601,7 @@ def sync_revenuecat_v2_production_bridge(
                         "started_date": st_date,
                         "converted_date": conv_date,
                         "ends_at_date": exp_date,
+                        "cancelled_at_date": v_sub.get("cancelled_at_date"),
                         "product_id": prod_id,
                         "country": v_sub["country"],
                     })
@@ -1606,6 +1611,7 @@ def sync_revenuecat_v2_production_bridge(
                         "store_subscription_identifier": store_sub_id,
                         "started_date": st_date,
                         "ends_at_date": exp_date,
+                        "cancelled_at_date": v_sub.get("cancelled_at_date"),
                         "product_id": prod_id,
                         "country": v_sub["country"],
                     })
@@ -1698,10 +1704,15 @@ def sync_revenuecat_v2_production_bridge(
                                 else "RevenueCat T-0 Canlı Köprü"
                             )
                         )
+                        today_utc_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                        is_exp_by_date_t0 = bool(exp_date and len(exp_date) >= 10 and exp_date[:10] < today_utc_iso)
                         st_val = (
                             "cancelled"
-                            if rc_status in ("expired", "unsubscribed") or (not is_paid and not v_sub["auto_renew_enabled"])
+                            if rc_status in ("expired", "unsubscribed") or (not is_paid and not v_sub["auto_renew_enabled"] and is_exp_by_date_t0)
                             else ("paid_active" if is_paid else "intro_free_trial")
+                        )
+                        t0_cancelled_dt = v_sub.get("cancelled_at_date") or (
+                            today_utc_iso if (not v_sub["auto_renew_enabled"] or st_val == "cancelled") else None
                         )
                         if existing_b:
                             existing_b.rc_app_user_id = cid[:128]
@@ -1712,6 +1723,10 @@ def sync_revenuecat_v2_production_bridge(
                             existing_b.offer_code_name = t0_offer_lbl
                             existing_b.auto_renew_enabled = v_sub["auto_renew_enabled"]
                             existing_b.maturity_or_renewal_date = exp_date or st_date
+                            if st_val != "cancelled" and v_sub["auto_renew_enabled"]:
+                                existing_b.cancelled_date = None
+                            elif t0_cancelled_dt and not existing_b.cancelled_date:
+                                existing_b.cancelled_date = t0_cancelled_dt
                             if is_paid:
                                 existing_b.customer_price_try = c_gross
                                 existing_b.developer_proceeds_try = c_net
@@ -1734,6 +1749,7 @@ def sync_revenuecat_v2_production_bridge(
                                     started_date=st_date,
                                     converted_or_renewed_date=conv_date if is_paid else None,
                                     maturity_or_renewal_date=exp_date or st_date,
+                                    cancelled_date=t0_cancelled_dt,
                                     auto_renew_enabled=v_sub["auto_renew_enabled"],
                                     customer_price_try=c_gross,
                                     developer_proceeds_try=c_net,
@@ -1792,8 +1808,10 @@ def sync_revenuecat_v2_production_bridge(
                     if gp_net_try > 0 and not is_refunded_or_canceled_gp
                     else (round(c_gross * and_ratio, 2) if c_gross > 0 else (std_n if is_paid else 0.0))
                 )
+                today_utc_and = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                is_exp_by_date_and = bool(exp_date and len(exp_date) >= 10 and exp_date[:10] < today_utc_and)
                 auto_renew_and = bool(v_sub["auto_renew_enabled"]) and not is_refunded_or_canceled_gp and rc_status not in ("expired", "unsubscribed")
-                if rc_status in ("expired", "unsubscribed") or is_refunded_or_canceled_gp or (not is_paid and not auto_renew_and):
+                if rc_status in ("expired", "unsubscribed") or is_refunded_or_canceled_gp or (not is_paid and not auto_renew_and and is_exp_by_date_and):
                     st_val = "cancelled"
                     auto_renew_and = False
                 elif is_paid:
@@ -1802,6 +1820,9 @@ def sync_revenuecat_v2_production_bridge(
                     st_val = "offer_code_trial"
                 else:
                     st_val = "intro_free_trial"
+                and_cancelled_dt = v_sub.get("cancelled_at_date") or (
+                    today_utc_and if (not auto_renew_and or st_val == "cancelled") else None
+                )
 
                 is_intro_gp = bool(
                     not _is_annual_product(prod_id)
@@ -1850,6 +1871,10 @@ def sync_revenuecat_v2_production_bridge(
                     existing_and.offer_type = and_of_type
                     existing_and.offer_code_name = and_offer_lbl[:95]
                     existing_and.auto_renew_enabled = auto_renew_and
+                    if st_val != "cancelled" and auto_renew_and:
+                        existing_and.cancelled_date = None
+                    elif and_cancelled_dt and not existing_and.cancelled_date:
+                        existing_and.cancelled_date = and_cancelled_dt
                     if st_date and not existing_and.started_date:
                         existing_and.started_date = st_date
                     existing_and.maturity_or_renewal_date = exp_date or existing_and.maturity_or_renewal_date or st_date
@@ -1909,6 +1934,7 @@ def sync_revenuecat_v2_production_bridge(
                             started_date=st_date,
                             converted_or_renewed_date=conv_date if is_paid else None,
                             maturity_or_renewal_date=exp_date or st_date,
+                            cancelled_date=and_cancelled_dt,
                             auto_renew_enabled=auto_renew_and,
                             customer_price_try=c_gross,
                             developer_proceeds_try=c_net,
@@ -1973,6 +1999,7 @@ def sync_revenuecat_v2_production_bridge(
                 if wnr_end:
                     target_paid.maturity_or_renewal_date = wnr_end
                 target_paid.auto_renew_enabled = False
+                target_paid.cancelled_date = wnr.get("cancelled_at_date") or target_paid.cancelled_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 target_paid.expected_next_price_try = 0.0
                 target_paid.expected_next_proceeds_try = 0.0
                 wnr_ev_key = f"{target_paid.subscriber_id}:will_not_renew"[:128]
@@ -2045,8 +2072,11 @@ def sync_revenuecat_v2_production_bridge(
                 target_trial.rc_app_user_id = t_cid or target_trial.rc_app_user_id
                 if t_end:
                     target_trial.maturity_or_renewal_date = t_end
-                target_trial.status = "cancelled"
+                today_utc_tr = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                is_trial_expired_by_date = bool(t_end and len(t_end) >= 10 and t_end[:10] < today_utc_tr)
+                target_trial.status = "cancelled" if is_trial_expired_by_date else "intro_free_trial"
                 target_trial.auto_renew_enabled = False
+                target_trial.cancelled_date = t_wnr.get("cancelled_at_date") or target_trial.cancelled_date or today_utc_tr
                 target_trial.expected_next_price_try = 0.0
                 target_trial.expected_next_proceeds_try = 0.0
                 t_wnr_ev_key = f"{target_trial.subscriber_id}:will_not_renew"[:128]
@@ -2479,7 +2509,7 @@ def _reconcile_ios_ledger_and_cancellations(
                     r.expected_next_proceeds_try = 0.0
                     changed = True
             else:
-                if not r.auto_renew_enabled:
+                if not r.auto_renew_enabled and not getattr(r, "cancelled_date", None):
                     r.auto_renew_enabled = True
                     changed = True
                 if (r.expected_next_price_try or 0.0) <= 0:
@@ -4411,6 +4441,9 @@ def ensure_historical_seed(db: Session) -> None:
                         if "ab_trigger_group" not in sl_cols:
                             db.execute(text("ALTER TABLE subscriber_ledger ADD COLUMN ab_trigger_group VARCHAR(32)"))
                             db.commit()
+                        if "cancelled_date" not in sl_cols:
+                            db.execute(text("ALTER TABLE subscriber_ledger ADD COLUMN cancelled_date VARCHAR(16)"))
+                            db.commit()
                 except Exception as schema_exc:
                     logger.warning("Schema migration check warning: %s", schema_exc)
                     try:
@@ -5127,6 +5160,41 @@ def _parse_iso_date_safe(raw_date_str: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _format_iso_to_tr_date(raw_date_str: Optional[str]) -> Tuple[str, float]:
+    dt = _parse_iso_date_safe(raw_date_str)
+    if dt is None:
+        return "—", 0.0
+    return dt.strftime("%d.%m.%Y"), round(dt.timestamp(), 1)
+
+
+def _build_cancel_date_by_sid(db: Session) -> Dict[str, str]:
+    """SubscriptionLifecycleEvent kayıtlarından subscriber_id bazlı en güncel iptal / yenileme kapatma tarihini çıkarır."""
+    cancel_map: Dict[str, str] = {}
+    try:
+        ev_rows = (
+            db.query(SubscriptionLifecycleEvent.event_type, SubscriptionLifecycleEvent.event_date)
+            .filter(
+                or_(
+                    SubscriptionLifecycleEvent.event_type.like("%:will_not_renew"),
+                    SubscriptionLifecycleEvent.event_type.like("%:refund"),
+                    SubscriptionLifecycleEvent.event_type.like("%:cancelled"),
+                )
+            )
+            .order_by(SubscriptionLifecycleEvent.id.asc())
+            .all()
+        )
+        for ev_type, ev_date in ev_rows:
+            et = str(ev_type or "").strip()
+            dt_s = str(ev_date or "").strip()[:10]
+            if ":" in et and len(dt_s) == 10:
+                sid_part = et.split(":", 1)[0].strip()
+                if sid_part and (sid_part not in cancel_map or dt_s > cancel_map[sid_part]):
+                    cancel_map[sid_part] = dt_s
+    except Exception:
+        pass
+    return cancel_map
+
+
 def _build_baby_family_directory(
     db: Session,
     subscriber_ledger_list: List[Dict[str, Any]],
@@ -5164,6 +5232,9 @@ def _build_baby_family_directory(
         "total_extra_users_count": 0,
         "total_connected_members_count": 0,
         "active_accounts_count": 0,
+        "active_renewal_cancelled_count": 0,
+        "renewal_active_count": 0,
+        "renewal_passive_count": 0,
         "passive_accounts_count": 0,
         "passive_expired_count": 0,
         "passive_unpaid_count": 0,
@@ -5303,6 +5374,11 @@ def _build_baby_family_directory(
         if st_val not in active_Statuses:
             return False
         mat_dt = _parse_iso_date_safe(str(l_dict.get("maturity_or_renewal_date") or ""))
+        auto_ren_val = bool(l_dict.get("auto_renew_enabled", True))
+        if not auto_ren_val:
+            if mat_dt is not None and mat_dt.date() < now_utc.date():
+                return False
+            return True
         if mat_dt is not None and mat_dt.date() < grace_cutoff_date:
             return False
         return True
@@ -5312,19 +5388,27 @@ def _build_baby_family_directory(
     ledger_by_dev_uid: Dict[str, Dict[str, Any]] = {}
 
     combined_ledger_dicts: List[Dict[str, Any]] = list(subscriber_ledger_list or [])
+    cancel_date_by_sid = _build_cancel_date_by_sid(db)
     for db_lr in db_ledger_rows:
+        db_sid = str(db_lr.subscriber_id or "").strip()
+        db_st = str(db_lr.status or "").strip()
+        db_ar = bool(db_lr.auto_renew_enabled)
+        db_can = str(getattr(db_lr, "cancelled_date", None) or "").strip()[:10]
+        if not db_can and (db_st == "cancelled" or not db_ar):
+            db_can = cancel_date_by_sid.get(db_sid, "")
         combined_ledger_dicts.append({
-            "subscriber_id": db_lr.subscriber_id or "",
+            "subscriber_id": db_sid,
             "rc_app_user_id": getattr(db_lr, "rc_app_user_id", None) or "",
             "device_uid": getattr(db_lr, "device_uid", None) or "",
             "platform": db_lr.platform or "",
             "product_id": db_lr.product_id or "",
             "plan_label": db_lr.plan_label or "",
-            "status": db_lr.status or "",
+            "status": db_st,
             "started_date": db_lr.started_date or "",
             "converted_or_renewed_date": db_lr.converted_or_renewed_date or "",
             "maturity_or_renewal_date": db_lr.maturity_or_renewal_date or "",
-            "auto_renew_enabled": bool(db_lr.auto_renew_enabled),
+            "cancelled_date": db_can or "-",
+            "auto_renew_enabled": db_ar,
             "country": db_lr.country or "TR",
             "updated_at": getattr(db_lr, "updated_at", None),
         })
@@ -5410,16 +5494,34 @@ def _build_baby_family_directory(
                 plan_lbl = "Mışıl Baby Yıllık VIP" if ("year" in fam_obj.vip_plan.lower() or "annual" in fam_obj.vip_plan.lower()) else "Mışıl Baby Aylık VIP"
             else:
                 plan_lbl = "Kurucu VIP Aile"
-            mat_str = str(matched_ledger.get("maturity_or_renewal_date") or "—")[:10] if matched_ledger else "—"
+            raw_mat_a = str(matched_ledger.get("maturity_or_renewal_date") or "").strip()[:10] if matched_ledger else ""
+            mat_str = raw_mat_a if (len(raw_mat_a) == 10 and raw_mat_a != "-") else "—"
             auto_ren = bool(matched_ledger.get("auto_renew_enabled", True)) if matched_ledger else True
+            renewal_st = "active" if auto_ren else "passive"
+            raw_can_a = (
+                str(matched_ledger.get("cancelled_date") or "").strip()[:10]
+                if (matched_ledger and not auto_ren)
+                else ""
+            )
+            can_str = raw_can_a if (len(raw_can_a) == 10 and raw_can_a != "-") else "—"
+            mat_tr_lbl, _ = _format_iso_to_tr_date(mat_str)
+            reason_lbl = (
+                f"{plan_lbl} • Vade: {mat_tr_lbl}"
+                if mat_tr_lbl != "—"
+                else f"{plan_lbl}"
+            )
+            if not auto_ren:
+                reason_lbl = f"{reason_lbl} • Yenileme Kapalı (Vade Sonu Pasif)"
             return {
                 "account_status": "active",
                 "is_account_active": True,
-                "account_status_label": "🟢 Aktif Hesap",
-                "account_reason_label": f"{plan_lbl}" + (f" (Vade: {mat_str})" if mat_str and mat_str != "-" and mat_str != "—" else ""),
+                "account_status_label": "🟢 Aktif",
+                "account_reason_label": reason_lbl,
                 "vip_plan_label": plan_lbl,
                 "maturity_date_str": mat_str,
+                "cancelled_date_str": can_str,
                 "auto_renew_enabled": auto_ren,
+                "renewal_status": renewal_st,
                 "days_until_purge": None,
                 "purge_deadline_str": "— (Aktif Koruma)",
                 "should_purge_now": False,
@@ -5471,14 +5573,18 @@ def _build_baby_family_directory(
 
         if had_prior_subscription:
             prev_plan = str(matched_ledger.get("plan_label") or "Eski VIP") if matched_ledger else "Eski VIP"
+            raw_can_e = str(matched_ledger.get("cancelled_date") or "").strip()[:10] if matched_ledger else ""
+            can_e_str = raw_can_e if (len(raw_can_e) == 10 and raw_can_e != "-") else "—"
             return {
                 "account_status": "passive_expired",
                 "is_account_active": False,
-                "account_status_label": "🔴 Pasif (Aboneliği Biten)",
+                "account_status_label": "🔴 Pasif",
                 "account_reason_label": f"Abonelik Sona Erdi ({mat_str if mat_str != '—' else prev_plan}) • ⏳ Silinmeye {safe_days_rem} Gün",
-                "vip_plan_label": f"Süresi Bitti ({prev_plan})",
+                "vip_plan_label": f"Aboneliği Biten ({prev_plan})",
                 "maturity_date_str": mat_str,
+                "cancelled_date_str": can_e_str,
                 "auto_renew_enabled": False,
+                "renewal_status": "passive",
                 "days_until_purge": safe_days_rem,
                 "purge_deadline_str": purge_deadline_str,
                 "should_purge_now": should_purge_now,
@@ -5487,11 +5593,13 @@ def _build_baby_family_directory(
         return {
             "account_status": "passive_unpaid",
             "is_account_active": False,
-            "account_status_label": "⚪ Pasif (Ödeme Yapmayan)",
-            "account_reason_label": f"Paywall Öncesi / Ödeme Yok • ⏳ Silinmeye {safe_days_rem} Gün",
-            "vip_plan_label": "Ödeme Yapmadı",
+            "account_status_label": "🔴 Pasif",
+            "account_reason_label": f"Paywall Öncesi / Abonelik Başlatmadı • ⏳ Silinmeye {safe_days_rem} Gün",
+            "vip_plan_label": "Paywall Öncesi (Abonelik Başlatmadı)",
             "maturity_date_str": "—",
+            "cancelled_date_str": "—",
             "auto_renew_enabled": False,
+            "renewal_status": "none",
             "days_until_purge": safe_days_rem,
             "purge_deadline_str": purge_deadline_str,
             "should_purge_now": should_purge_now,
@@ -5730,6 +5838,11 @@ def _build_baby_family_directory(
         days_until_purge = status_info["days_until_purge"]
         purge_deadline_str = str(status_info["purge_deadline_str"])
         maturity_date_str = str(status_info["maturity_date_str"])
+        cancelled_date_str = str(status_info.get("cancelled_date_str") or "—")
+        auto_renew_enabled_val = bool(status_info.get("auto_renew_enabled", False))
+        renewal_status_val = str(status_info.get("renewal_status") or "none")
+        maturity_date_tr, maturity_epoch = _format_iso_to_tr_date(maturity_date_str)
+        cancelled_date_tr, cancelled_epoch = _format_iso_to_tr_date(cancelled_date_str)
 
         vip_sub_id = (
             (fam_obj.vip_subscriber_id if fam_obj and fam_obj.vip_subscriber_id else "")
@@ -5815,6 +5928,13 @@ def _build_baby_family_directory(
             "days_until_purge": days_until_purge,
             "purge_deadline_str": purge_deadline_str,
             "maturity_date_str": maturity_date_str,
+            "maturity_date_tr": maturity_date_tr,
+            "maturity_epoch": maturity_epoch,
+            "cancelled_date_str": cancelled_date_str,
+            "cancelled_date_tr": cancelled_date_tr,
+            "cancelled_epoch": cancelled_epoch,
+            "auto_renew_enabled": auto_renew_enabled_val,
+            "renewal_status": renewal_status_val,
             "vip_active": vip_active,
             "vip_plan_label": vip_plan_label,
             "vip_subscriber_id": vip_sub_id,
@@ -5897,6 +6017,11 @@ def _build_baby_family_directory(
                 tot_caregivers_cnt += 1
 
     active_acc_cnt = sum(1 for x in items if x["account_status"] == "active")
+    active_ren_cancelled_cnt = sum(
+        1 for x in items if x["account_status"] == "active" and x.get("renewal_status") == "passive"
+    )
+    renewal_act_cnt = sum(1 for x in items if x.get("renewal_status") == "active")
+    renewal_pas_cnt = sum(1 for x in items if x.get("renewal_status") == "passive")
     passive_exp_cnt = sum(1 for x in items if x["account_status"] == "passive_expired")
     passive_unp_cnt = sum(1 for x in items if x["account_status"] == "passive_unpaid")
     passive_acc_cnt = passive_exp_cnt + passive_unp_cnt
@@ -5933,6 +6058,9 @@ def _build_baby_family_directory(
         "total_extra_users_count": slot1_cnt + slot2_cnt,
         "total_connected_members_count": tot_members_cnt,
         "active_accounts_count": active_acc_cnt,
+        "active_renewal_cancelled_count": active_ren_cancelled_cnt,
+        "renewal_active_count": renewal_act_cnt,
+        "renewal_passive_count": renewal_pas_cnt,
         "passive_accounts_count": passive_acc_cnt,
         "passive_expired_count": passive_exp_cnt,
         "passive_unpaid_count": passive_unp_cnt,
@@ -7179,6 +7307,7 @@ def _build_analytics_summary(
                 expected_next_proceeds_try=t[14],
                 country=t[15],
                 device_type=t[16],
+                cancelled_date=None,
             )
             for t in legacy_sub_tuples
         ]
@@ -7313,6 +7442,7 @@ def _build_analytics_summary(
         return None
 
     summary_refunded_sids = _get_ios_refunded_sids(db)
+    cancel_date_by_sid_summary = _build_cancel_date_by_sid(db)
     sync_dynamic_ios_ratio_from_ledger(ledger_rows_db, refunded_sids=summary_refunded_sids)
     for r in ledger_rows_db:
         r_plat = "android" if (r.platform or "ios").lower() == "android" else "ios"
@@ -7327,7 +7457,14 @@ def _build_analytics_summary(
         pf_bucket["realized_gross"] += r_gross
         pf_bucket["realized_net"] += r_net
 
-        is_cancelled_row = bool(r.status == "cancelled" or (r.status != "paid_active" and not r.auto_renew_enabled))
+        mat_dt_any = str(r.maturity_or_renewal_date or "").strip()[:10]
+        is_trial_expired_row = bool(
+            r.status in ("intro_free_trial", "offer_code_trial")
+            and not r.auto_renew_enabled
+            and len(mat_dt_any) == 10
+            and mat_dt_any < today_str
+        )
+        is_cancelled_row = bool(r.status == "cancelled" or is_trial_expired_row)
         if is_cancelled_row:
             cancelled_cnt += 1
             pf_bucket["cancelled_cnt"] += 1
@@ -7361,14 +7498,14 @@ def _build_analytics_summary(
         trial_progress_pct = 100
         is_expired_paid_row = False
 
-        if r.status == "cancelled":
+        if r.status == "cancelled" or is_trial_expired_row:
             lifecycle_stage = "cancelled"
-            lifecycle_badge = "✖ İptal"
+            lifecycle_badge = "⌛ Süresi Dolmuş Deneme (Yenileme Kapalı)" if is_trial_expired_row else "✖ İptal"
             trial_progress_pct = 0
         elif r.status == "paid_active":
             paid_subs_cnt += 1
             pf_bucket["paid_cnt"] += 1
-            mat_dt_paid = str(r.maturity_or_renewal_date or "").strip()[:10]
+            mat_dt_paid = mat_dt_any
             is_expired_paid_row = bool(
                 not r.auto_renew_enabled
                 and len(mat_dt_paid) == 10
@@ -7431,20 +7568,24 @@ def _build_analytics_summary(
                 active_paid_mrr_net += m_n
                 pf_bucket["paid_mrr_gross"] += m_g
                 pf_bucket["paid_mrr_net"] += m_n
-        elif not r.auto_renew_enabled:
-            lifecycle_stage = "cancelled"
-            lifecycle_badge = "✖ İptal"
-            trial_progress_pct = 0
         elif r.status == "offer_code_trial":
             offer_code_cnt += 1
             pf_bucket["code_cnt"] += 1
             lifecycle_stage = "offer_code_trial"
-            lifecycle_badge = f"🎟️ Kodlu ({r.offer_code_name or 'VIP'})"
+            lifecycle_badge = (
+                f"🎟️ Kodlu ({r.offer_code_name or 'VIP'})"
+                if r.auto_renew_enabled
+                else f"🎟️ Kodlu ({r.offer_code_name or 'VIP'}) • Yenileme Kapalı"
+            )
             trial_progress_pct = 100
         elif r.status == "intro_free_trial":
             intro_trial_cnt += 1
             pf_bucket["trial_cnt"] += 1
-            if r.auto_renew_enabled:
+            if not r.auto_renew_enabled:
+                lifecycle_stage = "intro_trial_renewal_cancelled"
+                lifecycle_badge = "⏳ Deneme Aktif (Yenileme İptal • Vade Sonu Pasif)"
+                trial_progress_pct = 100
+            else:
                 next_gross = float(r.expected_next_price_try or resolved_gross)
                 next_net = float(r.expected_next_proceeds_try or resolved_net)
                 pipeline_7d_gross += next_gross
@@ -7583,6 +7724,11 @@ def _build_analytics_summary(
             proc_src = "apple_tsv_15pct"
             proc_src_lbl = f"Apple TSV %15 ({eff_ratio_pct:.1f}%)"
 
+        raw_can_row = str(getattr(r, "cancelled_date", None) or "").strip()[:10]
+        if not raw_can_row and (r.status == "cancelled" or not r.auto_renew_enabled):
+            raw_can_row = cancel_date_by_sid_summary.get(sid_str_r, "")
+        can_tr_row, _ = _format_iso_to_tr_date(raw_can_row)
+
         subscriber_ledger_list.append({
             "subscriber_id": r.subscriber_id,
             "subscriber_short": f"#{r.subscriber_id[-6:]}",
@@ -7592,7 +7738,7 @@ def _build_analytics_summary(
             "product_id": r.product_id,
             "is_annual_product": is_annual_prod_row,
             "plan_label": r.plan_label,
-            "status": r.status,
+            "status": "cancelled" if is_trial_expired_row else r.status,
             "is_expired_paid": is_expired_paid_row,
             "lifecycle_stage": lifecycle_stage,
             "lifecycle_badge": lifecycle_badge,
@@ -7604,6 +7750,8 @@ def _build_analytics_summary(
             "started_date": r.started_date or "-",
             "converted_or_renewed_date": r.converted_or_renewed_date or "-",
             "maturity_or_renewal_date": r.maturity_or_renewal_date or "-",
+            "cancelled_date": raw_can_row if len(raw_can_row) == 10 else "-",
+            "cancelled_date_tr": can_tr_row,
             "auto_renew_enabled": r.auto_renew_enabled,
             "customer_price_try": round(float(r.customer_price_try or 0.0), 2),
             "developer_proceeds_try": round(float(r.developer_proceeds_try or 0.0), 2),
@@ -7964,6 +8112,13 @@ def _build_analytics_summary(
             ca["realized_gross_try"] = round(ca["realized_gross_try"] + c_p, 2)
             ca["realized_net_try"] = round(ca["realized_net_try"] + d_p, 2)
 
+        lr_mat_dt = str(lr.maturity_or_renewal_date or "").strip()[:10]
+        is_lr_expired_trial = bool(
+            lr.status in ("intro_free_trial", "offer_code_trial")
+            and not lr.auto_renew_enabled
+            and len(lr_mat_dt) == 10
+            and lr_mat_dt < today_str
+        )
         if lr.status == "paid_active" and has_realized_tx_in_win:
             ca["paid_subs_count"] += 1
             ca["active_vip_count"] += 1
@@ -7977,17 +8132,18 @@ def _build_analytics_summary(
                 mrr_base_n = exp_n if exp_n > 0 else d_p
                 ca["expected_mrr_gross_try"] = round(ca["expected_mrr_gross_try"] + (mrr_base_g / m_div), 2)
                 ca["expected_mrr_net_try"] = round(ca["expected_mrr_net_try"] + (mrr_base_n / m_div), 2)
-        elif lr.status == "intro_free_trial" and lr.auto_renew_enabled:
+        elif lr.status == "cancelled" or is_lr_expired_trial:
+            ca["cancelled_subs_count"] += 1
+        elif lr.status == "intro_free_trial":
             ca["trial_subs_count"] += 1
             ca["active_vip_count"] += 1
-            m_div_tr = 12.0 if is_ann_lr else 1.0
-            ca["expected_mrr_gross_try"] = round(ca["expected_mrr_gross_try"] + (exp_g / m_div_tr), 2)
-            ca["expected_mrr_net_try"] = round(ca["expected_mrr_net_try"] + (exp_n / m_div_tr), 2)
+            if lr.auto_renew_enabled:
+                m_div_tr = 12.0 if is_ann_lr else 1.0
+                ca["expected_mrr_gross_try"] = round(ca["expected_mrr_gross_try"] + (exp_g / m_div_tr), 2)
+                ca["expected_mrr_net_try"] = round(ca["expected_mrr_net_try"] + (exp_n / m_div_tr), 2)
         elif lr.status == "offer_code_trial":
             ca["offer_code_subs_count"] += 1
             ca["active_vip_count"] += 1
-        elif lr.status == "cancelled" or not lr.auto_renew_enabled:
-            ca["cancelled_subs_count"] += 1
 
     # Dönem paydası (P1-1): Seçili dönem brütü üzerinden ülke payları %100'e tamamlanır
     period_country_denom_gross = realized_gross_try if period == "all" else float(win_selected.get("gross_try", 0.0) or 0.0)
@@ -8848,11 +9004,11 @@ def _build_analytics_summary(
             )
             active_trial_c = sum(
                 1 for r_it in rows
-                if r_it.get("status") == "intro_free_trial" and bool(r_it.get("auto_renew_enabled", True))
+                if r_it.get("status") == "intro_free_trial"
             )
             cancelled_c = sum(
                 1 for r_it in rows
-                if r_it.get("status") == "cancelled" or (r_it.get("status") != "paid_active" and not bool(r_it.get("auto_renew_enabled", True)))
+                if r_it.get("status") == "cancelled"
             )
             hard_cancelled_c = sum(1 for r_it in rows if r_it.get("status") == "cancelled")
             will_not_renew_c = sum(
@@ -8877,11 +9033,11 @@ def _build_analytics_summary(
                 1 for r_it in rows
                 if (bool(r_it.get("is_annual_product")) or _is_annual_product(r_it.get("product_id")))
                 and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial")
-                and (r_it.get("status") == "paid_active" or bool(r_it.get("auto_renew_enabled", True)))
+                and not bool(r_it.get("is_expired_paid", False))
             )
             active_tot_c = active_paid_c + active_trial_c
-            ios_act_c = sum(1 for r_it in rows if r_it.get("platform") == "ios" and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial") and (r_it.get("status") == "paid_active" or bool(r_it.get("auto_renew_enabled", True))))
-            and_act_c = sum(1 for r_it in rows if r_it.get("platform") == "android" and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial") and (r_it.get("status") == "paid_active" or bool(r_it.get("auto_renew_enabled", True))))
+            ios_act_c = sum(1 for r_it in rows if r_it.get("platform") == "ios" and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial") and not bool(r_it.get("is_expired_paid", False)))
+            and_act_c = sum(1 for r_it in rows if r_it.get("platform") == "android" and r_it.get("status") in ("paid_active", "intro_free_trial", "offer_code_trial") and not bool(r_it.get("is_expired_paid", False)))
             ret_pct = round(((started_c - post_purchase_cancelled_c) / started_c) * 100.0, 1) if started_c > 0 else 0.0
             ch_pct = round((post_purchase_cancelled_c / started_c) * 100.0, 1) if started_c > 0 else 0.0
             day0_g = round(sum(float(r_it.get("customer_price_try") or 0.0) for r_it in rows), 2)
@@ -10850,6 +11006,7 @@ def sync_client_subscriber_ledger(
     )
     verified_rc_v2 = False
     rc_conv_dt_str: Optional[str] = None
+    sync_rc_cancelled_dt: Optional[str] = None
     if (
         not is_admin_authed
         and not verified_gp_token
@@ -10873,7 +11030,9 @@ def sync_client_subscriber_ledger(
                 rc_conv_dt_str = rc_v2["starts_at_date"]
             if rc_v2.get("ends_at_date"):
                 mat_dt_str = rc_v2["ends_at_date"]
-            if rc_v2["rc_status"] in ("expired", "unsubscribed") or (float(rc_v2.get("gross_usd") or 0.0) <= 0 and not auto_renew):
+            sync_rc_cancelled_dt = rc_v2.get("cancelled_at_date")
+            is_exp_sync_rc = bool(mat_dt_str and len(mat_dt_str) >= 10 and mat_dt_str[:10] < today_str)
+            if rc_v2["rc_status"] in ("expired", "unsubscribed") or (float(rc_v2.get("gross_usd") or 0.0) <= 0 and not auto_renew and is_exp_sync_rc):
                 st_val = "cancelled"
             elif float(rc_v2.get("gross_usd") or 0.0) > 0:
                 st_val = "paid_active"
@@ -11023,7 +11182,7 @@ def sync_client_subscriber_ledger(
     verified_dev_uid = ((payload.device_uid or "").strip()[:128] or None) if (verified_gp_token or verified_rc_v2 or is_admin_authed) else None
 
     existing = db.query(SubscriberLedger).filter(SubscriberLedger.subscriber_id == clean_sid).first()
-    if not existing and (verified_gp_token or verified_rc_v2) and raw_rc_uid:
+    if not existing and (verified_gp_token or verified_rc_v2 or is_admin_authed) and raw_rc_uid:
         stripped_rc_uid = raw_rc_uid.lstrip("$")[:128]
         from sqlalchemy import or_ as sa_or
         shadow_clauses = [
@@ -11042,15 +11201,25 @@ def sync_client_subscriber_ledger(
             .first()
         )
         if existing_by_rc is not None:
+            existing_sid_str = str(existing_by_rc.subscriber_id or "").strip()
             is_existing_official_apple = bool(
-                plat == "ios" and str(existing_by_rc.subscriber_id or "").strip().isdigit()
+                plat == "ios" and existing_sid_str.isdigit()
             )
-            if (clean_sid.startswith("GPA.") or not existing_by_rc.subscriber_id.startswith("GPA.")) and not (
-                is_existing_official_apple and clean_sid.startswith("RC_T0_")
+            is_clean_anon = clean_sid.upper().startswith("RCANONYMOUSID")
+            is_existing_rc_t0_and_non_official = bool(
+                existing_sid_str.startswith("RC_T0_")
+                and not clean_sid.startswith("GPA.")
+                and not clean_sid.isdigit()
+            )
+            if (
+                (clean_sid.startswith("GPA.") or not existing_sid_str.startswith("GPA."))
+                and not (is_existing_official_apple and clean_sid.startswith("RC_T0_"))
+                and not is_clean_anon
+                and not is_existing_rc_t0_and_non_official
             ):
                 existing_by_rc.subscriber_id = clean_sid
             else:
-                clean_sid = existing_by_rc.subscriber_id
+                clean_sid = existing_sid_str
             existing = existing_by_rc
 
     if existing and not is_admin_authed and not verified_gp_token and not verified_rc_v2:
@@ -11074,6 +11243,14 @@ def sync_client_subscriber_ledger(
     if start_dt_str and len(start_dt_str) == 10 and start_dt_str < "2026-11-20":
         norm_ab_trigger = None
 
+    resolved_sync_cancelled_dt: Optional[str] = None
+    if st_val == "cancelled" or not auto_renew:
+        resolved_sync_cancelled_dt = (
+            sync_rc_cancelled_dt
+            or (existing.cancelled_date if existing else None)
+            or today_str
+        )
+
     if existing:
         existing.platform = plat
         existing.product_id = prod_id
@@ -11083,6 +11260,10 @@ def sync_client_subscriber_ledger(
         existing.offer_code_name = offer_code_nm
         existing.maturity_or_renewal_date = mat_dt_str
         existing.auto_renew_enabled = auto_renew
+        if st_val != "cancelled" and auto_renew:
+            existing.cancelled_date = None
+        elif resolved_sync_cancelled_dt:
+            existing.cancelled_date = resolved_sync_cancelled_dt
         if (verified_rc_v2 or verified_gp_token) and raw_rc_uid:
             existing.rc_app_user_id = raw_rc_uid
         if verified_dev_uid:
@@ -11125,6 +11306,7 @@ def sync_client_subscriber_ledger(
                 started_date=start_dt_str,
                 converted_or_renewed_date=(payload.converted_or_renewed_date or rc_conv_dt_str or start_dt_str) if st_val == "paid_active" else None,
                 maturity_or_renewal_date=mat_dt_str,
+                cancelled_date=resolved_sync_cancelled_dt,
                 auto_renew_enabled=auto_renew,
                 customer_price_try=c_gross,
                 developer_proceeds_try=c_net,
@@ -11134,6 +11316,40 @@ def sync_client_subscriber_ledger(
                 device_type=dev_clean,
             )
         )
+
+    # RC_T0 / Aile VIP eşleşme köprüsü: device_uid doğrulandığında boş device_uid'li satırları ve FamilyGroup bayrağını bağla
+    if (verified_gp_token or verified_rc_v2 or is_admin_authed) and verified_dev_uid and st_val in ("paid_active", "intro_free_trial", "offer_code_trial"):
+        try:
+            if raw_rc_uid:
+                unlinked_rows = (
+                    db.query(SubscriberLedger)
+                    .filter(
+                        SubscriberLedger.rc_app_user_id == raw_rc_uid,
+                        or_(SubscriberLedger.device_uid.is_(None), SubscriberLedger.device_uid == ""),
+                    )
+                    .all()
+                )
+                for ul_r in unlinked_rows:
+                    ul_r.device_uid = verified_dev_uid
+            matched_fams_by_dev = (
+                db.query(FamilyGroup)
+                .outerjoin(Baby, Baby.family_id == FamilyGroup.id)
+                .outerjoin(FamilyMember, FamilyMember.family_id == FamilyGroup.id)
+                .filter(
+                    or_(
+                        Baby.device_uid == verified_dev_uid,
+                        FamilyMember.device_uid == verified_dev_uid,
+                    )
+                )
+                .all()
+            )
+            for mf_fam in matched_fams_by_dev:
+                mf_fam.vip_active = True
+                if not mf_fam.vip_subscriber_id or mf_fam.vip_subscriber_id.startswith(("DEV_", "RC_T0_")):
+                    mf_fam.vip_subscriber_id = clean_sid[:128]
+                mf_fam.vip_plan = prod_id[:64]
+        except Exception:
+            pass
 
     if plat == "ios" and not auto_renew and (verified_rc_v2 or is_admin_authed):
         wnr_sync_key = f"{clean_sid}:will_not_renew"[:128]
@@ -12586,7 +12802,7 @@ def export_subscriber_ledger_csv(
     writer.writerow([
         "Sıra", "Subscriber ID", "Platform", "Ürün Kodu", "Paket Başlığı",
         "Durum", "Teklif Türü", "Teklif / Promosyon Kodu", "Başlangıç Tarihi",
-        "Dönüşüm / Son İşlem", "Vade / Yenilenme", "Oto-Yenileme",
+        "Dönüşüm / Son İşlem", "Vade / Yenilenme", "Oto-Yenileme", "İptal Tarihi",
         "Tahsil Edilen Brüt (TRY)", "Tahsil Edilen Net (TRY)",
         "Sonraki Dönem Brüt (TRY)", "Sonraki Dönem Net (TRY)", "Ülke", "Cihaz"
     ])
@@ -12604,6 +12820,7 @@ def export_subscriber_ledger_csv(
             sanitize_csv_cell(r.get("converted_or_renewed_date", "")),
             sanitize_csv_cell(r.get("maturity_or_renewal_date", "")),
             "ACIK" if r.get("auto_renew_enabled") else "IPTAL",
+            sanitize_csv_cell(r.get("cancelled_date_tr") or r.get("cancelled_date") or "—"),
             sanitize_csv_cell(f"{float(r.get('customer_price_try') or 0.0):.2f}"),
             sanitize_csv_cell(f"{float(r.get('developer_proceeds_try') or 0.0):.2f}"),
             sanitize_csv_cell(f"{float(r.get('expected_next_price_try') or 0.0):.2f}"),
@@ -12702,6 +12919,7 @@ def export_baby_family_directory_csv(
     x_admin_pin: Optional[str] = Header(None),
     period: str = Query("all"),
     status_filter: str = Query("all", alias="status"),
+    renewal: str = Query("all"),
     family_type: str = Query("all"),
     age_bucket: str = Query("all"),
     db: Session = Depends(get_db),
@@ -12716,13 +12934,17 @@ def export_baby_family_directory_csv(
     raw_rows = bfd.get("items") or []
 
     st_f = (status_filter or "all").strip().lower()
+    ren_f = (renewal or "all").strip().lower()
     ft_f = (family_type or "all").strip().lower()
     ab_f = (age_bucket or "all").strip()
 
     rows: List[Dict[str, Any]] = []
     for r in raw_rows:
         acc_st = str(r.get("account_status") or "passive_unpaid")
+        ren_st = str(r.get("renewal_status") or "none")
         if st_f == "active" and acc_st != "active":
+            continue
+        if st_f == "renewal_cancelled" and not (acc_st == "active" and ren_st == "passive"):
             continue
         if st_f == "passive" and acc_st == "active":
             continue
@@ -12734,6 +12956,8 @@ def export_baby_family_directory_csv(
             d_rem = r.get("days_until_purge")
             if acc_st == "active" or d_rem is None or int(d_rem) > 7:
                 continue
+        if ren_f in ("active", "passive", "none") and ren_st != ren_f:
+            continue
         if ft_f == "multi" and not r.get("is_multi_member"):
             continue
         if ft_f == "single" and r.get("is_multi_member"):
@@ -12750,7 +12974,8 @@ def export_baby_family_directory_csv(
     writer = csv.writer(output, delimiter=";", quoting=csv.QUOTE_MINIMAL)
     writer.writerow([
         "Sıra", "Bebek ID", "Bebek Adı", "Doğum Tarihi", "Yaş (Ay / Hafta)", "Yaş Grubu", "Cinsiyet",
-        "Hesap Durumu (Aktif / Pasif)", "Durum Detayı & Vade", "Silinmeye Kalan Gün (30G Kuralı)", "Otomatik Silinme Tarihi",
+        "Hesap Durumu (Aktif / Pasif)", "Durum Detayı & Vade", "Yenileme Durumu", "Vade Tarihi", "İptal Tarihi",
+        "Silinmeye Kalan Gün (30G Kuralı)", "Otomatik Silinme Tarihi",
         "Aile Kodu", "VIP Paketi", "Koltuk Doluluğu",
         "Ana Kullanıcı (1. Üye) Adı", "Ana Kullanıcı Rolü", "Ana Kullanıcı Cihaz", "Ana Kullanıcı Son Görülme",
         "1. Ek Kullanıcı (2. Üye) Durumu", "1. Ek Kullanıcı Adı", "1. Ek Kullanıcı Rolü", "1. Ek Kullanıcı Cihaz", "1. Ek Kullanıcı Son Görülme",
@@ -12763,6 +12988,8 @@ def export_baby_family_directory_csv(
         e2_u = r.get("extra_user_2") or {}
         d_rem = r.get("days_until_purge")
         d_rem_str = f"{int(d_rem)} Gün" if d_rem is not None else "Aktif (Silinmez)"
+        ren_st_val = str(r.get("renewal_status") or "none")
+        ren_csv_lbl = "Aktif" if ren_st_val == "active" else ("Pasif" if ren_st_val == "passive" else "—")
         writer.writerow([
             sanitize_csv_cell(idx),
             sanitize_csv_cell(r.get("baby_id", 0)),
@@ -12773,6 +13000,9 @@ def export_baby_family_directory_csv(
             sanitize_csv_cell(r.get("gender_label", "")),
             sanitize_csv_cell(r.get("account_status_label", "")),
             sanitize_csv_cell(r.get("account_reason_label", "")),
+            sanitize_csv_cell(ren_csv_lbl),
+            sanitize_csv_cell(r.get("maturity_date_tr") or "—"),
+            sanitize_csv_cell(r.get("cancelled_date_tr") or "—"),
             sanitize_csv_cell(d_rem_str),
             sanitize_csv_cell(r.get("purge_deadline_str", "—")),
             sanitize_csv_cell(r.get("invite_code", "—")),
@@ -13428,6 +13658,7 @@ def analytics_dashboard_page(
     bfd_tot_extra_cnt = int(bfd_obj.get("total_extra_users_count", bfd_slot1_cnt + bfd_slot2_cnt) or 0)
     bfd_tot_members_cnt = int(bfd_obj.get("total_connected_members_count", 0) or 0)
     bfd_act_acc_cnt = int(bfd_obj.get("active_accounts_count", 0) or 0)
+    bfd_act_ren_cancelled_cnt = int(bfd_obj.get("active_renewal_cancelled_count", 0) or 0)
     bfd_pas_acc_cnt = int(bfd_obj.get("passive_accounts_count", 0) or 0)
     bfd_pas_exp_cnt = int(bfd_obj.get("passive_expired_count", 0) or 0)
     bfd_pas_unp_cnt = int(bfd_obj.get("passive_unpaid_count", 0) or 0)
@@ -13467,9 +13698,38 @@ def analytics_dashboard_page(
         b_reason_safe = html.escape(str(b_row.get("account_reason_label") or ""))
         b_vip_plan_safe = html.escape(str(b_row.get("vip_plan_label") or "Ücretsiz"))
 
-        # Sütun 6: Hesap Durumu (Tek Sütunda Yalnızca Aktif / Pasif)
-        # Sütun 7: Paket & Pasiflik Nedeni (Yıllık VIP / Aboneliği Biten / Ödeme Yapmayan)
-        # Sütun 8: 30G Kalan Süre (Koruma Altında veya ⏳ X Gün)
+        # Sütun 6: Hesap Durumu (Tek Sütunda Yalnızca 🟢 Aktif / 🔴 Pasif)
+        # Sütun 7: Paket & Pasiflik Nedeni (VIP / Aboneliği Biten / Paywall Öncesi)
+        # Sütun 8: Yenileme (🟢 Aktif / 🔴 Pasif / —)
+        # Sütun 9: Vade Tarihi (GG.AA.YYYY / —)
+        # Sütun 10: İptal Tarihi (GG.AA.YYYY / —)
+        # Sütun 11: 30G Kalan Süre (Koruma Altında veya X Gün)
+        b_ren_st = str(b_row.get("renewal_status") or ("active" if b_acc_status == "active" else ("passive" if b_acc_status == "passive_expired" else "none")))
+        if b_ren_st == "active":
+            b_ren_rank = 1
+            b_renewal_badge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;">🟢 Aktif</span>'
+        elif b_ren_st == "passive":
+            b_ren_rank = 2
+            b_renewal_badge = '<span class="badge" style="background:rgba(239,68,68,0.14); color:#DC2626; font-weight:800;">🔴 Pasif</span>'
+        else:
+            b_ren_rank = 3
+            b_renewal_badge = '<span style="color:var(--text-muted); font-weight:600;">—</span>'
+
+        b_mat_tr_safe = html.escape(str(b_row.get("maturity_date_tr") or "—"))
+        b_mat_ep = float(b_row.get("maturity_epoch") or 0.0)
+        b_can_tr_safe = html.escape(str(b_row.get("cancelled_date_tr") or "—"))
+        b_can_ep = float(b_row.get("cancelled_epoch") or 0.0)
+        b_mat_cell = (
+            f'<span style="color:var(--text-primary); font-weight:700;">{b_mat_tr_safe}</span>'
+            if b_mat_tr_safe != "—"
+            else '<span style="color:var(--text-muted);">—</span>'
+        )
+        b_can_cell = (
+            f'<span style="color:#DC2626; font-weight:700;">{b_can_tr_safe}</span>'
+            if b_can_tr_safe != "—"
+            else '<span style="color:var(--text-muted);">—</span>'
+        )
+
         if b_acc_status == "active":
             b_status_rank = 1
             b_status_badge = f'<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;" title="{b_reason_safe}">🟢 Aktif</span>'
@@ -13483,7 +13743,7 @@ def analytics_dashboard_page(
         else:
             b_status_rank = 3
             b_status_badge = f'<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;" title="{b_reason_safe}">🔴 Pasif</span>'
-            b_plan_cell = f'<span style="color:#D97706; font-weight:700;" title="{b_reason_safe}">⚪ Ödeme Yapmayan</span>'
+            b_plan_cell = f'<span style="color:#D97706; font-weight:700;" title="{b_reason_safe}">⚪ Paywall Öncesi (Abonelik Başlatmadı)</span>'
             b_retention_cell = f'<span style="color:#D97706; font-weight:700;" title="Silinme Tarihi: {b_purge_date_safe}">{b_days_rem_int} Gün ({b_purge_date_safe})</span>'
 
         p_u = b_row.get("primary_user") or {}
@@ -13546,6 +13806,12 @@ def analytics_dashboard_page(
             data-account-status="{html.escape(b_acc_status)}"
             data-is-active="{b_is_active_num}"
             data-status-rank="{b_status_rank}"
+            data-renewal-status="{html.escape(b_ren_st)}"
+            data-renewal-rank="{b_ren_rank}"
+            data-maturity-date="{b_mat_tr_safe}"
+            data-maturity-epoch="{b_mat_ep}"
+            data-cancelled-date="{b_can_tr_safe}"
+            data-cancelled-epoch="{b_can_ep}"
             data-days-until-purge="{b_days_rem_int}"
             data-invite-code="{b_code_safe}"
             data-primary-user="{p_name_safe}"
@@ -13572,6 +13838,9 @@ def analytics_dashboard_page(
           <td>{b_gender_safe}</td>
           <td>{b_status_badge}</td>
           <td>{b_plan_cell}</td>
+          <td>{b_renewal_badge}</td>
+          <td style="font-variant-numeric:tabular-nums;">{b_mat_cell}</td>
+          <td style="font-variant-numeric:tabular-nums;">{b_can_cell}</td>
           <td style="font-variant-numeric:tabular-nums;">{b_retention_cell}</td>
           <td>{b_code_cell}</td>
           <td>{p_cell}</td>
@@ -13588,7 +13857,7 @@ def analytics_dashboard_page(
     if not baby_directory_rows_html:
         baby_directory_rows_html = """
         <tr id="babyDirectoryEmptyRow">
-          <td colspan="17" style="text-align:center; color:var(--text-muted); padding:20px;">
+          <td colspan="20" style="text-align:center; color:var(--text-muted); padding:20px;">
             Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.
           </td>
         </tr>
@@ -13883,6 +14152,12 @@ def analytics_dashboard_page(
         """
         sl_plat = str(sl.get("platform") or "ios").lower()
         plat_icon = "🤖" if sl_plat == "android" else "🍏"
+        sl_can_disp = html.escape(str(sl.get("cancelled_date_tr") or "—"))
+        sl_can_cell = (
+            f'<span style="color:#DC2626; font-weight:700;">{sl_can_disp}</span>'
+            if sl_can_disp != "—"
+            else '<span style="color:var(--text-muted);">—</span>'
+        )
         ledger_rows_html += f"""
         <tr data-platform="{html.escape(sl_plat)}">
           <td style="color:var(--text-muted); font-weight:700;">{idx_sub}</td>
@@ -13893,6 +14168,7 @@ def analytics_dashboard_page(
           <td style="font-variant-numeric:tabular-nums;">{html.escape(str(sl['converted_or_renewed_date']))}</td>
           <td style="color:#D97706; font-weight:700; font-variant-numeric:tabular-nums;">{html.escape(str(sl['maturity_or_renewal_date']))}</td>
           <td>{ar_badge}</td>
+          <td style="font-variant-numeric:tabular-nums;">{sl_can_cell}</td>
           <td style="font-variant-numeric:tabular-nums;">{paid_str}</td>
           <td style="color:var(--text-secondary); font-variant-numeric:tabular-nums;">{next_str}</td>
           <td>{html.escape(str(sl['country']))} • {html.escape(str(sl['device_type']))}</td>
@@ -17617,6 +17893,7 @@ def analytics_dashboard_page(
                     <th>Son İşlem</th>
                     <th>Yenilenme / Vade</th>
                     <th>Oto-Yenileme</th>
+                    <th>🚫 İptal Tarihi</th>
                     <th>Tahsil Edilen (Brüt / Net)</th>
                     <th>Sonraki Dönem</th>
                     <th>Ülke / Cihaz</th>
@@ -18081,12 +18358,13 @@ def analytics_dashboard_page(
               <div class="card-label">🛡️ HESAP DURUMU (AKTİF vs PASİF • 30G KURALI)</div>
               <div class="big-num" style="color:#D97706;" id="bfdKpiAccountStatus">🟢 {bfd_act_acc_cnt} Aktif / 🔴 {bfd_pas_acc_cnt} Pasif</div>
               <div class="kpi-micro-meta">
+                <span class="kpi-micro-chip" id="bfdKpiActiveRenCancelledChip">🔄 Aktif • Yenileme İptal: {bfd_act_ren_cancelled_cnt}</span>
                 <span class="kpi-micro-chip" id="bfdKpiExpiredChip">⏳ Aboneliği Biten: {bfd_pas_exp_cnt}</span>
-                <span class="kpi-micro-chip" id="bfdKpiUnpaidChip">⚪ Ödeme Yapmayan: {bfd_pas_unp_cnt}</span>
+                <span class="kpi-micro-chip" id="bfdKpiUnpaidChip">⚪ Paywall Öncesi (Abonelik Başlatmadı): {bfd_pas_unp_cnt}</span>
                 <span class="kpi-micro-chip" id="bfdKpiPurged30dChip">🗑️ 30G Dolup Silinen: {bfd_purged_30d_cnt}</span>
               </div>
               <div class="card-desc">
-                Ücretsiz sürüm olmadığı için ödeme yapmayanlar (<strong>{bfd_pas_unp_cnt}</strong>) ve aboneliği bitenler (<strong>{bfd_pas_exp_cnt}</strong>) pasiftir; <strong>30 gün sonunda otomatik silinir</strong>.
+                Oto-yenilemeyi iptal edip vadesi henüz dolmayanlar (<strong>{bfd_act_ren_cancelled_cnt}</strong>) vade sonuna kadar <strong>🟢 Aktif</strong> kalır. Aboneliği başlatmayanlar (Paywall Öncesi: <strong>{bfd_pas_unp_cnt}</strong>) ve vadesi bitenler (<strong>{bfd_pas_exp_cnt}</strong>) pasiftir; <strong>30 gün sonunda otomatik silinir</strong>.
               </div>
             </div>
           </div>
@@ -18107,13 +18385,14 @@ def analytics_dashboard_page(
               </div>
             </div>
 
-            <!-- 1. SATIR: HESAP DURUMU HIZLI FİLTRE HAPLARI (AKTİF / TÜM PASİFLER / ABONELİĞİ BİTEN / ÖDEME YAPMAYAN / SON 7 GÜNÜ KALAN) -->
+            <!-- 1. SATIR: HESAP DURUMU HIZLI FİLTRE HAPLARI (AKTİF / YENİLEME İPTAL / TÜM PASİFLER / ABONELİĞİ BİTEN / PAYWALL ÖNCESİ / SON 7 GÜNÜ KALAN) -->
             <div class="subcat-bar" id="babyDirectoryFilterBar" style="margin-bottom:8px;">
               <button type="button" class="subcat-pill active" id="bfdFilterBtn_all" onclick="setBabyDirectoryFilter('all')">🌐 Tümü ({bfd_tot_rows})</button>
               <button type="button" class="subcat-pill" id="bfdFilterBtn_active" onclick="setBabyDirectoryFilter('active')">🟢 Aktif Hesaplar ({bfd_act_acc_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_renewal_cancelled" onclick="setBabyDirectoryFilter('renewal_cancelled')">🔄 Aktif • Yenileme Pasif ({bfd_act_ren_cancelled_cnt})</button>
               <button type="button" class="subcat-pill" id="bfdFilterBtn_passive" onclick="setBabyDirectoryFilter('passive')">🔴 Tüm Pasif Hesaplar ({bfd_pas_acc_cnt})</button>
-              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive_expired" onclick="setBabyDirectoryFilter('passive_expired')">⏳ Pasif: Aboneliği Biten / İptal ({bfd_pas_exp_cnt})</button>
-              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive_unpaid" onclick="setBabyDirectoryFilter('passive_unpaid')">⚪ Pasif: Ödeme Yapmayan ({bfd_pas_unp_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive_expired" onclick="setBabyDirectoryFilter('passive_expired')">⏳ Pasif: Aboneliği Biten ({bfd_pas_exp_cnt})</button>
+              <button type="button" class="subcat-pill" id="bfdFilterBtn_passive_unpaid" onclick="setBabyDirectoryFilter('passive_unpaid')">⚪ Pasif: Paywall Öncesi ({bfd_pas_unp_cnt})</button>
               <button type="button" class="subcat-pill" id="bfdFilterBtn_expiring_7d" onclick="setBabyDirectoryFilter('expiring_7d')">⚠️ Silinmeye ≤7 Gün Kalan ({bfd_exp_7d_cnt})</button>
             </div>
 
@@ -18164,6 +18443,9 @@ def analytics_dashboard_page(
                     <th onclick="toggleBfdColumnSort('data-gender', 'text')" title="Cinsiyete göre sırala">🚼 Cinsiyet <span class="bfd-sort-arrow" id="bfdSortArrow_data-gender"></span></th>
                     <th onclick="toggleBfdColumnSort('data-is-active', 'num')" title="Aktif / Pasif durumuna göre sırala">🛡️ Aktif / Pasif <span class="bfd-sort-arrow" id="bfdSortArrow_data-is-active"></span></th>
                     <th onclick="toggleBfdColumnSort('data-status-rank', 'num')" title="Abonelik paketine veya pasiflik nedenine göre sırala">👑 Paket / Neden <span class="bfd-sort-arrow" id="bfdSortArrow_data-status-rank"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-renewal-rank', 'num')" title="Otomatik yenileme durumuna göre sırala">🔄 Yenileme <span class="bfd-sort-arrow" id="bfdSortArrow_data-renewal-rank"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-maturity-epoch', 'num')" title="Vade / yenilenme tarihine göre sırala">📆 Vade Tarihi <span class="bfd-sort-arrow" id="bfdSortArrow_data-maturity-epoch"></span></th>
+                    <th onclick="toggleBfdColumnSort('data-cancelled-epoch', 'num')" title="İptal tarihine göre sırala">🚫 İptal Tarihi <span class="bfd-sort-arrow" id="bfdSortArrow_data-cancelled-epoch"></span></th>
                     <th onclick="toggleBfdColumnSort('data-days-until-purge', 'num')" title="30 günlük silinmeye kalan süreye göre sırala">⏳ 30G Kalan Süre <span class="bfd-sort-arrow" id="bfdSortArrow_data-days-until-purge"></span></th>
                     <th onclick="toggleBfdColumnSort('data-invite-code', 'text')" title="Aile davet koduna göre sırala">🔑 Aile Kodu <span class="bfd-sort-arrow" id="bfdSortArrow_data-invite-code"></span></th>
                     <th onclick="toggleBfdColumnSort('data-primary-user', 'text')" title="Ana kullanıcı (Anne) adına göre sırala">👩‍🍼 Ana Kullanıcı (Anne) <span class="bfd-sort-arrow" id="bfdSortArrow_data-primary-user"></span></th>
@@ -18209,9 +18491,19 @@ def analytics_dashboard_page(
                         <option value="all">Tümü</option>
                         <option value="active">👑 VIP Paket</option>
                         <option value="passive_expired">⏳ Aboneliği Biten</option>
-                        <option value="passive_unpaid">⚪ Ödeme Yapmayan</option>
+                        <option value="passive_unpaid">⚪ Paywall Öncesi</option>
                       </select>
                     </th>
+                    <th>
+                      <select id="bfdColFilter_renewal" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
+                        <option value="all">Tümü</option>
+                        <option value="active">🟢 Aktif</option>
+                        <option value="passive">🔴 Pasif</option>
+                        <option value="none">—</option>
+                      </select>
+                    </th>
+                    <th><input type="search" id="bfdColFilter_maturityDate" class="bfd-col-filter" placeholder="GG.AA.YYYY" oninput="filterBabyFamilyDirectory()" /></th>
+                    <th><input type="search" id="bfdColFilter_cancelledDate" class="bfd-col-filter" placeholder="GG.AA.YYYY" oninput="filterBabyFamilyDirectory()" /></th>
                     <th>
                       <select id="bfdColFilter_retention" class="bfd-col-filter" onchange="filterBabyFamilyDirectory()">
                         <option value="all">Tümü</option>
@@ -18499,7 +18791,7 @@ def analytics_dashboard_page(
         }}
 
         function setBabyDirectoryFilter(filterKey) {{
-          var allowed = ['all', 'active', 'passive', 'passive_expired', 'passive_unpaid', 'expiring_7d'];
+          var allowed = ['all', 'active', 'renewal_cancelled', 'passive', 'passive_expired', 'passive_unpaid', 'expiring_7d'];
           if (allowed.indexOf(filterKey) === -1) filterKey = 'all';
           currentBabyDirectoryFilter = filterKey;
           for (var i = 0; i < allowed.length; i++) {{
@@ -18511,7 +18803,7 @@ def analytics_dashboard_page(
           }}
           var colSt = document.getElementById('bfdColFilter_accountStatus');
           if (colSt) {{
-            if (filterKey === 'active') colSt.value = 'active';
+            if (filterKey === 'active' || filterKey === 'renewal_cancelled') colSt.value = 'active';
             else if (['passive', 'passive_expired', 'passive_unpaid', 'expiring_7d'].indexOf(filterKey) !== -1) colSt.value = 'passive';
             else colSt.value = 'all';
           }}
@@ -18520,9 +18812,15 @@ def analytics_dashboard_page(
             if (['all', 'active', 'passive_expired', 'passive_unpaid'].indexOf(filterKey) !== -1) colPr.value = filterKey;
             else colPr.value = 'all';
           }}
+          var colRen = document.getElementById('bfdColFilter_renewal');
+          if (colRen) {{
+            if (filterKey === 'renewal_cancelled') colRen.value = 'passive';
+            else colRen.value = 'all';
+          }}
           var colRet = document.getElementById('bfdColFilter_retention');
-          if (colRet && filterKey === 'expiring_7d') {{
-            colRet.value = 'expiring_7d';
+          if (colRet) {{
+            if (filterKey === 'expiring_7d') colRet.value = 'expiring_7d';
+            else if (colRet.value === 'expiring_7d') colRet.value = 'all';
           }}
           filterBabyFamilyDirectory();
         }}
@@ -18540,7 +18838,7 @@ def analytics_dashboard_page(
           }} else {{
             currentBfdSortCol = colAttr;
             currentBfdSortType = colType || 'text';
-            currentBfdSortDir = (colType === 'num' && colAttr !== 'data-row-num' && colAttr !== 'data-age-days' && colAttr !== 'data-status-rank' && colAttr !== 'data-days-until-purge') ? 'desc' : 'asc';
+            currentBfdSortDir = (colType === 'num' && colAttr !== 'data-row-num' && colAttr !== 'data-age-days' && colAttr !== 'data-status-rank' && colAttr !== 'data-renewal-rank' && colAttr !== 'data-days-until-purge') ? 'desc' : 'asc';
           }}
           updateBfdSortArrowsUI();
           sortAndFilterBabyFamilyDirectory();
@@ -18578,12 +18876,12 @@ def analytics_dashboard_page(
           if (actSel) actSel.value = 'all';
           if (srtSel) srtSel.value = 'last_active';
 
-          var colTextIds = ['bfdColFilter_babyName', 'bfdColFilter_birthDate', 'bfdColFilter_inviteCode', 'bfdColFilter_primaryUser', 'bfdColFilter_createdAt', 'bfdColFilter_lastSeen'];
+          var colTextIds = ['bfdColFilter_babyName', 'bfdColFilter_birthDate', 'bfdColFilter_maturityDate', 'bfdColFilter_cancelledDate', 'bfdColFilter_inviteCode', 'bfdColFilter_primaryUser', 'bfdColFilter_createdAt', 'bfdColFilter_lastSeen'];
           for (var i = 0; i < colTextIds.length; i++) {{
             var elT = document.getElementById(colTextIds[i]);
             if (elT) elT.value = '';
           }}
-          var colSelIds = ['bfdColFilter_ageBucket', 'bfdColFilter_gender', 'bfdColFilter_accountStatus', 'bfdColFilter_planReason', 'bfdColFilter_retention', 'bfdColFilter_extra1', 'bfdColFilter_extra2', 'bfdColFilter_sleep', 'bfdColFilter_routine', 'bfdColFilter_platform'];
+          var colSelIds = ['bfdColFilter_ageBucket', 'bfdColFilter_gender', 'bfdColFilter_accountStatus', 'bfdColFilter_planReason', 'bfdColFilter_renewal', 'bfdColFilter_retention', 'bfdColFilter_extra1', 'bfdColFilter_extra2', 'bfdColFilter_sleep', 'bfdColFilter_routine', 'bfdColFilter_platform'];
           for (var j = 0; j < colSelIds.length; j++) {{
             var elS = document.getElementById(colSelIds[j]);
             if (elS) elS.value = 'all';
@@ -18647,6 +18945,12 @@ def analytics_dashboard_page(
           var cfAge = (cfAgeEl && cfAgeEl.value) ? cfAgeEl.value : 'all';
           var cfGenderEl = document.getElementById('bfdColFilter_gender');
           var cfGender = (cfGenderEl && cfGenderEl.value) ? cfGenderEl.value : 'all';
+          var cfRenEl = document.getElementById('bfdColFilter_renewal');
+          var cfRen = (cfRenEl && cfRenEl.value) ? cfRenEl.value : 'all';
+          var cfMatDateEl = document.getElementById('bfdColFilter_maturityDate');
+          var cfMatDate = (cfMatDateEl && cfMatDateEl.value ? cfMatDateEl.value : '').toLocaleLowerCase('tr-TR').trim();
+          var cfCanDateEl = document.getElementById('bfdColFilter_cancelledDate');
+          var cfCanDate = (cfCanDateEl && cfCanDateEl.value ? cfCanDateEl.value : '').toLocaleLowerCase('tr-TR').trim();
           var cfRetEl = document.getElementById('bfdColFilter_retention');
           var cfRet = (cfRetEl && cfRetEl.value) ? cfRetEl.value : 'all';
           var cfCodeEl = document.getElementById('bfdColFilter_inviteCode');
@@ -18682,14 +18986,20 @@ def analytics_dashboard_page(
             }}
 
             var accSt = r.getAttribute('data-account-status') || 'passive_unpaid';
+            var renStAttr = r.getAttribute('data-renewal-status') || 'none';
             var daysRem = Number(r.getAttribute('data-days-until-purge') || 999);
 
             var statusOk = true;
             if (currentBabyDirectoryFilter === 'active') statusOk = (accSt === 'active');
+            else if (currentBabyDirectoryFilter === 'renewal_cancelled') statusOk = (accSt === 'active' && renStAttr === 'passive');
             else if (currentBabyDirectoryFilter === 'passive') statusOk = (accSt !== 'active');
             else if (currentBabyDirectoryFilter === 'passive_expired') statusOk = (accSt === 'passive_expired');
             else if (currentBabyDirectoryFilter === 'passive_unpaid') statusOk = (accSt === 'passive_unpaid');
             else if (currentBabyDirectoryFilter === 'expiring_7d') statusOk = (accSt !== 'active' && daysRem <= 7);
+
+            var renOk = (cfRen === 'all' || renStAttr === cfRen);
+            var matDateOk = (!cfMatDate || (r.getAttribute('data-maturity-date') || '').toLocaleLowerCase('tr-TR').indexOf(cfMatDate) > -1);
+            var canDateOk = (!cfCanDate || (r.getAttribute('data-cancelled-date') || '').toLocaleLowerCase('tr-TR').indexOf(cfCanDate) > -1);
 
             var retOk = true;
             if (cfRet === 'vip') retOk = (accSt === 'active');
@@ -18727,7 +19037,7 @@ def analytics_dashboard_page(
             var txt = (r.textContent || '').toLocaleLowerCase('tr-TR');
             var lastOk = (!cfLast || txt.indexOf(cfLast) > -1);
             var queryOk = (!q || txt.indexOf(q) > -1);
-            var showRow = (platOk && statusOk && retOk && famOk && ex1Ok && ex2Ok && ageOk && genderOk && actOk && slpOk && rtnOk && nameOk && bdateOk && codeOk && primOk && createdOk && lastOk && queryOk);
+            var showRow = (platOk && statusOk && renOk && matDateOk && canDateOk && retOk && famOk && ex1Ok && ex2Ok && ageOk && genderOk && actOk && slpOk && rtnOk && nameOk && bdateOk && codeOk && primOk && createdOk && lastOk && queryOk);
             r.style.display = showRow ? '' : 'none';
             if (showRow) visCnt += 1;
           }}
@@ -18738,6 +19048,7 @@ def analytics_dashboard_page(
           var csvBtn = document.getElementById('btnExportUsersCsv');
           if (csvBtn) {{
             var qs = 'status=' + encodeURIComponent(currentBabyDirectoryFilter) +
+                     '&renewal=' + encodeURIComponent(cfRen) +
                      '&family_type=' + encodeURIComponent(famFilter) +
                      '&age_bucket=' + encodeURIComponent(effAgeFilter);
             csvBtn.setAttribute('href', '/api/v1/analytics/export-users.csv?' + qs);
@@ -18760,6 +19071,7 @@ def analytics_dashboard_page(
           var totExtra = Number(bfd.total_extra_users_count !== undefined ? bfd.total_extra_users_count : (slot1Cnt + slot2Cnt));
           var totMembers = Number(bfd.total_connected_members_count || 0);
           var actAccCnt = Number(bfd.active_accounts_count !== undefined ? bfd.active_accounts_count : (bfd.vip_babies_count || 0));
+          var actRenCancelledCnt = Number(bfd.active_renewal_cancelled_count || 0);
           var pasAccCnt = Number(bfd.passive_accounts_count || 0);
           var pasExpCnt = Number(bfd.passive_expired_count || 0);
           var pasUnpCnt = Number(bfd.passive_unpaid_count || 0);
@@ -18781,6 +19093,7 @@ def analytics_dashboard_page(
           var k3Single = document.getElementById('bfdKpiSingleFamiliesChip');
           var k3Code = document.getElementById('bfdKpiInviteCodesChip');
           var k4 = document.getElementById('bfdKpiAccountStatus');
+          var k4RenCan = document.getElementById('bfdKpiActiveRenCancelledChip');
           var k4Exp = document.getElementById('bfdKpiExpiredChip');
           var k4Unp = document.getElementById('bfdKpiUnpaidChip');
           var k4Pur = document.getElementById('bfdKpiPurged30dChip');
@@ -18798,28 +19111,31 @@ def analytics_dashboard_page(
           if (k3Single) k3Single.textContent = '👤 Tek Ebeveyn: ' + singleFamilies + ' Aile';
           if (k3Code) k3Code.textContent = '🔑 Kodlu: ' + codeCnt;
           if (k4) k4.textContent = '🟢 ' + actAccCnt + ' Aktif / 🔴 ' + pasAccCnt + ' Pasif';
+          if (k4RenCan) k4RenCan.textContent = '🔄 Aktif • Yenileme İptal: ' + actRenCancelledCnt;
           if (k4Exp) k4Exp.textContent = '⏳ Aboneliği Biten: ' + pasExpCnt;
-          if (k4Unp) k4Unp.textContent = '⚪ Ödeme Yapmayan: ' + pasUnpCnt;
+          if (k4Unp) k4Unp.textContent = '⚪ Paywall Öncesi (Abonelik Başlatmadı): ' + pasUnpCnt;
           if (k4Pur) k4Pur.textContent = '🗑️ 30G Dolup Silinen: ' + purged30dCnt;
           if (headSp) headSp.textContent = '👨‍👩‍👧 Bebek Bazlı Kullanıcılar & Aile Üyeleri Rehberi (' + totBabies + ' Bebek • ' + totMothers + ' Anne • ' + totFamilies + ' Aile)';
 
           var fBtnAll = document.getElementById('bfdFilterBtn_all');
           var fBtnAct = document.getElementById('bfdFilterBtn_active');
+          var fBtnRenCan = document.getElementById('bfdFilterBtn_renewal_cancelled');
           var fBtnPas = document.getElementById('bfdFilterBtn_passive');
           var fBtnExp = document.getElementById('bfdFilterBtn_passive_expired');
           var fBtnUnp = document.getElementById('bfdFilterBtn_passive_unpaid');
           var fBtn7d = document.getElementById('bfdFilterBtn_expiring_7d');
           if (fBtnAll) fBtnAll.textContent = '🌐 Tümü (' + totRows + ')';
           if (fBtnAct) fBtnAct.textContent = '🟢 Aktif Hesaplar (' + actAccCnt + ')';
+          if (fBtnRenCan) fBtnRenCan.textContent = '🔄 Aktif • Yenileme Pasif (' + actRenCancelledCnt + ')';
           if (fBtnPas) fBtnPas.textContent = '🔴 Tüm Pasif Hesaplar (' + pasAccCnt + ')';
-          if (fBtnExp) fBtnExp.textContent = '⏳ Pasif: Aboneliği Biten / İptal (' + pasExpCnt + ')';
-          if (fBtnUnp) fBtnUnp.textContent = '⚪ Pasif: Ödeme Yapmayan (' + pasUnpCnt + ')';
+          if (fBtnExp) fBtnExp.textContent = '⏳ Pasif: Aboneliği Biten (' + pasExpCnt + ')';
+          if (fBtnUnp) fBtnUnp.textContent = '⚪ Pasif: Paywall Öncesi (' + pasUnpCnt + ')';
           if (fBtn7d) fBtn7d.textContent = '⚠️ Silinmeye ≤7 Gün Kalan (' + exp7dCnt + ')';
 
           var tbody = document.getElementById('babyFamilyDirectoryTbody');
           if (!tbody || !Array.isArray(bfd.items)) return;
           if (bfd.items.length === 0) {{
-            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="17" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
+            tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="20" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
             var visBadge0 = document.getElementById('bfdVisibleCountBadge');
             if (visBadge0) visBadge0.textContent = 'Gösterilen: 0 / 0';
             return;
@@ -18843,6 +19159,28 @@ def analytics_dashboard_page(
             var reasonSafe = escapeHtmlJs(r.account_reason_label || '');
             var vipPlanSafe = escapeHtmlJs(r.vip_plan_label || 'Ücretsiz');
 
+            var renSt = String(r.renewal_status || (accSt === 'active' ? 'active' : (accSt === 'passive_expired' ? 'passive' : 'none')));
+            var renRank = 3;
+            var renewalBadge = '<span style="color:var(--text-muted); font-weight:600;">—</span>';
+            if (renSt === 'active') {{
+              renRank = 1;
+              renewalBadge = '<span class="badge" style="background:rgba(16,185,129,0.16); color:#059669; font-weight:800;">🟢 Aktif</span>';
+            }} else if (renSt === 'passive') {{
+              renRank = 2;
+              renewalBadge = '<span class="badge" style="background:rgba(239,68,68,0.14); color:#DC2626; font-weight:800;">🔴 Pasif</span>';
+            }}
+
+            var matTrSafe = escapeHtmlJs(r.maturity_date_tr || '—');
+            var matEp = Number(r.maturity_epoch || 0);
+            var canTrSafe = escapeHtmlJs(r.cancelled_date_tr || '—');
+            var canEp = Number(r.cancelled_epoch || 0);
+            var matCell = (matTrSafe !== '—')
+              ? ('<span style="color:var(--text-primary); font-weight:700;">' + matTrSafe + '</span>')
+              : '<span style="color:var(--text-muted);">—</span>';
+            var canCell = (canTrSafe !== '—')
+              ? ('<span style="color:#DC2626; font-weight:700;">' + canTrSafe + '</span>')
+              : '<span style="color:var(--text-muted);">—</span>';
+
             var statusRank = 3;
             var statusBadge = '';
             var planCell = '';
@@ -18860,7 +19198,7 @@ def analytics_dashboard_page(
             }} else {{
               statusRank = 3;
               statusBadge = '<span class="badge" style="background:rgba(217,119,6,0.15); color:#D97706; font-weight:800;" title="' + reasonSafe + '">🔴 Pasif</span>';
-              planCell = '<span style="color:#D97706; font-weight:700;" title="' + reasonSafe + '">⚪ Ödeme Yapmayan</span>';
+              planCell = '<span style="color:#D97706; font-weight:700;" title="' + reasonSafe + '">⚪ Paywall Öncesi (Abonelik Başlatmadı)</span>';
               retentionCell = '<span style="color:#D97706; font-weight:700;" title="Silinme Tarihi: ' + purgeDateSafe + '">' + daysRemInt + ' Gün (' + purgeDateSafe + ')</span>';
             }}
 
@@ -18912,6 +19250,12 @@ def analytics_dashboard_page(
               'data-account-status="' + escapeHtmlJs(accSt) + '" ' +
               'data-is-active="' + (isAccAct ? '1' : '0') + '" ' +
               'data-status-rank="' + statusRank + '" ' +
+              'data-renewal-status="' + escapeHtmlJs(renSt) + '" ' +
+              'data-renewal-rank="' + renRank + '" ' +
+              'data-maturity-date="' + matTrSafe + '" ' +
+              'data-maturity-epoch="' + matEp + '" ' +
+              'data-cancelled-date="' + canTrSafe + '" ' +
+              'data-cancelled-epoch="' + canEp + '" ' +
               'data-days-until-purge="' + daysRemInt + '" ' +
               'data-invite-code="' + bCodeSafe + '" ' +
               'data-primary-user="' + pNameSafe + '" ' +
@@ -18938,6 +19282,9 @@ def analytics_dashboard_page(
               '<td>' + bGenderSafe + '</td>' +
               '<td>' + statusBadge + '</td>' +
               '<td>' + planCell + '</td>' +
+              '<td>' + renewalBadge + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums;">' + matCell + '</td>' +
+              '<td style="font-variant-numeric:tabular-nums;">' + canCell + '</td>' +
               '<td style="font-variant-numeric:tabular-nums;">' + retentionCell + '</td>' +
               '<td>' + codeCell + '</td>' +
               '<td>' + pCell + '</td>' +

@@ -2309,16 +2309,22 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdFamilyTypeSelect"' in dash_html
     assert 'id="bfdAgeBucketSelect"' in dash_html
     assert 'id="bfdSortSelect"' in dash_html
-    # v4.58.23: 17 atomik tekil sütun başlığı (16. sütun: 📅 Kayıt Tarihi, 17. sütun: 🕒 Son Görülme), sıralama (toggleBfdColumnSort) ve sütun altı filtre kontrolleri
+    # 20 atomik tekil sütun başlığı (Yenileme, Vade Tarihi, İptal Tarihi dahil), sıralama ve sütun altı filtre kontrolleri
     assert "toggleBfdColumnSort('data-baby-name', 'text')" in dash_html
     assert "toggleBfdColumnSort('data-birth-sort', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-is-active', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-status-rank', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-renewal-rank', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-maturity-epoch', 'num')" in dash_html
+    assert "toggleBfdColumnSort('data-cancelled-epoch', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-days-until-purge', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-platform', 'text')" in dash_html
     assert "toggleBfdColumnSort('data-created-epoch', 'num')" in dash_html
     assert "toggleBfdColumnSort('data-last-epoch', 'num')" in dash_html
     assert "📅 Kayıt Tarihi" in dash_html
+    assert "🔄 Yenileme" in dash_html
+    assert "📆 Vade Tarihi" in dash_html
+    assert "🚫 İptal Tarihi" in dash_html
     assert 'id="bfdSortArrow_data-created-epoch"' in dash_html
     assert 'id="bfdColFilter_babyName"' in dash_html
     assert 'id="bfdColFilter_birthDate"' in dash_html
@@ -2326,6 +2332,9 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdColFilter_gender"' in dash_html
     assert 'id="bfdColFilter_accountStatus"' in dash_html
     assert 'id="bfdColFilter_planReason"' in dash_html
+    assert 'id="bfdColFilter_renewal"' in dash_html
+    assert 'id="bfdColFilter_maturityDate"' in dash_html
+    assert 'id="bfdColFilter_cancelledDate"' in dash_html
     assert 'id="bfdColFilter_retention"' in dash_html
     assert 'id="bfdColFilter_inviteCode"' in dash_html
     assert 'id="bfdColFilter_primaryUser"' in dash_html
@@ -2337,17 +2346,20 @@ def test_baby_family_directory_active_passive_status_and_30d_auto_purge(client, 
     assert 'id="bfdColFilter_createdAt"' in dash_html
     assert 'id="bfdColFilter_lastSeen"' in dash_html
     assert 'data-created-date="' in dash_html
-    assert 'colspan="17"' in dash_html
+    assert 'data-renewal-status="' in dash_html
+    assert 'data-maturity-date="' in dash_html
+    assert 'data-cancelled-date="' in dash_html
+    assert 'colspan="20"' in dash_html
     import re
     bfd_sort_row_m = re.search(r'<tr class="bfd-th-sort-row">(.*?)</tr>', dash_html, re.S)
     assert bfd_sort_row_m is not None
-    assert bfd_sort_row_m.group(1).count("<th") == 17
+    assert bfd_sort_row_m.group(1).count("<th") == 20
     bfd_filter_row_m = re.search(r'<tr class="bfd-th-filter-row">(.*?)</tr>', dash_html, re.S)
     assert bfd_filter_row_m is not None
-    assert bfd_filter_row_m.group(1).count("<th") == 17
+    assert bfd_filter_row_m.group(1).count("<th") == 20
     bfd_body_row_m = re.search(r'<tr class="baby-directory-row"[^>]*>(.*?)</tr>', dash_html, re.S)
     assert bfd_body_row_m is not None
-    assert bfd_body_row_m.group(1).count("<td") == 17
+    assert bfd_body_row_m.group(1).count("<td") == 20
 
 
 def test_group_b_webhook_family_vip_and_cockpit_one_click_toggle(client, db_session):

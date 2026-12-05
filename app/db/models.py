@@ -461,6 +461,7 @@ class SubscriberLedger(Base):
     started_date = Column(String(16), index=True, nullable=False)  # 'YYYY-MM-DD'
     converted_or_renewed_date = Column(String(16), nullable=True)  # 'YYYY-MM-DD'
     maturity_or_renewal_date = Column(String(16), index=True, nullable=False)  # Tahsilat / Vade Günü 'YYYY-MM-DD'
+    cancelled_date = Column(String(16), index=True, nullable=True)  # İptal / Yenileme Kapatma Tarihi 'YYYY-MM-DD'
     auto_renew_enabled = Column(Boolean, default=True, nullable=False)
     customer_price_try = Column(Float, default=0.0, nullable=False)
     developer_proceeds_try = Column(Float, default=0.0, nullable=False)
