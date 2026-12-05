@@ -1999,7 +1999,7 @@ def sync_revenuecat_v2_production_bridge(
                 if wnr_end:
                     target_paid.maturity_or_renewal_date = wnr_end
                 target_paid.auto_renew_enabled = False
-                target_paid.cancelled_date = wnr.get("cancelled_at_date") or target_paid.cancelled_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                target_paid.cancelled_date = wnr.get("cancelled_at_date") or target_paid.cancelled_date
                 target_paid.expected_next_price_try = 0.0
                 target_paid.expected_next_proceeds_try = 0.0
                 wnr_ev_key = f"{target_paid.subscriber_id}:will_not_renew"[:128]
@@ -2076,7 +2076,7 @@ def sync_revenuecat_v2_production_bridge(
                 is_trial_expired_by_date = bool(t_end and len(t_end) >= 10 and t_end[:10] < today_utc_tr)
                 target_trial.status = "cancelled" if is_trial_expired_by_date else "intro_free_trial"
                 target_trial.auto_renew_enabled = False
-                target_trial.cancelled_date = t_wnr.get("cancelled_at_date") or target_trial.cancelled_date or today_utc_tr
+                target_trial.cancelled_date = t_wnr.get("cancelled_at_date") or target_trial.cancelled_date
                 target_trial.expected_next_price_try = 0.0
                 target_trial.expected_next_proceeds_try = 0.0
                 t_wnr_ev_key = f"{target_trial.subscriber_id}:will_not_renew"[:128]
@@ -5168,14 +5168,13 @@ def _format_iso_to_tr_date(raw_date_str: Optional[str]) -> Tuple[str, float]:
 
 
 def _build_cancel_date_by_sid(db: Session) -> Dict[str, str]:
-    """SubscriptionLifecycleEvent kayıtlarından subscriber_id bazlı en güncel iptal / yenileme kapatma tarihini çıkarır."""
+    """SubscriptionLifecycleEvent kayıtlarından yalnızca gerçek iptal/iade (:cancelled / :refund) olaylarının tarihini çıkarır; :will_not_renew başlangıç/dönüşüm tarihleri sızdırılmaz."""
     cancel_map: Dict[str, str] = {}
     try:
         ev_rows = (
             db.query(SubscriptionLifecycleEvent.event_type, SubscriptionLifecycleEvent.event_date)
             .filter(
                 or_(
-                    SubscriptionLifecycleEvent.event_type.like("%:will_not_renew"),
                     SubscriptionLifecycleEvent.event_type.like("%:refund"),
                     SubscriptionLifecycleEvent.event_type.like("%:cancelled"),
                 )
@@ -11248,7 +11247,6 @@ def sync_client_subscriber_ledger(
         resolved_sync_cancelled_dt = (
             sync_rc_cancelled_dt
             or (existing.cancelled_date if existing else None)
-            or today_str
         )
 
     if existing:

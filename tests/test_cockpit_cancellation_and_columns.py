@@ -64,9 +64,18 @@ def test_cancelled_date_column_migration_and_real_lifecycle_resolution(db_sessio
         SubscriptionLifecycleEvent(
             event_date="2026-06-10",
             platform="ios",
-            event_type="SUB_CAN_KNOWN:will_not_renew",
+            event_type="SUB_CAN_KNOWN:cancelled",
             product_id="misil_monthly",
             plan_label="Mışıl Baby Aylık VIP",
+        )
+    )
+    db_session.add(
+        SubscriptionLifecycleEvent(
+            event_date="2026-06-02",
+            platform="ios",
+            event_type="SUB_CAN_UNKNOWN:will_not_renew",
+            product_id="misil_annual",
+            plan_label="Mışıl Baby Yıllık VIP",
         )
     )
     db_session.commit()
@@ -349,7 +358,7 @@ def test_rc_t0_device_uid_bridge_links_family_during_subscriber_sync(client, db_
             started_date=today_iso,
             converted_or_renewed_date=today_iso,
             maturity_or_renewal_date=future_iso,
-            cancelled_date=today_iso,
+            cancelled_date=None,
             auto_renew_enabled=False,
             customer_price_try=149.99,
             developer_proceeds_try=100.93,
@@ -382,6 +391,7 @@ def test_rc_t0_device_uid_bridge_links_family_during_subscriber_sync(client, db_
     rc_row = db_session.query(SubscriberLedger).filter(SubscriberLedger.subscriber_id == "RC_T0_tx_ege_123").first()
     assert rc_row is not None
     assert rc_row.device_uid == "dev_ege_bridge_01"
+    assert rc_row.cancelled_date is None
 
     invalidate_analytics_summary_cache(mark_reconcile=False, reset_baseline_stamp=False)
     sum_res = client.get("/api/v1/analytics/summary?pin=MISIL-REV-9842&period=all")
@@ -391,3 +401,4 @@ def test_rc_t0_device_uid_bridge_links_family_during_subscriber_sync(client, db_
     assert bfd["active_accounts_count"] == 1
     assert bfd["items"][0]["account_status"] == "active"
     assert bfd["items"][0]["renewal_status"] == "passive"
+    assert bfd["items"][0]["cancelled_date_tr"] == "—"
