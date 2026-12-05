@@ -1711,9 +1711,7 @@ def sync_revenuecat_v2_production_bridge(
                             if rc_status in ("expired", "unsubscribed") or (not is_paid and not v_sub["auto_renew_enabled"] and is_exp_by_date_t0)
                             else ("paid_active" if is_paid else "intro_free_trial")
                         )
-                        t0_cancelled_dt = v_sub.get("cancelled_at_date") or (
-                            today_utc_iso if (not v_sub["auto_renew_enabled"] or st_val == "cancelled") else None
-                        )
+                        t0_cancelled_dt = v_sub.get("cancelled_at_date") or None
                         if existing_b:
                             existing_b.rc_app_user_id = cid[:128]
                             existing_b.product_id = prod_id
@@ -1820,9 +1818,7 @@ def sync_revenuecat_v2_production_bridge(
                     st_val = "offer_code_trial"
                 else:
                     st_val = "intro_free_trial"
-                and_cancelled_dt = v_sub.get("cancelled_at_date") or (
-                    today_utc_and if (not auto_renew_and or st_val == "cancelled") else None
-                )
+                and_cancelled_dt = v_sub.get("cancelled_at_date") or None
 
                 is_intro_gp = bool(
                     not _is_annual_product(prod_id)
