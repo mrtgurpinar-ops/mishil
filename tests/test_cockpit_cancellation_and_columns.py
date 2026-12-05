@@ -252,6 +252,18 @@ def test_unexpired_renewal_cancelled_stays_active_and_three_column_parity(client
     assert round(fl["projected_total_mrr_net_try"], 2) == round(403.75 / 12.0, 2)
     assert fl["currently_entitled_paid_subs_count"] == 2  # Alya + Beren (Deniz süresi dolduğu için hariç)
     assert data["canonical_subscribers_all"]["currently_entitled_vip_total"] == 3  # Alya + Beren + Cem
+    exec_cards = {c["id"]: c for c in (data.get("executive_summary", {}).get("cards") or [])}
+    assert exec_cards["exec_entitled_vip"]["value_display"] == "3 VIP"
+    assert "1 yenileme açık + 1 yenileme iptal" in exec_cards["exec_entitled_vip"]["subtext"]
+    assert "+ 1 deneme" in exec_cards["exec_entitled_vip"]["subtext"]
+    assert "Yenileme İptal (Vade Sonuna Kadar Aktif)" in exec_cards["exec_cancel_signals"]["subtext"]
+    tr_all = next(c for c in fl["country_revenue_breakdown"] if c["code"] == "TR")
+    assert tr_all["active_vip_count"] == 3  # Alya + Beren + Cem
+    assert tr_all["cancelled_subs_count"] == 1  # Deniz süresi doldu
+    today_res = client.get("/api/v1/analytics/summary?pin=MISIL-REV-9842&period=today")
+    assert today_res.status_code == 200
+    tr_today = next(c for c in today_res.json()["financial_ledger"]["country_revenue_breakdown"] if c["code"] == "TR")
+    assert tr_today["active_vip_count"] == 1  # Yalnızca bugün başlayan Alya
 
     by_baby = {item["baby_name"]: item for item in bfd["items"]}
 

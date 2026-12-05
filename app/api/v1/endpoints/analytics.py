@@ -8116,7 +8116,10 @@ def _build_analytics_summary(
         )
         if lr.status == "paid_active" and has_realized_tx_in_win:
             ca["paid_subs_count"] += 1
-            ca["active_vip_count"] += 1
+            if not (not lr.auto_renew_enabled and len(lr_mat_dt) == 10 and lr_mat_dt < today_str):
+                ca["active_vip_count"] += 1
+            else:
+                ca["cancelled_subs_count"] += 1
             if is_ann_lr:
                 ca["paid_annual_count"] += 1
             else:
@@ -8127,6 +8130,11 @@ def _build_analytics_summary(
                 mrr_base_n = exp_n if exp_n > 0 else d_p
                 ca["expected_mrr_gross_try"] = round(ca["expected_mrr_gross_try"] + (mrr_base_g / m_div), 2)
                 ca["expected_mrr_net_try"] = round(ca["expected_mrr_net_try"] + (mrr_base_n / m_div), 2)
+        elif lr.status == "paid_active":
+            if not lr.auto_renew_enabled and len(lr_mat_dt) == 10 and lr_mat_dt < today_str:
+                ca["cancelled_subs_count"] += 1
+            else:
+                ca["active_vip_count"] += 1
         elif lr.status == "cancelled" or is_lr_expired_trial:
             ca["cancelled_subs_count"] += 1
         elif lr.status == "intro_free_trial":
@@ -11341,7 +11349,9 @@ def sync_client_subscriber_ledger(
                 mf_fam.vip_active = True
                 if not mf_fam.vip_subscriber_id or mf_fam.vip_subscriber_id.startswith(("DEV_", "RC_T0_")):
                     mf_fam.vip_subscriber_id = clean_sid[:128]
-                mf_fam.vip_plan = prod_id[:64]
+                    mf_fam.vip_plan = prod_id[:64]
+                elif not mf_fam.vip_plan or mf_fam.vip_plan == "free":
+                    mf_fam.vip_plan = prod_id[:64]
         except Exception:
             pass
 
