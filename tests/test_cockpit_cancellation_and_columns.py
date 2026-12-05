@@ -78,10 +78,20 @@ def test_cancelled_date_column_migration_and_real_lifecycle_resolution(db_sessio
             plan_label="Mışıl Baby Yıllık VIP",
         )
     )
+    db_session.add(
+        SubscriptionLifecycleEvent(
+            event_date="2026-06-11",
+            platform="ios",
+            event_type="$RCAnonymousID:abc_123:cancelled",
+            product_id="misil_monthly",
+            plan_label="Mışıl Baby Aylık VIP",
+        )
+    )
     db_session.commit()
 
     cancel_map = _build_cancel_date_by_sid(db_session)
     assert cancel_map.get("SUB_CAN_KNOWN") == "2026-06-10"
+    assert cancel_map.get("$RCAnonymousID:abc_123") == "2026-06-11"
     assert "SUB_CAN_UNKNOWN" not in cancel_map
 
 

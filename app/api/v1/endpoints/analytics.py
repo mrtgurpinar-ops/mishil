@@ -5182,7 +5182,7 @@ def _build_cancel_date_by_sid(db: Session) -> Dict[str, str]:
             et = str(ev_type or "").strip()
             dt_s = str(ev_date or "").strip()[:10]
             if ":" in et and len(dt_s) == 10:
-                sid_part = et.split(":", 1)[0].strip()
+                sid_part = et.rsplit(":", 1)[0].strip()
                 if sid_part and (sid_part not in cancel_map or dt_s > cancel_map[sid_part]):
                     cancel_map[sid_part] = dt_s
     except Exception:
