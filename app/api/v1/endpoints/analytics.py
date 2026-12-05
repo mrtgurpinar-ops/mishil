@@ -12307,7 +12307,12 @@ def _execute_ab_campaign_mode_switch(
         norm_plat = str(platform or "all").strip().lower()
         if norm_plat not in ("all", "android", "ios"):
             norm_plat = "all"
-        has_dual_ios_sku = bool(getattr(mod, "APPLE_MONTHLY_TRIAL_SUB_ID", ""))
+        trial_sub_id = (
+            mod.resolve_apple_monthly_trial_sub_id()
+            if hasattr(mod, "resolve_apple_monthly_trial_sub_id")
+            else str(getattr(mod, "APPLE_MONTHLY_TRIAL_SUB_ID", "") or "").strip()
+        )
+        has_dual_ios_sku = bool(trial_sub_id and trial_sub_id != getattr(mod, "APPLE_MONTHLY_SUB_ID", ""))
         if norm_mode == "ab_split_50_50":
             active_oid = "intro-first-month+free-first-month"
             inactive_oid = None
@@ -12340,8 +12345,11 @@ def _execute_ab_campaign_mode_switch(
                 "checked": norm_plat in ("all", "ios"),
                 "territories_count": int(offline_res.get("explicit_apple_targets", 26)) if norm_plat in ("all", "ios") else 0,
                 "offer_mode": apple_mode if norm_plat in ("all", "ios") else None,
+                "retired_count": 0,
+                "applied_count": 0,
                 "effective_mode": effective_ios_mode if norm_plat in ("all", "ios") else None,
                 "dual_sku_configured": has_dual_ios_sku,
+                "opposing_offers_found": 0,
                 "status": ("dry_run_ready" if dry_run else "applied") if norm_plat in ("all", "ios") else "skipped",
             },
             "errors": [],

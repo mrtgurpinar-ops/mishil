@@ -283,29 +283,80 @@ def gp_price_to_float(price_obj: Dict[str, Any]) -> Tuple[float, str]:
     return round(units_v + nanos_v, 2), str(price_obj.get("currencyCode") or "")
 
 
+def _strip_env_value(raw: Optional[str]) -> str:
+    val = str(raw or "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1].strip()
+    return val
+
+
+def _safe_is_existing_file(candidate: str) -> bool:
+    if (
+        not candidate
+        or len(candidate) > 260
+        or "\n" in candidate
+        or "\r" in candidate
+        or "\x00" in candidate
+        or candidate.startswith("{")
+    ):
+        return False
+    try:
+        return os.path.isfile(candidate)
+    except (OSError, ValueError):
+        return False
+
+
+def _strict_b64decode_utf8(raw: str, label: str) -> str:
+    compact = re.sub(r"\s+", "", raw)
+    try:
+        return base64.b64decode(compact, validate=True).decode("utf-8")
+    except Exception as exc:
+        raise ValueError(f"{label} geçersiz base64 formatında.") from exc
+
+
+def resolve_apple_monthly_trial_sub_id() -> str:
+    if "APPLE_MONTHLY_TRIAL_SUB_ID" in os.environ:
+        return _strip_env_value(os.environ.get("APPLE_MONTHLY_TRIAL_SUB_ID"))
+    return _strip_env_value(APPLE_MONTHLY_TRIAL_SUB_ID)
+
+
 def _decode_json_blob_or_b64(raw: str) -> Optional[Dict[str, Any]]:
-    raw = raw.strip()
-    if not raw:
+    val = _strip_env_value(raw)
+    if not val:
         return None
-    if raw.startswith("{"):
-        return json.loads(raw)
-    if os.path.exists(raw):
-        with open(raw, "r", encoding="utf-8") as f:
-            return json.load(f)
-    decoded = base64.b64decode(raw).decode("utf-8")
-    return json.loads(decoded)
+    if val.startswith("{"):
+        text = val
+    elif _safe_is_existing_file(val):
+        with open(val, "r", encoding="utf-8") as f:
+            text = f.read()
+    else:
+        text = _strict_b64decode_utf8(val, "Google Play service account")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Google Play service account geçersiz JSON formatında.") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Google Play service account JSON bir nesne (dict) olmalıdır.")
+    return parsed
 
 
 def _load_google_play_sa_dict() -> Dict[str, Any]:
     """Google Play Service Account JSON bilgisini env değişkeninden veya yerel dosyadan yükler."""
     sa: Optional[Dict[str, Any]] = None
-    raw_env = os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()
-    b64_env = os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT_B64", "").strip()
+    raw_env = _strip_env_value(os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON"))
+    b64_env = _strip_env_value(os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT_B64"))
 
     if raw_env:
         sa = _decode_json_blob_or_b64(raw_env)
     elif b64_env:
-        sa = json.loads(base64.b64decode(b64_env).decode("utf-8"))
+        decoded = _strict_b64decode_utf8(b64_env, "Google Play service account")
+        try:
+            parsed = json.loads(decoded)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Google Play service account geçersiz JSON formatında.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Google Play service account JSON bir nesne (dict) olmalıdır.")
+        sa = parsed
     else:
         sa_candidates = [
             os.path.join(PROJECT_ROOT, "mobile", "google-play-service-account.json"),
@@ -313,18 +364,27 @@ def _load_google_play_sa_dict() -> Dict[str, Any]:
             os.path.join(PROJECT_ROOT, "..", "..", "storage", "google-play-service-account.json"),
             os.path.join(PROJECT_ROOT, "..", "..", "storage", "google_play_service_account.json"),
         ]
-        gp_path = next((p for p in sa_candidates if os.path.exists(p)), None)
+        gp_path = next((p for p in sa_candidates if _safe_is_existing_file(p)), None)
         if gp_path:
             with open(gp_path, "r", encoding="utf-8") as f:
                 sa = json.load(f)
 
-    if not sa or not sa.get("client_email") or not sa.get("private_key"):
+    if not isinstance(sa, dict):
         raise FileNotFoundError(
             "Google Play service account bulunamadı "
             "(GOOGLE_PLAY_SERVICE_ACCOUNT_JSON env veya mobile/google-play-service-account.json gerekli)."
         )
-    sa["private_key"] = str(sa["private_key"]).replace("\\n", "\n")
-    return sa
+    client_email = sa.get("client_email")
+    priv_key = sa.get("private_key")
+    if not isinstance(client_email, str) or not client_email.strip() or not isinstance(priv_key, str):
+        raise ValueError("Google Play service account JSON eksik alan içeriyor (client_email / private_key).")
+    normalized_key = priv_key.replace("\\\\n", "\n").replace("\\n", "\n")
+    if "PRIVATE KEY" not in normalized_key:
+        raise ValueError("Google Play service account private_key geçerli PEM formatında değil.")
+    out = dict(sa)
+    out["client_email"] = client_email.strip()
+    out["private_key"] = normalized_key
+    return out
 
 
 def get_google_play_token() -> str:
@@ -357,41 +417,39 @@ def get_google_play_token() -> str:
 def _load_apple_asc_credentials() -> Tuple[str, str, str]:
     """Apple App Store Connect (key_id, issuer_id, priv_key_pem) bilgisini env veya .p8 dosyasından yükler."""
     issuer_id = (
-        os.environ.get("ASC_ISSUER_ID")
-        or os.environ.get("APPLE_ASC_ISSUER_ID")
+        _strip_env_value(os.environ.get("ASC_ISSUER_ID"))
+        or _strip_env_value(os.environ.get("APPLE_ASC_ISSUER_ID"))
         or DEFAULT_ASC_ISSUER_ID
-    ).strip()
+    )
 
     priv_key_pem = ""
     matched_key_id = ""
     raw_key = (
-        os.environ.get("ASC_PRIVATE_KEY")
-        or os.environ.get("APPLE_ASC_PRIVATE_KEY")
-        or ""
-    ).strip()
+        _strip_env_value(os.environ.get("ASC_PRIVATE_KEY"))
+        or _strip_env_value(os.environ.get("APPLE_ASC_PRIVATE_KEY"))
+    )
     b64_key = (
-        os.environ.get("ASC_PRIVATE_KEY_B64")
-        or os.environ.get("APPLE_ASC_PRIVATE_KEY_B64")
-        or ""
-    ).strip()
+        _strip_env_value(os.environ.get("ASC_PRIVATE_KEY_B64"))
+        or _strip_env_value(os.environ.get("APPLE_ASC_PRIVATE_KEY_B64"))
+    )
 
     if raw_key:
         if "BEGIN PRIVATE KEY" in raw_key or "BEGIN EC PRIVATE KEY" in raw_key:
-            priv_key_pem = raw_key.replace("\\n", "\n")
-        elif os.path.exists(raw_key):
+            priv_key_pem = raw_key
+        elif _safe_is_existing_file(raw_key):
             with open(raw_key, "r", encoding="utf-8") as f:
                 priv_key_pem = f.read()
         else:
-            priv_key_pem = base64.b64decode(raw_key).decode("utf-8").replace("\\n", "\n")
+            priv_key_pem = _strict_b64decode_utf8(raw_key, "Apple ASC özel anahtarı")
     elif b64_key:
-        priv_key_pem = base64.b64decode(b64_key).decode("utf-8").replace("\\n", "\n")
+        priv_key_pem = _strict_b64decode_utf8(b64_key, "Apple ASC özel anahtarı")
     else:
         p8_candidates: List[str] = []
-        env_p8_path = os.environ.get("ASC_PRIVATE_KEY_PATH", "").strip()
-        if env_p8_path and os.path.exists(env_p8_path):
+        env_p8_path = _strip_env_value(os.environ.get("ASC_PRIVATE_KEY_PATH"))
+        if _safe_is_existing_file(env_p8_path):
             p8_candidates.append(env_p8_path)
         p8_candidates.extend(glob.glob(os.path.join(PROJECT_ROOT, "mobile", "AuthKey_*.p8")))
-        p8_path = next((p for p in p8_candidates if os.path.exists(p)), None)
+        p8_path = next((p for p in p8_candidates if _safe_is_existing_file(p)), None)
         if p8_path:
             bn = os.path.basename(p8_path)
             if bn.startswith("AuthKey_") and bn.endswith(".p8"):
@@ -399,6 +457,7 @@ def _load_apple_asc_credentials() -> Tuple[str, str, str]:
             with open(p8_path, "r", encoding="utf-8") as f:
                 priv_key_pem = f.read()
 
+    priv_key_pem = priv_key_pem.replace("\\\\n", "\n").replace("\\n", "\n")
     if "PRIVATE KEY" not in priv_key_pem:
         raise FileNotFoundError(
             "Apple ASC özel anahtarı bulunamadı "
@@ -406,11 +465,11 @@ def _load_apple_asc_credentials() -> Tuple[str, str, str]:
         )
 
     key_id = (
-        os.environ.get("ASC_KEY_ID")
-        or os.environ.get("APPLE_ASC_KEY_ID")
-        or matched_key_id
+        _strip_env_value(os.environ.get("ASC_KEY_ID"))
+        or _strip_env_value(os.environ.get("APPLE_ASC_KEY_ID"))
+        or _strip_env_value(matched_key_id)
         or "8YHMP6BH2H"
-    ).strip()
+    )
     return key_id, issuer_id, priv_key_pem
 
 
@@ -1133,7 +1192,7 @@ def switch_store_intro_campaign_mode(
         try:
             ap_token = get_apple_token()
             ap_hdrs = {"Authorization": f"Bearer {ap_token}", "Content-Type": "application/json"}
-            trial_sub_id = os.environ.get("APPLE_MONTHLY_TRIAL_SUB_ID", APPLE_MONTHLY_TRIAL_SUB_ID).strip()
+            trial_sub_id = resolve_apple_monthly_trial_sub_id()
             has_dual_ios_sku = bool(trial_sub_id and trial_sub_id != APPLE_MONTHLY_SUB_ID)
             current_apple_intros = fetch_current_apple_intro_offers(ap_hdrs, extra_sub_id=trial_sub_id if has_dual_ios_sku else None)
             monthly_intros = current_apple_intros.get(APPLE_MONTHLY_SUB_ID, [])
