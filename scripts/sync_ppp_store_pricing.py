@@ -19,6 +19,7 @@ Kullanım:
 """
 
 import argparse
+import base64
 from datetime import datetime, timedelta, timezone
 import glob
 import json
@@ -282,12 +283,52 @@ def gp_price_to_float(price_obj: Dict[str, Any]) -> Tuple[float, str]:
     return round(units_v + nanos_v, 2), str(price_obj.get("currencyCode") or "")
 
 
+def _decode_json_blob_or_b64(raw: str) -> Optional[Dict[str, Any]]:
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        return json.loads(raw)
+    if os.path.exists(raw):
+        with open(raw, "r", encoding="utf-8") as f:
+            return json.load(f)
+    decoded = base64.b64decode(raw).decode("utf-8")
+    return json.loads(decoded)
+
+
+def _load_google_play_sa_dict() -> Dict[str, Any]:
+    """Google Play Service Account JSON bilgisini env değişkeninden veya yerel dosyadan yükler."""
+    sa: Optional[Dict[str, Any]] = None
+    raw_env = os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()
+    b64_env = os.environ.get("GOOGLE_PLAY_SERVICE_ACCOUNT_B64", "").strip()
+
+    if raw_env:
+        sa = _decode_json_blob_or_b64(raw_env)
+    elif b64_env:
+        sa = json.loads(base64.b64decode(b64_env).decode("utf-8"))
+    else:
+        sa_candidates = [
+            os.path.join(PROJECT_ROOT, "mobile", "google-play-service-account.json"),
+            os.path.join(PROJECT_ROOT, "..", "..", "projects", "mishil", "mobile", "google-play-service-account.json"),
+            os.path.join(PROJECT_ROOT, "..", "..", "storage", "google-play-service-account.json"),
+            os.path.join(PROJECT_ROOT, "..", "..", "storage", "google_play_service_account.json"),
+        ]
+        gp_path = next((p for p in sa_candidates if os.path.exists(p)), None)
+        if gp_path:
+            with open(gp_path, "r", encoding="utf-8") as f:
+                sa = json.load(f)
+
+    if not sa or not sa.get("client_email") or not sa.get("private_key"):
+        raise FileNotFoundError(
+            "Google Play service account bulunamadı "
+            "(GOOGLE_PLAY_SERVICE_ACCOUNT_JSON env veya mobile/google-play-service-account.json gerekli)."
+        )
+    sa["private_key"] = str(sa["private_key"]).replace("\\n", "\n")
+    return sa
+
+
 def get_google_play_token() -> str:
-    gp_path = os.path.join(PROJECT_ROOT, "mobile", "google-play-service-account.json")
-    if not os.path.exists(gp_path):
-        raise FileNotFoundError(f"Google Play service account bulunamadı: {gp_path}")
-    with open(gp_path, "r", encoding="utf-8") as f:
-        sa = json.load(f)
+    sa = _load_google_play_sa_dict()
     now = int(time.time())
     gp_jwt = jwt.encode(
         {
@@ -313,18 +354,71 @@ def get_google_play_token() -> str:
         return json.loads(resp.read().decode("utf-8"))["access_token"]
 
 
+def _load_apple_asc_credentials() -> Tuple[str, str, str]:
+    """Apple App Store Connect (key_id, issuer_id, priv_key_pem) bilgisini env veya .p8 dosyasından yükler."""
+    issuer_id = (
+        os.environ.get("ASC_ISSUER_ID")
+        or os.environ.get("APPLE_ASC_ISSUER_ID")
+        or DEFAULT_ASC_ISSUER_ID
+    ).strip()
+
+    priv_key_pem = ""
+    matched_key_id = ""
+    raw_key = (
+        os.environ.get("ASC_PRIVATE_KEY")
+        or os.environ.get("APPLE_ASC_PRIVATE_KEY")
+        or ""
+    ).strip()
+    b64_key = (
+        os.environ.get("ASC_PRIVATE_KEY_B64")
+        or os.environ.get("APPLE_ASC_PRIVATE_KEY_B64")
+        or ""
+    ).strip()
+
+    if raw_key:
+        if "BEGIN PRIVATE KEY" in raw_key or "BEGIN EC PRIVATE KEY" in raw_key:
+            priv_key_pem = raw_key.replace("\\n", "\n")
+        elif os.path.exists(raw_key):
+            with open(raw_key, "r", encoding="utf-8") as f:
+                priv_key_pem = f.read()
+        else:
+            priv_key_pem = base64.b64decode(raw_key).decode("utf-8").replace("\\n", "\n")
+    elif b64_key:
+        priv_key_pem = base64.b64decode(b64_key).decode("utf-8").replace("\\n", "\n")
+    else:
+        p8_candidates: List[str] = []
+        env_p8_path = os.environ.get("ASC_PRIVATE_KEY_PATH", "").strip()
+        if env_p8_path and os.path.exists(env_p8_path):
+            p8_candidates.append(env_p8_path)
+        p8_candidates.extend(glob.glob(os.path.join(PROJECT_ROOT, "mobile", "AuthKey_*.p8")))
+        p8_path = next((p for p in p8_candidates if os.path.exists(p)), None)
+        if p8_path:
+            bn = os.path.basename(p8_path)
+            if bn.startswith("AuthKey_") and bn.endswith(".p8"):
+                matched_key_id = bn[len("AuthKey_"):-len(".p8")]
+            with open(p8_path, "r", encoding="utf-8") as f:
+                priv_key_pem = f.read()
+
+    if "PRIVATE KEY" not in priv_key_pem:
+        raise FileNotFoundError(
+            "Apple ASC özel anahtarı bulunamadı "
+            "(ASC_PRIVATE_KEY env veya mobile/AuthKey_*.p8 gerekli)."
+        )
+
+    key_id = (
+        os.environ.get("ASC_KEY_ID")
+        or os.environ.get("APPLE_ASC_KEY_ID")
+        or matched_key_id
+        or "8YHMP6BH2H"
+    ).strip()
+    return key_id, issuer_id, priv_key_pem
+
+
 def get_apple_token() -> str:
-    p8_files = glob.glob(os.path.join(PROJECT_ROOT, "mobile", "AuthKey_*.p8"))
-    if not p8_files:
-        raise FileNotFoundError("Apple AuthKey_*.p8 bulunamadı.")
-    p8_path = p8_files[0]
-    bn = os.path.basename(p8_path)
-    key_id = bn[len("AuthKey_"):-len(".p8")]
-    with open(p8_path, "r", encoding="utf-8") as f:
-        priv_key = f.read()
+    key_id, issuer_id, priv_key = _load_apple_asc_credentials()
     now = int(time.time())
     return jwt.encode(
-        {"iss": APPLE_ISSUER_ID, "iat": now - 30, "exp": now + 900, "aud": "appstoreconnect-v1"},
+        {"iss": issuer_id, "iat": now - 30, "exp": now + 900, "aud": "appstoreconnect-v1"},
         priv_key,
         algorithm="ES256",
         headers={"kid": key_id, "typ": "JWT"},
@@ -1039,7 +1133,7 @@ def switch_store_intro_campaign_mode(
         try:
             ap_token = get_apple_token()
             ap_hdrs = {"Authorization": f"Bearer {ap_token}", "Content-Type": "application/json"}
-            trial_sub_id = APPLE_MONTHLY_TRIAL_SUB_ID
+            trial_sub_id = os.environ.get("APPLE_MONTHLY_TRIAL_SUB_ID", APPLE_MONTHLY_TRIAL_SUB_ID).strip()
             has_dual_ios_sku = bool(trial_sub_id and trial_sub_id != APPLE_MONTHLY_SUB_ID)
             current_apple_intros = fetch_current_apple_intro_offers(ap_hdrs, extra_sub_id=trial_sub_id if has_dual_ios_sku else None)
             monthly_intros = current_apple_intros.get(APPLE_MONTHLY_SUB_ID, [])

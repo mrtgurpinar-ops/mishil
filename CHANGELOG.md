@@ -2,6 +2,12 @@
  
 Tüm önemli değişiklikler bu dosyada belgelenecektir.
 
+## [4.58.29-cockpit-store-env-credentials] - 2026-12-05 (Yerel Doğrulama — Kurucu Kokpiti A/B Mağaza Geçiş Motoru İçin `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` / `ASC_PRIVATE_KEY` Ortam Değişkeni Desteği • 🟢 Yeni Native EAS Build Gerekmez)
+### 🔐🔄 Kokpit A/B Mağaza Geçişi Bulut Ortam Değişkeni Desteği (`scripts/sync_ppp_store_pricing.py`, `tests/test_store_pricing_env_credentials.py`)
+- **İcra Modu:** Tek Ajan (`[Solo-Antigravity]` — harici Claude/Codex CLI çalıştırılmadı; `test_store_pricing_env_credentials.py` + `test_analytics_cockpit_resilience.py` `26/26 passed`, `--offline-check` OK, izole canlı mağaza env dry-run `174` Android / `26` Apple bölgesi `ok: true`).
+- **Kök Neden Onarımı:** Railway konteynerinde `.gitignore` altındaki `/app/mobile/google-play-service-account.json` ve `AuthKey_*.p8` dosyaları bulunmadığı için kokpitteki A/B geçiş butonlarının verdiği hata çözüldü; `get_google_play_token()` ve `get_apple_token()` artık sırasıyla ham JSON / base64 (`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`, `GOOGLE_PLAY_SERVICE_ACCOUNT_B64`) ve PEM / `\n` kaçışlı / base64 (`ASC_PRIVATE_KEY`, `ASC_PRIVATE_KEY_B64`, `ASC_KEY_ID`, `ASC_ISSUER_ID`) ortam değişkenlerini okuyup yerel disk dosyalarına yalnızca fallback olarak düşüyor.
+- **Dinamik `APPLE_MONTHLY_TRIAL_SUB_ID` Okuma:** `switch_store_intro_campaign_mode()` artık ikinci iOS deneme SKU env değişkenini çalışma anında dinamik okuyor.
+
 ## [4.58.28-sweetspot-15m-and-universal-notification-bridge] - 2026-12-05 (v4.58.28 / Build 79 — 15 dk Dinamik MışılSpot™ Uyku Penceresi Bildirim Motoru + Evrensel Yerel Bildirim Köprüsü v1 [`window.MishilNative.notifications`] + Care Seri Kuyruk, Native VIP SSOT & Kısmi İptal Rollback Sertleştirmeleri • 🟠 Railway Canlı Push & iOS/Android EAS Build)
 ### 🔔🌉 15 dk Dinamik MışılSpot™ Uyku Penceresi & Evrensel Yerel Bildirim Köprüsü v1 (`mobile/features/notifications/sweetSpotNotificationEngine.ts`, `mobile/features/notifications/universalNotificationBridge.ts`, `mobile/features/notifications/careNotificationEngine.ts`, `mobile/components/MishilUnifiedWebView.tsx`, `public/app.html`, `mobile/features/webview/offlineHtml.generated.ts`, `mobile/tests/universalNotificationBridge.test.ts`, `mobile/tests/careNotificationEngine.test.ts`)
 1. **Gerçek Çoklu Ajan Doğrulaması (`AGENTS.md §5.1–§5.2`):**
