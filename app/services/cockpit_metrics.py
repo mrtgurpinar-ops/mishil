@@ -25,28 +25,81 @@ def _safe_float(val: Any) -> float:
         return 0.0
 
 
-def build_ab_split_ratio_meta(active_mode: str) -> Dict[str, Any]:
-    """Canlı ab_campaign_mode_state.active_mode değerinden tek doğru A/B split_ratio üretir."""
-    mode = str(active_mode or "group_a").strip().lower()
-    if mode == "ab_split_50_50":
+def build_ab_split_ratio_meta(
+    active_mode: Optional[str],
+    android_mode: Optional[str] = None,
+    ios_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Canlı ab_campaign_mode_state ve platform modlarından tek doğru A/B split_ratio üretir."""
+    valid_single = {"group_a", "group_b", "ab_split_50_50"}
+    long_map = {
+        "group_a": "%100 Grup A (₺49,99)",
+        "group_b": "%100 Grup B (30G ₺0)",
+        "ab_split_50_50": "%50 Grup A / %50 Grup B",
+    }
+    short_map = {
+        "group_a": "Grup A",
+        "group_b": "Grup B",
+        "ab_split_50_50": "A+B",
+    }
+
+    raw_mode = "" if active_mode is None else str(active_mode).strip().lower()
+    if not raw_mode:
+        raw_mode = "group_a"
+
+    and_m = str(android_mode or "").strip().lower() or None
+    ios_m = str(ios_mode or "").strip().lower() or None
+    and_valid = and_m in valid_single
+    ios_valid = ios_m in valid_single
+
+    if raw_mode == "mixed" or (and_valid and ios_valid and and_m != ios_m):
+        and_eff = and_m if and_valid else "ab_split_50_50"
+        ios_eff = ios_m if ios_valid else "group_a"
+        return {
+            "active_mode": "mixed",
+            "android_active_mode": and_eff,
+            "ios_active_mode": ios_eff,
+            "split_ratio": f"🤖 Android: {long_map[and_eff]} • 🍏 iOS: {long_map[ios_eff]}",
+            "is_ab_comparison_active": (
+                and_eff in ("ab_split_50_50", "group_b")
+                or ios_eff in ("ab_split_50_50", "group_b")
+            ),
+            "mode_short_label": f"⚖️ Karma (🤖 {short_map[and_eff]} • 🍏 {short_map[ios_eff]})",
+            "is_unknown_mode": False,
+        }
+
+    if raw_mode == "ab_split_50_50":
         return {
             "active_mode": "ab_split_50_50",
             "split_ratio": "%50 Grup A (paid_intro • ₺49,99) / %50 Grup B (free_trial_1m • 30G ₺0)",
             "is_ab_comparison_active": True,
             "mode_short_label": "🧪 %50 A / %50 B Canlı Test",
+            "is_unknown_mode": False,
         }
-    if mode == "group_b":
+    if raw_mode == "group_b":
         return {
             "active_mode": "group_b",
             "split_ratio": "%100 Grup B Aktif (30 Gün ₺0) • Grup A Kapalı",
             "is_ab_comparison_active": False,
             "mode_short_label": "🎁 %100 Grup B (30G ₺0)",
+            "is_unknown_mode": False,
         }
+    if raw_mode == "group_a":
+        return {
+            "active_mode": "group_a",
+            "split_ratio": "%100 Grup A Aktif (İlk Ay ₺49,99) • Grup B Kapalı",
+            "is_ab_comparison_active": False,
+            "mode_short_label": "🔥 %100 Grup A (₺49,99)",
+            "is_unknown_mode": False,
+        }
+
     return {
-        "active_mode": "group_a",
-        "split_ratio": "%100 Grup A Aktif (İlk Ay ₺49,99) • Grup B Kapalı",
+        "active_mode": "unknown",
+        "raw_mode": raw_mode,
+        "split_ratio": f"⚠️ Tanımsız A/B Modu ({raw_mode})",
         "is_ab_comparison_active": False,
-        "mode_short_label": "🔥 %100 Grup A (₺49,99)",
+        "mode_short_label": "⚠️ Bilinmeyen Mod",
+        "is_unknown_mode": True,
     }
 
 
@@ -133,7 +186,9 @@ def build_canonical_subscriber_snapshot(
         "paid_expired": paid_expired,
         "paid_auto_renewing": paid_auto_renew,
         "offer_code_active": offer_code_active,
+        "offer_code_auto_renewing": offer_code_auto_renew,
         "trial_active": trial_active,
+        "trial_auto_renewing": trial_auto_renew,
         "currently_entitled_vip_total": currently_entitled_vip,
         "retained_auto_renew_vip": retained_auto_renew_vip,
         "annual_paid_purchases": annual_paid,
@@ -235,6 +290,8 @@ def build_cross_tab_reconciliation_audit(
     reported_net_cashflow_try: Optional[float] = None,
     meta_net_profit_try: Optional[float] = None,
     non_meta_ad_spend_try: float = 0.0,
+    ab_android_mode: Optional[str] = None,
+    ab_ios_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Gerçek Çapraz-Sekme Muhasebe & Tutarlılık Kapısı (7 somut kontrat).
@@ -262,7 +319,7 @@ def build_cross_tab_reconciliation_audit(
     hard_parity_ok = _safe_int(tab1_cancelled_hard) == can_hard_per
     c3_pass = bool(onb_sum_ok and onb_matches_canon and hard_parity_ok)
 
-    mode_clean = str(ab_active_mode or "group_a").strip().lower()
+    mode_clean = str(ab_active_mode or "").strip().lower() or "group_a"
     sr_str = str(ab_split_ratio or "")
     if mode_clean == "ab_split_50_50":
         c4_pass = (
@@ -271,8 +328,27 @@ def build_cross_tab_reconciliation_audit(
         )
     elif mode_clean == "group_b":
         c4_pass = ("%100" in sr_str or "100%" in sr_str) and "Grup B" in sr_str and "50%" not in sr_str and "%50" not in sr_str
-    else:
+    elif mode_clean == "group_a":
         c4_pass = ("%100" in sr_str or "100%" in sr_str) and "Grup A" in sr_str and "50%" not in sr_str and "%50" not in sr_str
+    elif mode_clean == "mixed":
+        has_platforms = ("Android" in sr_str and "iOS" in sr_str)
+        token_map = {"ab_split_50_50": "%50", "group_b": "Grup B", "group_a": "Grup A"}
+        plat_tokens_ok = True
+        and_c = str(ab_android_mode or "").strip().lower()
+        ios_c = str(ab_ios_mode or "").strip().lower()
+        if and_c in token_map:
+            plat_tokens_ok = plat_tokens_ok and (token_map[and_c] in sr_str)
+        if ios_c in token_map:
+            plat_tokens_ok = plat_tokens_ok and (token_map[ios_c] in sr_str)
+        has_live_b = (
+            and_c in ("ab_split_50_50", "group_b")
+            or ios_c in ("ab_split_50_50", "group_b")
+            or ("Grup B" in sr_str and "Grup B Kapalı" not in sr_str)
+        )
+        no_false_closed = True if not has_live_b else ("Grup B Kapalı" not in sr_str)
+        c4_pass = bool(has_platforms and plat_tokens_ok and no_false_closed)
+    else:
+        c4_pass = False
 
     c5_pass = True if _safe_int(meta_installs) > 0 else (meta_cpi_try is None)
 
@@ -431,6 +507,15 @@ def build_executive_summary(
     reconciliation_audit: Optional[Dict[str, Any]],
     fx_usd_try_rate: float,
     non_meta_ad_spend_try: float = 0.0,
+    pipeline_trial_mrr_net_try: float = 0.0,
+    projected_total_mrr_net_try: Optional[float] = None,
+    auto_renewing_trials_count: Optional[int] = None,
+    app_launch_date_str: Optional[str] = None,
+    app_active_days: Optional[int] = None,
+    all_time_downloads_for_avg: Optional[int] = None,
+    all_time_net_try_for_avg: Optional[float] = None,
+    platform_key: str = "all",
+    unknown_meta_spend_excluded_try: float = 0.0,
 ) -> Dict[str, Any]:
     """
     9 Kartlık Sade "Kurucu Özeti" DTO'su (3×3 simetrik grid).
@@ -440,6 +525,9 @@ def build_executive_summary(
     p_lbl = str(period_label or "Tüm Zamanlar")
     flow_badge = f"📅 {p_lbl}"
     stock_badge = "📌 Anlık Stok"
+    plat_clean = str(platform_key or "all").strip().lower()
+    if plat_clean not in ("all", "ios", "android"):
+        plat_clean = "all"
 
     inc_exp = compute_income_expense_summary(
         period_net_try=period_net_try,
@@ -458,14 +546,48 @@ def build_executive_summary(
     roas_disp = f"{meta_store_net_roas:.2f}x" if (meta_store_net_roas is not None and meta_spend_try > 0) else "—"
     meta_cpi_disp = f"{meta_cpi_try:.2f} ₺" if (meta_cpi_try is not None and meta_installs > 0) else "— (Atfedilen Kurulum Yok)"
 
+    excl_ig_val = round(max(0.0, _safe_float(unknown_meta_spend_excluded_try)), 2)
+    excl_ig_note = (
+        f" • {excl_ig_val:,.2f} ₺ platformsuz IG harcaması hariç"
+        if plat_clean in ("ios", "android") and excl_ig_val > 0
+        else ""
+    )
+
     entitled_vip = _safe_int(all_canonical_subs.get("currently_entitled_vip_total"))
     paid_ent = _safe_int(all_canonical_subs.get("paid_currently_entitled"))
     code_act = _safe_int(all_canonical_subs.get("offer_code_active"))
     trial_act = _safe_int(all_canonical_subs.get("trial_active"))
     ar_paid = _safe_int(all_canonical_subs.get("paid_auto_renewing"))
+    ar_trials = (
+        _safe_int(auto_renewing_trials_count)
+        if auto_renewing_trials_count is not None
+        else _safe_int(all_canonical_subs.get("trial_auto_renewing"))
+    )
     paid_wnr_entitled = max(0, paid_ent - ar_paid)
     paid_exp = _safe_int(all_canonical_subs.get("paid_expired"))
     funnel_net_vip_equiv = entitled_vip + paid_exp
+
+    stock_mrr_val = round(_safe_float(stock_active_mrr_net_try), 2)
+    trial_mrr_val = round(_safe_float(pipeline_trial_mrr_net_try), 2)
+    proj_mrr_val = (
+        round(_safe_float(projected_total_mrr_net_try), 2)
+        if projected_total_mrr_net_try is not None
+        else round(stock_mrr_val + trial_mrr_val, 2)
+    )
+    trial_mrr_part = (
+        f" + {ar_trials} oto-yenilemeli Grup B/deneme ({trial_mrr_val:,.2f} ₺)"
+        if (ar_trials > 0 or trial_mrr_val > 0)
+        else ""
+    )
+    period_mrr_part = (
+        f" • 📅 Dönem Yeni MRR: {_safe_float(period_new_mrr_net_try):,.2f} ₺"
+        if period != "all"
+        else ""
+    )
+    mrr_subtext = (
+        f"{ar_paid} oto-yenilemeli ücretli ({stock_mrr_val:,.2f} ₺)"
+        f"{trial_mrr_part} • yenilemesi kapalılar hariç{period_mrr_part}"
+    )
 
     can_tot = _safe_int(period_canonical_subs.get("cancelled_total_signals"))
     can_hard = _safe_int(period_canonical_subs.get("cancelled_hard"))
@@ -473,9 +595,6 @@ def build_executive_summary(
     per_started = _safe_int(period_canonical_subs.get("total_started"))
 
     rec_obj = reconciliation_audit or {}
-    audit_ok = bool(rec_obj.get("all_passed"))
-    audit_passed = _safe_int(rec_obj.get("contracts_passed"))
-    audit_total = _safe_int(rec_obj.get("contracts_checked"))
 
     funnel_net_lbl = "Huni Neti" if period == "all" else "Tüm Zamanlar Huni Neti"
     paid_split_txt = (
@@ -489,6 +608,35 @@ def build_executive_summary(
         if paid_exp > 0
         else f"{paid_split_txt}{trial_part_txt} + {code_act} kod • {vip_family_bridge['active_vip_baby_profiles']} bebek profili bağlı"
     )
+
+    if plat_clean == "ios":
+        downloads_subtext = f"🍏 {_safe_int(period_ios_downloads)} iOS App Store indirmesi"
+    elif plat_clean == "android":
+        downloads_subtext = f"🤖 {_safe_int(period_android_downloads)} Google Play indirmesi"
+    else:
+        downloads_subtext = f"🍏 {_safe_int(period_ios_downloads)} iOS • 🤖 {_safe_int(period_android_downloads)} Android (Ülke toplamıyla %100 eşit)"
+
+    active_days_int = _safe_int(app_active_days) if app_active_days is not None else 0
+    if app_active_days is not None and active_days_int >= 1 and app_launch_date_str:
+        dl_base = _safe_int(all_time_downloads_for_avg if all_time_downloads_for_avg is not None else period_downloads)
+        net_base = _safe_float(all_time_net_try_for_avg if all_time_net_try_for_avg is not None else period_net_try)
+        dl_per_day = round(dl_base / active_days_int, 1)
+        net_per_day = round(net_base / active_days_int, 2)
+        launch_parts = str(app_launch_date_str).strip()[:10].split("-")
+        launch_tr = (
+            f"{launch_parts[2]}.{launch_parts[1]}.{launch_parts[0]}"
+            if len(launch_parts) == 3
+            else str(app_launch_date_str)
+        )
+        active_days_val_disp = f"{active_days_int} Gün"
+        active_days_subtext = (
+            f"Lansman: {launch_tr} • Günlük Ort. {dl_per_day:.1f} İndirme • {net_per_day:,.2f} ₺/Gün Net"
+        )
+        active_days_tone = "emerald"
+    else:
+        active_days_val_disp = "—"
+        active_days_subtext = "Lansman tarihi henüz oluşmadı • Günlük Ort. — İndirme • — ₺/Gün Net"
+        active_days_tone = "blue"
 
     cards = [
         {
@@ -509,21 +657,20 @@ def build_executive_summary(
             "subtext": (
                 f"Gelir: +{inc_exp['period_net_income_try']:,.2f} ₺ (Net) • "
                 f"Gider: -{inc_exp['total_ad_spend_try']:,.2f} ₺ ({inc_exp['expense_source_label']}) • "
-                f"Mağaza/KDV: {inc_exp['store_fees_and_vat_try']:,.2f} ₺"
+                f"Mağaza/KDV: {inc_exp['store_fees_and_vat_try']:,.2f} ₺{excl_ig_note}"
             ),
             "tone": "emerald" if net_cf >= 0 else "terracotta",
         },
         {
             "id": "exec_stock_mrr",
-            "title": "Toplam Aktif MRR",
-            "value_display": f"{_safe_float(stock_active_mrr_net_try):,.2f} ₺/ay",
+            "title": "Beklenen Aylık MRR",
+            "value_display": f"{proj_mrr_val:,.2f} ₺/ay",
             "scope_type": "stock",
             "scope_badge": stock_badge,
-            "subtext": (
-                f"{ar_paid} oto-yenilemeli ücretli • 📅 Dönem Yeni MRR: {_safe_float(period_new_mrr_net_try):,.2f} ₺"
-                if period != "all"
-                else f"{ar_paid} oto-yenilemeli ücretli abone (%15 net hakediş)"
-            ),
+            "stock_active_mrr_net_try": stock_mrr_val,
+            "pipeline_trial_mrr_net_try": trial_mrr_val,
+            "projected_total_mrr_net_try": proj_mrr_val,
+            "subtext": mrr_subtext,
             "tone": "blue",
         },
         {
@@ -550,7 +697,7 @@ def build_executive_summary(
             "value_display": f"{_safe_int(period_downloads):,}",
             "scope_type": "flow",
             "scope_badge": flow_badge,
-            "subtext": f"🍏 {_safe_int(period_ios_downloads)} iOS • 🤖 {_safe_int(period_android_downloads)} Android (Ülke toplamıyla %100 eşit)",
+            "subtext": downloads_subtext,
             "tone": "blue",
         },
         {
@@ -559,7 +706,7 @@ def build_executive_summary(
             "value_display": f"{_safe_float(meta_spend_try):,.2f} ₺",
             "scope_type": "flow",
             "scope_badge": flow_badge,
-            "subtext": f"Mağaza Net ROAS: {roas_disp} • Meta CPI: {meta_cpi_disp} ({_safe_int(meta_installs)} kurulum)",
+            "subtext": f"Mağaza Net ROAS: {roas_disp} • Meta CPI: {meta_cpi_disp} ({_safe_int(meta_installs)} kurulum){excl_ig_note}",
             "tone": "amber",
         },
         {
@@ -572,28 +719,30 @@ def build_executive_summary(
             "tone": "amber",
         },
         {
-            "id": "exec_reconciliation",
-            "title": "Çapraz-Sekme Mutabakat",
-            "value_display": f"{audit_passed}/{audit_total} Yeşil" if audit_ok else f"⚠️ {rec_obj.get('mismatches_count', 0)} Sapma",
-            "scope_type": "flow",
-            "scope_badge": flow_badge,
-            "subtext": (
-                "Tüm 7 sekme tek kanonik sözlükle %100 mutabık."
-                if audit_ok
-                else str((rec_obj.get("mismatches") or [{}])[0].get("detail_tr") or "Mutabakat uyarısı var.")
-            ),
-            "tone": "emerald" if audit_ok else "terracotta",
+            "id": "exec_app_active_days",
+            "title": "Uygulama Aktif Gün",
+            "value_display": active_days_val_disp,
+            "scope_type": "stock",
+            "scope_badge": "📅 Canlı Süre",
+            "subtext": active_days_subtext,
+            "tone": active_days_tone,
         },
     ]
 
     return {
         "period": period,
         "period_label": p_lbl,
+        "platform": plat_clean,
         "cards": cards,
         "income_expense_summary": inc_exp,
         "canonical_subscribers_all": all_canonical_subs,
         "canonical_subscribers_period": period_canonical_subs,
         "vip_family_bridge": vip_family_bridge,
+        "reconciliation_summary": {
+            "all_passed": bool(rec_obj.get("all_passed")) if "all_passed" in rec_obj else None,
+            "contracts_passed": _safe_int(rec_obj.get("contracts_passed")),
+            "contracts_checked": _safe_int(rec_obj.get("contracts_checked")),
+        },
     }
 
 
@@ -612,10 +761,15 @@ def attach_reconciliation_to_executive_summary(
     executive_summary: Dict[str, Any],
     reconciliation_audit: Dict[str, Any],
 ) -> None:
-    """Bağımsız üretilen çapraz-sekme mutabakat sonucunu 9. karta (exec_reconciliation) yansıtır."""
+    """Bağımsız üretilen çapraz-sekme mutabakat sonucunu özete ve varsa 9. karta (exec_reconciliation) yansıtır."""
     audit_ok = bool(reconciliation_audit.get("all_passed"))
     audit_passed = _safe_int(reconciliation_audit.get("contracts_passed"))
     audit_total = _safe_int(reconciliation_audit.get("contracts_checked"))
+    executive_summary["reconciliation_summary"] = {
+        "all_passed": audit_ok,
+        "contracts_passed": audit_passed,
+        "contracts_checked": audit_total,
+    }
     for card in executive_summary.get("cards") or []:
         if card.get("id") == "exec_reconciliation":
             card["value_display"] = (

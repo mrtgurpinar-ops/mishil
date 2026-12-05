@@ -1,6 +1,6 @@
 import asyncio
 import concurrent.futures
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 import html
 import hashlib
 import hmac
@@ -19,7 +19,7 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
-from collections import Counter
+from collections import Counter, defaultdict
 from types import SimpleNamespace
 from typing import Optional, Dict, Any, List, NamedTuple, Tuple
 from urllib.parse import quote
@@ -240,6 +240,23 @@ FX_RATES_TO_TRY: Dict[str, float] = {
 APPLE_TRENDS_USD_TRY_RATE: float = float(
     os.environ.get("MISIL_APPLE_USD_TRY", os.environ.get("MISIL_FX_USD_TRY", "42.85"))
 )
+APPLE_TRENDS_USD_TRY_RATE_SOURCE: str = (
+    "env_override"
+    if (os.environ.get("MISIL_APPLE_USD_TRY") or os.environ.get("MISIL_FX_USD_TRY"))
+    else "default_fallback"
+)
+_CURRENCY_FALLBACK_LOCK = threading.Lock()
+_CURRENCY_FALLBACK_CODES: set = set()
+
+
+def _safe_inline_json(obj: Any) -> str:
+    """HTML <script> bloğu içine gömülen JSON'larda XSS / </script> kırılmasını önler."""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _convert_try_to_usd(amount_try: float) -> float:
@@ -901,7 +918,13 @@ def authorize_admin_request(
 
 def _convert_to_try(amount: float, currency_code: Optional[str]) -> float:
     ccy = (currency_code or "TRY").strip().upper()
-    rate = FX_RATES_TO_TRY.get(ccy, 1.0)
+    if ccy not in FX_RATES_TO_TRY:
+        logger.warning("Unknown currency code '%s' defaulted to 1.0 TRY", ccy)
+        with _CURRENCY_FALLBACK_LOCK:
+            _CURRENCY_FALLBACK_CODES.add(ccy)
+        rate = 1.0
+    else:
+        rate = FX_RATES_TO_TRY[ccy]
     return round(float(amount or 0.0) * rate, 2)
 
 
@@ -8263,6 +8286,10 @@ def _build_analytics_summary(
         "matured_trial_to_paid_cvr_pct": matured_cvr_pct,
         "matured_trial_to_paid_cvr_str": matured_cvr_str,
         "renewal_forecast_calendar": renewal_calendar_serialized,
+        "fx_source": APPLE_TRENDS_USD_TRY_RATE_SOURCE,
+        "pricing_source": "dynamic_store_ledger_with_catalog_fallback",
+        "currency_fallback_used": bool(_CURRENCY_FALLBACK_CODES),
+        "currency_fallback_codes": sorted(_CURRENCY_FALLBACK_CODES),
     }
 
     # ========================================================================
@@ -9277,20 +9304,38 @@ def _build_analytics_summary(
 
     ab_campaign_state = _get_ab_intro_campaign_mode_state(db)
     configured_ab_mode = str(ab_campaign_state.get("active_mode") or "group_a").strip().lower()
-    ab_split_meta = build_ab_split_ratio_meta(configured_ab_mode)
+    and_ab_mode = str(ab_campaign_state.get("android_active_mode") or configured_ab_mode).strip().lower()
+    ios_ab_mode = str(ab_campaign_state.get("ios_active_mode") or configured_ab_mode).strip().lower()
+    ab_split_meta = build_ab_split_ratio_meta(
+        configured_ab_mode,
+        android_mode=and_ab_mode,
+        ios_mode=ios_ab_mode,
+    )
+    ab_split_meta_ios = build_ab_split_ratio_meta(ios_ab_mode)
+    ab_split_meta_android = build_ab_split_ratio_meta(and_ab_mode)
     ab_experiment_all = _build_ab_experiment_comparison("all")
     ab_experiment_ios = _build_ab_experiment_comparison("ios")
     ab_experiment_android = _build_ab_experiment_comparison("android")
-    for _ab_d in (ab_experiment_all, ab_experiment_ios, ab_experiment_android):
+    for _ab_d, _ab_meta_p, _eff_mode in (
+        (ab_experiment_all, ab_split_meta, configured_ab_mode),
+        (ab_experiment_ios, ab_split_meta_ios, ios_ab_mode),
+        (ab_experiment_android, ab_split_meta_android, and_ab_mode),
+    ):
         _ab_d["campaign_mode_state"] = ab_campaign_state
-        _ab_d["split_ratio"] = ab_split_meta["split_ratio"]
-        _ab_d["is_ab_comparison_active"] = ab_split_meta["is_ab_comparison_active"]
-        _ab_d["mode_short_label"] = ab_split_meta["mode_short_label"]
-        if configured_ab_mode == "group_b" and int((_ab_d.get("group_b") or {}).get("started_subs_count", 0) or 0) == 0:
+        _ab_d["split_ratio"] = _ab_meta_p["split_ratio"]
+        _ab_d["is_ab_comparison_active"] = _ab_meta_p["is_ab_comparison_active"]
+        _ab_d["mode_short_label"] = _ab_meta_p["mode_short_label"]
+        if _eff_mode == "group_b" and int((_ab_d.get("group_b") or {}).get("started_subs_count", 0) or 0) == 0:
             _ab_d["winner_badge"] = "🎁 Grup B Aktif (30 Gün ₺0 Ücretsiz) • 🔥 Grup A Pasif"
             _ab_d["winner_diagnosis_tr"] = (
                 "🎁 Grup B (İlk Ay Ücretsiz • 30 Gün 0 ₺ ➔ 149.99 ₺/ay) kokpit üzerinden canlıya alındı; "
                 "yeni aboneler 30 günlük ücretsiz deneme havuzuna ve Meta StartTrial hunisine kaydediliyor."
+            )
+        elif _eff_mode == "mixed":
+            _ab_d["winner_badge"] = _ab_meta_p["mode_short_label"]
+            _ab_d["winner_diagnosis_tr"] = (
+                f"Karma platform dağılımı aktif: {_ab_meta_p['split_ratio']}. "
+                "Her platform kendi mağaza kurgusuyla ayrı ayrı izlenir."
             )
     ab_experiment_by_platform = {
         "all": ab_experiment_all,
@@ -10445,6 +10490,13 @@ def _build_analytics_summary(
             if all_audit_passed
             else f"⚠️ Veri Denetimi ({contracts_passed_cnt}/{contracts_checked_cnt} Kontrat)"
         ),
+        "provenance": {
+            "fx_source": APPLE_TRENDS_USD_TRY_RATE_SOURCE,
+            "fx_usd_try_rate": APPLE_TRENDS_USD_TRY_RATE,
+            "pricing_source": "dynamic_store_ledger_with_catalog_fallback",
+            "currency_fallback_used": bool(_CURRENCY_FALLBACK_CODES),
+            "currency_fallback_codes": sorted(_CURRENCY_FALLBACK_CODES),
+        },
         "contracts": audit_contracts_map,
     }
 
@@ -10682,6 +10734,84 @@ def _build_analytics_summary(
         else (round(meta_spend_usd * APPLE_TRENDS_USD_TRY_RATE, 2) if period == "all" else 0.0)
     )
     exec_period_non_meta_spend_try = round(non_meta_manual_spend_usd * APPLE_TRENDS_USD_TRY_RATE, 2) if period == "all" else 0.0
+
+    # Güvenilir uygulama lansman tarihi & aktif gün hesabı (epoch / sahte test tarihlerini dışlamak için >= 2026-01-01)
+    def _compute_app_active_days(
+        s_rows: List[Any],
+        l_rows: List[Dict[str, Any]],
+        ref_today: Any,
+    ) -> Tuple[Optional[str], Optional[int]]:
+        env_launch = os.environ.get("MISIL_APP_LAUNCH_DATE", "").strip()[:10]
+        min_valid_dt = date(2026, 1, 1)
+        if len(env_launch) == 10:
+            try:
+                env_dt = datetime.strptime(env_launch, "%Y-%m-%d").date()
+                if env_dt <= ref_today:
+                    return (env_dt.isoformat(), max(1, (ref_today - env_dt).days + 1))
+            except Exception:
+                pass
+        cand_dts: List[date] = []
+        for s_r in s_rows:
+            s_ds = str(getattr(s_r, "metric_date", "") or "").strip()[:10]
+            has_act = (
+                int(getattr(s_r, "downloads_total", None) or getattr(s_r, "first_time_downloads", 0) or 0) > 0
+                or int(getattr(s_r, "impressions", 0) or 0) > 0
+                or int(getattr(s_r, "page_views", 0) or 0) > 0
+            )
+            if len(s_ds) == 10 and has_act:
+                try:
+                    d_parsed = datetime.strptime(s_ds, "%Y-%m-%d").date()
+                    if min_valid_dt <= d_parsed <= ref_today:
+                        cand_dts.append(d_parsed)
+                except Exception:
+                    pass
+        for l_it in l_rows:
+            l_ds = str(l_it.get("started_date") or "").strip()[:10]
+            if len(l_ds) == 10:
+                try:
+                    d_parsed = datetime.strptime(l_ds, "%Y-%m-%d").date()
+                    if min_valid_dt <= d_parsed <= ref_today:
+                        cand_dts.append(d_parsed)
+                except Exception:
+                    pass
+        if not cand_dts:
+            return (None, None)
+        earliest_d = min(cand_dts)
+        return (earliest_d.isoformat(), max(1, (ref_today - earliest_d).days + 1))
+
+    app_launch_date_str, app_active_days = _compute_app_active_days(
+        daily_db_rows,
+        subscriber_ledger_list,
+        now_tr.date(),
+    )
+    all_time_downloads_avg_base = int(
+        sum(
+            int(getattr(m_r, "downloads_total", None) or getattr(m_r, "first_time_downloads", 0) or 0)
+            for m_r in daily_db_rows
+        )
+        or (apple_downloads + google_play_downloads if period == "all" else total_cumulative_downloads)
+    )
+    all_time_net_avg_base = float(financial_ledger.get("realized_net_proceeds_try", 0.0) or 0.0)
+    all_time_plat_dl_map = {
+        "ios": int(
+            sum(
+                int(getattr(m_r, "downloads_total", None) or getattr(m_r, "first_time_downloads", 0) or 0)
+                for m_r in daily_db_rows
+                if str(getattr(m_r, "platform", "") or "").lower() == "ios"
+            )
+            or apple_downloads
+        ),
+        "android": int(
+            sum(
+                int(getattr(m_r, "downloads_total", None) or getattr(m_r, "first_time_downloads", 0) or 0)
+                for m_r in daily_db_rows
+                if str(getattr(m_r, "platform", "") or "").lower() == "android"
+            )
+            or google_play_downloads
+        ),
+    }
+
+    all_ar_trials_cnt = int(all_canonical_subs.get("trial_auto_renewing", 0) or 0)
     executive_summary = build_executive_summary(
         period=period,
         period_label=period_label,
@@ -10704,6 +10834,15 @@ def _build_analytics_summary(
         reconciliation_audit=None,
         fx_usd_try_rate=APPLE_TRENDS_USD_TRY_RATE,
         non_meta_ad_spend_try=exec_period_non_meta_spend_try,
+        pipeline_trial_mrr_net_try=float(financial_ledger.get("pipeline_7d_monthly_mrr_net_try", 0.0) or 0.0),
+        projected_total_mrr_net_try=float(financial_ledger.get("projected_total_mrr_net_try", 0.0) or 0.0),
+        auto_renewing_trials_count=all_ar_trials_cnt,
+        app_launch_date_str=app_launch_date_str,
+        app_active_days=app_active_days,
+        all_time_downloads_for_avg=all_time_downloads_avg_base,
+        all_time_net_try_for_avg=all_time_net_avg_base,
+        platform_key="all",
+        unknown_meta_spend_excluded_try=0.0,
     )
     exec_inc_exp_card = next(
         (c for c in (executive_summary.get("cards") or []) if c.get("id") == "exec_income_expense_net"),
@@ -10726,6 +10865,8 @@ def _build_analytics_summary(
         tab1_cancelled_hard=int(platform_split["all"]["cancelled_vip_count"] or 0),
         ab_active_mode=configured_ab_mode,
         ab_split_ratio=str(ab_experiment_all.get("split_ratio") or ""),
+        ab_android_mode=and_ab_mode,
+        ab_ios_mode=ios_ab_mode,
         meta_installs=int(meta_ads_live.get("installs", 0) or 0),
         meta_cpi_try=meta_ads_live.get("cpi_try"),
         fl_paid_total=int(financial_ledger.get("paid_subs_count", 0) or 0),
@@ -10738,6 +10879,480 @@ def _build_analytics_summary(
         non_meta_ad_spend_try=exec_period_non_meta_spend_try,
     )
     attach_reconciliation_to_executive_summary(executive_summary, cross_tab_reconciliation_audit)
+
+    # Platform Bazlı Finans, Gelir-Gider, ROAS ve 9 Kartlık Karar Özeti (all / ios / android)
+    unknown_meta_spend_excl = round(float((meta_by_platform.get("unknown") or {}).get("spend_try", 0.0) or 0.0), 2)
+    bfd_items_all = list(bfd_built.get("items") or [])
+
+    def _build_platform_financial_bundle(plat_k: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if plat_k == "all":
+            all_fl = {
+                "platform": "all",
+                "realized_gross_try": round(float(financial_ledger["realized_gross_try"] if period == "all" else financial_ledger["period_realized_gross_try"]), 2),
+                "realized_net_try": round(float(financial_ledger["realized_net_proceeds_try"] if period == "all" else financial_ledger["period_realized_net_proceeds_try"]), 2),
+                "period_7d_net_try": round(float(win_7d.get("net_try", 0.0) or 0.0), 2),
+                "paid_subs_count": int(financial_ledger["paid_subs_count"] if period == "all" else financial_ledger["period_paid_subs_count"]),
+                "all_paid_subs_count": int(financial_ledger.get("paid_subs_count", 0) or 0),
+                "auto_renewing_paid_subs_count": int(financial_ledger.get("auto_renewing_paid_subs_count", 0) or 0),
+                "non_renewing_paid_subs_count": int(financial_ledger.get("non_renewing_paid_subs_count", 0) or 0),
+                "paid_countries_count": int(paid_countries_count),
+                "vip_countries_count": int(vip_countries_count),
+                "download_countries_count": int(download_countries_count),
+                "reconciling_trials_count": int(reconciling_7d_cnt),
+                "reconciling_mrr_net_try": round(float(reconciling_7d_net), 2),
+                "pipeline_trials_count": int(intro_trial_cnt),
+                "pipeline_mrr_net_try": round(float(pipeline_7d_net), 2),
+                "pipeline_monthly_mrr_net_try": round(float(pipeline_7d_monthly_mrr_net), 2),
+                "pipeline_mrr_gross_try": round(float(pipeline_7d_gross), 2),
+                "active_30d_trials_count": int(financial_ledger.get("active_30d_trials_count", 0) or 0),
+                "active_30d_mrr_net_try": round(float(financial_ledger.get("active_30d_mrr_net_try", 0.0) or 0.0), 2),
+                "active_legacy_7d_trials_count": int(financial_ledger.get("active_legacy_7d_trials_count", 0) or 0),
+                "active_legacy_7d_mrr_net_try": round(float(financial_ledger.get("active_legacy_7d_mrr_net_try", 0.0) or 0.0), 2),
+                "stock_active_mrr_net_try": round(float(active_paid_mrr_net), 2),
+                "projected_total_mrr_net_try": round(float(financial_ledger.get("projected_total_mrr_net_try", 0.0) or 0.0), 2),
+                "meta_spend_try": round(float(exec_period_meta_spend_try), 2),
+                "meta_installs": int(meta_ads_live.get("installs", 0) or 0),
+                "meta_cpi_try": meta_ads_live.get("cpi_try"),
+                "meta_purchases": int(meta_ads_live.get("purchases", 0) or 0),
+                "meta_cpa_try": meta_ads_live.get("cpa_try"),
+                "meta_clicks": int(meta_ads_live.get("clicks", 0) or 0),
+                "meta_link_clicks": int(meta_ads_live.get("link_clicks", 0) or 0),
+                "meta_ctr_pct": meta_ads_live.get("ctr_pct"),
+                "meta_store_net_roas": meta_ads_live.get("store_net_roas"),
+                "unknown_meta_spend_excluded_try": 0.0,
+                "unknown_meta_spend_try": unknown_meta_spend_excl,
+                "non_meta_ad_spend_try": round(float(exec_period_non_meta_spend_try), 2),
+                "net_profit_vs_meta_try": meta_ads_live.get("net_profit_try_vs_meta"),
+                "active_vip_count": int(active_vip_total),
+                "total_records_count": len(subscriber_ledger_list),
+                "cancelled_subs_count": int(cancelled_cnt),
+                "churn_rate_pct": float(all_churn_rate_pct),
+            }
+            return (all_fl, executive_summary)
+
+        p_all_items = [
+            sl for sl in subscriber_ledger_list
+            if ("android" if str(sl.get("platform") or "ios").lower() == "android" else "ios") == plat_k
+        ]
+        p_per_items = (
+            p_all_items
+            if period == "all"
+            else [
+                sl for sl in p_all_items
+                if (
+                    _in_period_window(
+                        str(sl.get("started_date") or "").strip()[:10],
+                        plat_k,
+                        period,
+                        is_t0_bridge=(plat_k == "ios" and str(sl.get("subscriber_id") or "").startswith("RC_T0_")),
+                    )
+                    or _in_period_window(
+                        str(sl.get("converted_or_renewed_date") or sl.get("started_date") or "").strip()[:10],
+                        plat_k,
+                        period,
+                        is_t0_bridge=(plat_k == "ios" and str(sl.get("subscriber_id") or "").startswith("RC_T0_")),
+                    )
+                )
+            ]
+        )
+        p_all_canon = build_canonical_subscriber_snapshot(p_all_items)
+        p_per_canon = build_canonical_subscriber_snapshot(p_per_items)
+        p_act_babies = sum(
+            1 for bi in bfd_items_all
+            if bool(bi.get("is_account_active", bi.get("vip_active")))
+            and str(bi.get("platform") or "all").lower() == plat_k
+        )
+        p_tot_babies = sum(
+            1 for bi in bfd_items_all
+            if str(bi.get("platform") or "all").lower() == plat_k
+        )
+        p_vfb = build_vip_family_bridge(
+            entitled_vip_count=int(p_all_canon.get("currently_entitled_vip_total", 0) or 0),
+            active_vip_babies_count=p_act_babies,
+            total_babies_count=p_tot_babies,
+            passive_babies_count=max(0, p_tot_babies - p_act_babies),
+        )
+        p_gross_period = float(
+            plat_fin[plat_k]["realized_gross"]
+            if period == "all"
+            else win_selected.get(f"{plat_k}_gross_try", 0.0)
+        )
+        p_net_period = float(
+            plat_fin[plat_k]["realized_net"]
+            if period == "all"
+            else win_selected.get(f"{plat_k}_net_try", 0.0)
+        )
+        p_paid_period_cnt = 0
+        for lr_p in ledger_rows_db:
+            l_pl_p = "android" if (lr_p.platform or "ios").lower() == "android" else "ios"
+            if l_pl_p != plat_k:
+                continue
+            tx_d_p = (lr_p.converted_or_renewed_date or lr_p.started_date or "").strip()[:10]
+            is_t0_p = l_pl_p == "ios" and str(lr_p.subscriber_id or "").startswith("RC_T0_")
+            if float(lr_p.customer_price_try or 0.0) > 0 and (
+                period == "all" or _in_period_window(tx_d_p, l_pl_p, period, is_t0_bridge=is_t0_p)
+            ):
+                p_paid_period_cnt += 1
+
+        p_stock_mrr_net = round(float(plat_fin[plat_k]["paid_mrr_net"]), 2)
+        p_trial_mrr_net = round(float(plat_fin[plat_k]["pipeline_mrr_net"]), 2)
+        p_proj_mrr_net = round(p_stock_mrr_net + p_trial_mrr_net, 2)
+        p_meta_b = meta_by_platform.get(plat_k) or {}
+        p_meta_sp = round(float(p_meta_b.get("spend_try", 0.0) or 0.0), 2)
+        if (not has_live_meta_api_data) and period == "all" and plat_k == "ios":
+            p_meta_sp = round(meta_spend_usd * APPLE_TRENDS_USD_TRY_RATE, 2)
+        p_meta_ins = int(p_meta_b.get("installs", 0) or 0)
+        p_meta_cpi = p_meta_b.get("cpi_try")
+        p_roas = _meta_safe_ratio(p_net_period, p_meta_sp)
+        p_non_meta_sp = round(asa_spend_usd * APPLE_TRENDS_USD_TRY_RATE, 2) if (plat_k == "ios" and period == "all") else 0.0
+        p_ab_m = ab_split_meta_ios if plat_k == "ios" else ab_split_meta_android
+        p_ab_exp_d = ab_experiment_ios if plat_k == "ios" else ab_experiment_android
+        p_new_mrr_per = float(ios_mrr_net if plat_k == "ios" else and_mrr_net)
+
+        p_exec_obj = build_executive_summary(
+            period=period,
+            period_label=period_label,
+            period_net_try=round(p_net_period, 2),
+            period_gross_try=round(p_gross_period, 2),
+            period_paid_count=p_paid_period_cnt,
+            stock_active_mrr_net_try=p_stock_mrr_net,
+            period_new_mrr_net_try=p_new_mrr_per,
+            all_canonical_subs=p_all_canon,
+            period_canonical_subs=p_per_canon,
+            period_downloads=int(apple_downloads if plat_k == "ios" else google_play_downloads),
+            period_ios_downloads=int(apple_downloads if plat_k == "ios" else 0),
+            period_android_downloads=int(google_play_downloads if plat_k == "android" else 0),
+            meta_spend_try=p_meta_sp,
+            meta_installs=p_meta_ins,
+            meta_cpi_try=p_meta_cpi,
+            meta_store_net_roas=p_roas,
+            ab_meta=p_ab_m,
+            vip_family_bridge=p_vfb,
+            reconciliation_audit=cross_tab_reconciliation_audit,
+            fx_usd_try_rate=APPLE_TRENDS_USD_TRY_RATE,
+            non_meta_ad_spend_try=p_non_meta_sp,
+            pipeline_trial_mrr_net_try=p_trial_mrr_net,
+            projected_total_mrr_net_try=p_proj_mrr_net,
+            auto_renewing_trials_count=int(p_all_canon.get("trial_auto_renewing", 0) or 0),
+            app_launch_date_str=app_launch_date_str,
+            app_active_days=app_active_days,
+            all_time_downloads_for_avg=int(all_time_plat_dl_map.get(plat_k, 0)),
+            all_time_net_try_for_avg=float(plat_fin[plat_k]["realized_net"]),
+            platform_key=plat_k,
+            unknown_meta_spend_excluded_try=unknown_meta_spend_excl,
+        )
+        p_paid_countries = len({
+            str(s_i.get("country") or "TR").strip().upper()
+            for s_i in p_all_items
+            if float(s_i.get("customer_price_try") or 0.0) > 0
+        })
+        p_vip_countries = len({
+            str(s_i.get("country") or "TR").strip().upper()
+            for s_i in p_all_items
+            if s_i.get("status") != "cancelled" and not bool(s_i.get("is_expired_paid"))
+        })
+        p_reconc_trials = [
+            s_i for s_i in p_all_items
+            if s_i.get("lifecycle_stage") in ("reconciling_trial", "trial_matured_reconciling")
+        ]
+        p_gb_act = p_ab_exp_d.get("group_b_free_trial_1m") or {}
+        p_leg_act = p_ab_exp_d.get("legacy_and_other") or {}
+        p_paid_tot_cnt = int(plat_fin[plat_k]["paid_cnt"])
+        p_paid_ar_cnt = int(plat_fin[plat_k]["auto_renew_paid_cnt"])
+        p_paid_nr_cnt = int(plat_fin[plat_k]["non_renew_paid_cnt"])
+        p_fl_summary = {
+            "platform": plat_k,
+            "realized_gross_try": round(p_gross_period, 2),
+            "realized_net_try": round(p_net_period, 2),
+            "period_7d_net_try": round(float(win_7d.get(f"{plat_k}_net_try", 0.0) or 0.0), 2),
+            "paid_subs_count": p_paid_period_cnt if period != "all" else p_paid_tot_cnt,
+            "all_paid_subs_count": p_paid_tot_cnt,
+            "auto_renewing_paid_subs_count": p_paid_ar_cnt,
+            "non_renewing_paid_subs_count": p_paid_nr_cnt,
+            "paid_countries_count": p_paid_countries,
+            "vip_countries_count": p_vip_countries,
+            "download_countries_count": max(p_vip_countries, 1 if (apple_downloads if plat_k == "ios" else google_play_downloads) > 0 else 0),
+            "reconciling_trials_count": len(p_reconc_trials),
+            "reconciling_mrr_net_try": round(sum(float(x.get("expected_next_proceeds_try") or 0.0) for x in p_reconc_trials), 2),
+            "pipeline_trials_count": int(plat_fin[plat_k]["trial_cnt"]),
+            "pipeline_mrr_net_try": round(float(plat_fin[plat_k]["pipeline_net"]), 2),
+            "pipeline_monthly_mrr_net_try": p_trial_mrr_net,
+            "pipeline_mrr_gross_try": round(float(plat_fin[plat_k]["pipeline_gross"]), 2),
+            "active_30d_trials_count": int(p_gb_act.get("active_trials_count", 0) or 0),
+            "active_30d_mrr_net_try": round(float(p_gb_act.get("pipeline_trial_mrr_net_try", 0.0) or 0.0), 2),
+            "active_legacy_7d_trials_count": int(p_leg_act.get("legacy_7d_active_trials_count", 0) or 0),
+            "active_legacy_7d_mrr_net_try": round(float(p_leg_act.get("pipeline_trial_mrr_net_try", 0.0) or 0.0), 2),
+            "stock_active_mrr_net_try": p_stock_mrr_net,
+            "projected_total_mrr_net_try": p_proj_mrr_net,
+            "meta_spend_try": p_meta_sp,
+            "meta_installs": p_meta_ins,
+            "meta_cpi_try": p_meta_cpi,
+            "meta_purchases": int(p_meta_b.get("purchases", 0) or 0),
+            "meta_cpa_try": p_meta_b.get("cpa_try"),
+            "meta_clicks": int(p_meta_b.get("clicks", 0) or 0),
+            "meta_link_clicks": int(p_meta_b.get("link_clicks", 0) or 0),
+            "meta_ctr_pct": p_meta_b.get("ctr_pct"),
+            "meta_store_net_roas": p_roas,
+            "unknown_meta_spend_excluded_try": unknown_meta_spend_excl,
+            "unknown_meta_spend_try": unknown_meta_spend_excl,
+            "non_meta_ad_spend_try": p_non_meta_sp,
+            "net_profit_vs_meta_try": round(p_net_period - p_meta_sp, 2) if p_meta_sp > 0 else None,
+            "active_vip_count": int(ios_active_cnt if plat_k == "ios" else and_active_cnt),
+            "total_records_count": int(ios_total_rec if plat_k == "ios" else and_total_rec),
+            "cancelled_subs_count": int(ios_cancelled_cnt if plat_k == "ios" else and_cancelled_cnt),
+            "churn_rate_pct": float(ios_churn_rate_pct if plat_k == "ios" else and_churn_rate_pct),
+        }
+        return (p_fl_summary, p_exec_obj)
+
+    fl_by_plat: Dict[str, Any] = {}
+    exec_by_plat: Dict[str, Any] = {}
+    inc_exp_by_plat: Dict[str, Any] = {}
+    for pk_item in ("all", "ios", "android"):
+        fl_p_obj, exec_p_obj = _build_platform_financial_bundle(pk_item)
+        fl_by_plat[pk_item] = fl_p_obj
+        exec_by_plat[pk_item] = exec_p_obj
+        inc_exp_by_plat[pk_item] = exec_p_obj["income_expense_summary"]
+        if pk_item in platform_split:
+            platform_split[pk_item]["executive_cards"] = exec_p_obj["cards"]
+            platform_split[pk_item]["financial_summary"] = fl_p_obj
+            platform_split[pk_item]["income_expense_summary"] = exec_p_obj["income_expense_summary"]
+
+    # Tab 8 Analiz & Raporlar için %100 Canlı, PII'sız ve 90 Gün / Top-10 Sınırlı SVG Grafik Serileri
+    def _build_analytics_reports_payload() -> Dict[str, Any]:
+        meta_spend_by_day_plat: Dict[str, Dict[str, float]] = {
+            "all": defaultdict(float),
+            "ios": defaultdict(float),
+            "android": defaultdict(float),
+        }
+        for mr in period_meta_rows:
+            m_dt_s = str(getattr(mr, "metric_date", "") or "").strip()[:10]
+            if len(m_dt_s) != 10:
+                continue
+            m_pl = str(getattr(mr, "platform", "unknown") or "unknown").strip().lower()
+            sp_v = float(getattr(mr, "spend_try", 0.0) or 0.0)
+            meta_spend_by_day_plat["all"][m_dt_s] += sp_v
+            if m_pl == "ios":
+                meta_spend_by_day_plat["ios"][m_dt_s] += sp_v
+            elif m_pl == "android":
+                meta_spend_by_day_plat["android"][m_dt_s] += sp_v
+
+        rev_net_by_day_plat: Dict[str, Dict[str, float]] = {
+            "all": defaultdict(float),
+            "ios": defaultdict(float),
+            "android": defaultdict(float),
+        }
+        for lr_r in ledger_rows_db:
+            l_pl_r = "android" if (lr_r.platform or "ios").lower() == "android" else "ios"
+            tx_r = (lr_r.converted_or_renewed_date or lr_r.started_date or "").strip()[:10]
+            if len(tx_r) != 10:
+                continue
+            if float(lr_r.customer_price_try or 0.0) <= 0:
+                continue
+            is_t0_r = l_pl_r == "ios" and str(lr_r.subscriber_id or "").startswith("RC_T0_")
+            if period != "all" and not _in_period_window(tx_r, l_pl_r, period, is_t0_bridge=is_t0_r):
+                continue
+            _, d_amt_r = _resolve_single_window_tx_amount(lr_r, period, l_pl_r)
+            rev_net_by_day_plat["all"][tx_r] += float(d_amt_r or 0.0)
+            rev_net_by_day_plat[l_pl_r][tx_r] += float(d_amt_r or 0.0)
+
+        tl_by_date: Dict[str, Dict[str, Any]] = {
+            str(td.get("date") or "")[:10]: td
+            for td in timeline_days
+            if len(str(td.get("date") or "")) == 10
+        }
+        rep_dates_set = set(tl_by_date.keys())
+        for pk_s in ("all", "ios", "android"):
+            rep_dates_set.update(meta_spend_by_day_plat[pk_s].keys())
+            rep_dates_set.update(rev_net_by_day_plat[pk_s].keys())
+        sorted_rep_dates = sorted(d for d in rep_dates_set if len(d) == 10 and d <= today_str)
+        if len(sorted_rep_dates) > 90:
+            sorted_rep_dates = sorted_rep_dates[-90:]
+
+        daily_by_plat: Dict[str, List[Dict[str, Any]]] = {"all": [], "ios": [], "android": []}
+        for pk_s in ("all", "ios", "android"):
+            dl_window: List[int] = []
+            series_out: List[Dict[str, Any]] = []
+            for d_s in sorted_rep_dates:
+                td_o = tl_by_date.get(d_s) or {}
+                d_ios = int(td_o.get("daily_ios_downloads", 0) or 0)
+                d_and = int(td_o.get("daily_android_downloads", 0) or 0)
+                d_dl = (d_ios + d_and) if pk_s == "all" else (d_ios if pk_s == "ios" else d_and)
+                dl_window.append(d_dl)
+                if len(dl_window) > 7:
+                    dl_window.pop(0)
+                ma7 = round(sum(dl_window) / float(len(dl_window)), 1)
+                net_r = round(float(rev_net_by_day_plat[pk_s].get(d_s, 0.0) or 0.0), 2)
+                ad_sp = round(float(meta_spend_by_day_plat[pk_s].get(d_s, 0.0) or 0.0), 2)
+                lbl_s = td_o.get("label")
+                if not lbl_s:
+                    try:
+                        d_p = datetime.strptime(d_s, "%Y-%m-%d").date()
+                        lbl_s = f"{d_p.day:02d} {_TR_MONTHS.get(d_p.month, '')}"
+                    except Exception:
+                        lbl_s = d_s[5:]
+                series_out.append({
+                    "date": d_s,
+                    "label": str(lbl_s),
+                    "downloads": d_dl,
+                    "ios_downloads": d_ios if pk_s != "android" else 0,
+                    "android_downloads": d_and if pk_s != "ios" else 0,
+                    "ma7_downloads": ma7,
+                    "net_revenue_try": net_r,
+                    "ad_spend_try": ad_sp,
+                    "net_cashflow_try": round(net_r - ad_sp, 2),
+                })
+            daily_by_plat[pk_s] = series_out
+
+        # Country Top 10 + Diğer (PII yok)
+        sorted_countries = sorted(
+            country_revenue_breakdown,
+            key=lambda x: (float(x.get("realized_net_try") or 0.0), int(x.get("downloads") or 0)),
+            reverse=True,
+        )
+        country_top10: List[Dict[str, Any]] = []
+        other_dl = 0
+        other_net = 0.0
+        other_gross = 0.0
+        for idx_c, c_it in enumerate(sorted_countries):
+            if idx_c < 10:
+                country_top10.append({
+                    "code": str(c_it.get("code") or "TR"),
+                    "name": str(c_it.get("name") or c_it.get("code") or "TR"),
+                    "downloads": int(c_it.get("downloads") or 0),
+                    "net_try": round(float(c_it.get("realized_net_try") or 0.0), 2),
+                    "gross_try": round(float(c_it.get("realized_gross_try") or 0.0), 2),
+                })
+            else:
+                other_dl += int(c_it.get("downloads") or 0)
+                other_net = round(other_net + float(c_it.get("realized_net_try") or 0.0), 2)
+                other_gross = round(other_gross + float(c_it.get("realized_gross_try") or 0.0), 2)
+        if other_dl > 0 or other_net > 0 or other_gross > 0:
+            country_top10.append({
+                "code": "OTHER",
+                "name": "Diğer Ülkeler",
+                "downloads": other_dl,
+                "net_try": other_net,
+                "gross_try": other_gross,
+            })
+
+        def _mrr_comp_for(pk_s: str) -> Dict[str, Any]:
+            fl_p = fl_by_plat[pk_s]
+            non_ren_risk = 0.0
+            non_ren_cnt = 0
+            for lr_m in subscriber_ledger_list:
+                l_pl_m = "android" if str(lr_m.get("platform") or "ios").lower() == "android" else "ios"
+                if pk_s != "all" and l_pl_m != pk_s:
+                    continue
+                if lr_m.get("status") in ("paid_active", "intro_free_trial") and not bool(lr_m.get("auto_renew_enabled", True)) and not bool(lr_m.get("is_expired_paid")):
+                    non_ren_cnt += 1
+                    m_div = 12.0 if bool(lr_m.get("is_annual_product")) else 1.0
+                    base_n = float(lr_m.get("expected_next_proceeds_try") or lr_m.get("developer_proceeds_try") or 0.0)
+                    non_ren_risk += (base_n / m_div)
+            ex_c = next((c for c in (exec_by_plat[pk_s].get("cards") or []) if c.get("id") == "exec_stock_mrr"), {})
+            return {
+                "paid_auto_renew_try": round(float(fl_p.get("stock_active_mrr_net_try", 0.0) or 0.0), 2),
+                "trial_group_b_try": round(float(fl_p.get("pipeline_monthly_mrr_net_try", fl_p.get("pipeline_mrr_net_try", 0.0)) or 0.0), 2),
+                "non_renewing_risk_try": round(non_ren_risk, 2),
+                "projected_total_try": round(float(ex_c.get("projected_total_mrr_net_try", fl_p.get("projected_total_mrr_net_try", 0.0)) or 0.0), 2),
+                "paid_ar_cnt": int(fl_p.get("auto_renewing_paid_subs_count", 0) or 0),
+                "trial_ar_cnt": int(
+                    (all_ar_trials_cnt if pk_s == "all" else build_canonical_subscriber_snapshot(
+                        [x for x in subscriber_ledger_list if ("android" if str(x.get("platform") or "ios").lower() == "android" else "ios") == pk_s]
+                    ).get("trial_auto_renewing", 0))
+                    or 0
+                ),
+                "non_renew_cnt": non_ren_cnt,
+            }
+
+        def _roas_list_for(pk_s: str) -> List[Dict[str, Any]]:
+            rows_r: List[Dict[str, Any]] = []
+            if pk_s in ("all", "ios"):
+                fi = fl_by_plat["ios"]
+                rows_r.append({
+                    "platform": "ios",
+                    "label": "🍏 iOS App Store",
+                    "spend_try": fi["meta_spend_try"],
+                    "net_revenue_try": fi["realized_net_try"],
+                    "roas": fi["meta_store_net_roas"],
+                    "installs": fi["meta_installs"],
+                    "cpi_try": fi["meta_cpi_try"],
+                    "is_unattributed": False,
+                })
+            if pk_s in ("all", "android"):
+                fa = fl_by_plat["android"]
+                rows_r.append({
+                    "platform": "android",
+                    "label": "🤖 Android Play",
+                    "spend_try": fa["meta_spend_try"],
+                    "net_revenue_try": fa["realized_net_try"],
+                    "roas": fa["meta_store_net_roas"],
+                    "installs": fa["meta_installs"],
+                    "cpi_try": fa["meta_cpi_try"],
+                    "is_unattributed": False,
+                })
+            if pk_s == "all" and unknown_meta_spend_excl > 0:
+                rows_r.append({
+                    "platform": "unknown",
+                    "label": "📣 Ortak IG (Platformsuz)",
+                    "spend_try": unknown_meta_spend_excl,
+                    "net_revenue_try": 0.0,
+                    "roas": None,
+                    "installs": int((meta_by_platform.get("unknown") or {}).get("installs", 0) or 0),
+                    "cpi_try": None,
+                    "is_unattributed": True,
+                })
+            return rows_r
+
+        def _ab_funnel_for(pk_s: str) -> Dict[str, Any]:
+            ab_o = ab_experiment_by_platform.get(pk_s) or ab_experiment_all
+            ga = ab_o.get("group_a") or {}
+            gb = ab_o.get("group_b") or {}
+            an = ab_o.get("annual_anchor") or {}
+            return {
+                "mode_short_label": str(ab_o.get("mode_short_label") or ""),
+                "split_ratio": str(ab_o.get("split_ratio") or ""),
+                "group_a": {
+                    "label": "🔥 Grup A (İlk Ay 49,99 ₺)",
+                    "views": int(ga.get("paywall_views", 0) or 0),
+                    "cta": int(ga.get("cta_clicks", 0) or 0),
+                    "started": int(ga.get("started_vip_count", 0) or 0),
+                    "active": int(ga.get("active_vip_count", 0) or 0),
+                    "mrr_try": round(float(ga.get("projected_mrr_net_try", 0.0) or 0.0), 2),
+                    "net_try": round(float(ga.get("realized_net_try", 0.0) or 0.0), 2),
+                },
+                "group_b": {
+                    "label": "🎁 Grup B (30G 0 ₺ Deneme)",
+                    "views": int(gb.get("paywall_views", 0) or 0),
+                    "cta": int(gb.get("cta_clicks", 0) or 0),
+                    "started": int(gb.get("started_vip_count", 0) or 0),
+                    "active": int(gb.get("active_vip_count", 0) or 0),
+                    "mrr_try": round(float(gb.get("projected_mrr_net_try", 0.0) or 0.0), 2),
+                    "net_try": round(float(gb.get("realized_net_try", 0.0) or 0.0), 2),
+                },
+                "annual": {
+                    "label": "👑 Yıllık VIP (599,99 ₺)",
+                    "views": 0,
+                    "cta": 0,
+                    "started": int(an.get("started_vip_count", 0) or 0),
+                    "active": int(an.get("active_vip_count", 0) or 0),
+                    "mrr_try": round(float(an.get("projected_mrr_net_try", 0.0) or 0.0), 2),
+                    "net_try": round(float(an.get("realized_net_try", 0.0) or 0.0), 2),
+                },
+            }
+
+        return {
+            "period": period,
+            "period_label": period_label,
+            "max_days": 90,
+            "daily_by_platform": daily_by_plat,
+            "mrr_composition_by_platform": {p_x: _mrr_comp_for(p_x) for p_x in ("all", "ios", "android")},
+            "platform_roas_by_platform": {p_x: _roas_list_for(p_x) for p_x in ("all", "ios", "android")},
+            "ab_funnel_by_platform": {p_x: _ab_funnel_for(p_x) for p_x in ("all", "ios", "android")},
+            "country_top10": country_top10,
+        }
+
+    analytics_reports = _build_analytics_reports_payload()
+
     result_summary["blended_cpi_try"] = blended_cpi_try
     result_summary["income_expense_summary"] = executive_summary["income_expense_summary"]
     result_summary["canonical_subscribers_all"] = all_canonical_subs
@@ -10745,6 +11360,12 @@ def _build_analytics_summary(
     result_summary["vip_family_bridge"] = vip_family_bridge
     result_summary["cross_tab_reconciliation_audit"] = cross_tab_reconciliation_audit
     result_summary["executive_summary"] = executive_summary
+    result_summary["financial_ledger_by_platform"] = fl_by_plat
+    result_summary["income_expense_by_platform"] = inc_exp_by_plat
+    result_summary["executive_summary_by_platform"] = exec_by_plat
+    result_summary["app_launch_date"] = app_launch_date_str
+    result_summary["app_active_days"] = app_active_days
+    result_summary["analytics_reports"] = analytics_reports
     now_done = time.monotonic()
     with _SUMMARY_CACHE_LOCK:
         _LAST_GOOD_SUMMARY_CACHE[period] = (now_done, _clone_summary_for_response(result_summary))
@@ -13575,7 +14196,7 @@ def analytics_dashboard_page(
     pulse_status_col = "#059669" if pulse_is_active else "var(--text-muted)"
 
     pulse_history_list = s.get("satisfaction_pulse_history") or pulse_info.get("history") or []
-    pulse_history_json_str = json.dumps(pulse_history_list, ensure_ascii=False)
+    pulse_history_json_str = _safe_inline_json(pulse_history_list)
     pulse_history_rows_html = ""
     for idx_ph, ph in enumerate(pulse_history_list):
         ph_pid = html.escape(str(ph.get("pulse_id") or f"pulse_{idx_ph}"))
@@ -14254,7 +14875,9 @@ def analytics_dashboard_page(
     ps_all = ps.get("all") or {}
     ps_ios = ps.get("ios") or {}
     ps_and = ps.get("android") or {}
-    ps_json_str = json.dumps(ps, ensure_ascii=False)
+    ps_json_str = _safe_inline_json(ps)
+    analytics_reports_obj = s.get("analytics_reports") or {}
+    analytics_reports_json_str = _safe_inline_json(analytics_reports_obj)
 
     gp_catalog = s.get("google_play_subscriptions_catalog") or []
     android_subs_in_ledger = [sl for sl in sub_ledger if sl.get("platform") == "android"]
@@ -14312,18 +14935,33 @@ def analytics_dashboard_page(
     # 8 Kartlık Sade Kurucu Özeti (Executive Summary), Gerçek Çapraz-Sekme Mutabakat Rozeti & Tab 6↔Tab 2 Köprüsü
     exec_sum_obj = s.get("executive_summary") or {}
     exec_cards_list = exec_sum_obj.get("cards") or []
-    recon_audit_obj = s.get("cross_tab_reconciliation_audit") or {}
-    recon_all_ok = bool(recon_audit_obj.get("all_passed", True))
-    recon_passed_n = int(recon_audit_obj.get("contracts_passed", 7) or 0)
-    recon_total_n = int(recon_audit_obj.get("contracts_checked", 7) or 7)
-    recon_badge_title = html.escape(str(recon_audit_obj.get("status_badge") or "⚖️ Çapraz Mutabakat"))
-    cross_tab_audit_badge_html = (
-        f'<span class="badge hide-in-pres" id="crossTabReconAuditBadge" '
-        f'style="background:{"rgba(16,185,129,0.14)" if recon_all_ok else "rgba(200,100,70,0.18)"}; '
-        f'color:{"#059669" if recon_all_ok else "#C86446"};" '
-        f'title="{recon_badge_title}">'
-        f'{"⚖️" if recon_all_ok else "⚠️"} {recon_passed_n}/{recon_total_n} Mutabakat</span>'
-    )
+    recon_audit_obj = s.get("cross_tab_reconciliation_audit")
+    recon_pending = (not isinstance(recon_audit_obj, dict)) or ("all_passed" not in recon_audit_obj)
+    if recon_pending:
+        recon_audit_safe = {}
+        recon_all_ok = True
+        recon_passed_n = 0
+        recon_total_n = 7
+        recon_badge_title = "⏳ Çapraz mutabakat denetimi bekleniyor"
+        cross_tab_audit_badge_html = (
+            '<span class="badge hide-in-pres" id="crossTabReconAuditBadge" '
+            'style="background:rgba(100,116,139,0.14); color:#475569;" '
+            'title="⏳ Çapraz mutabakat denetimi bekleniyor">'
+            '⏳ ?/7 Mutabakat Bekleniyor</span>'
+        )
+    else:
+        recon_audit_safe = recon_audit_obj
+        recon_all_ok = bool(recon_audit_obj.get("all_passed", False))
+        recon_passed_n = int(recon_audit_obj.get("contracts_passed", 0) or 0)
+        recon_total_n = int(recon_audit_obj.get("contracts_checked", 7) or 7)
+        recon_badge_title = html.escape(str(recon_audit_obj.get("status_badge") or "⚖️ Çapraz Mutabakat"))
+        cross_tab_audit_badge_html = (
+            f'<span class="badge hide-in-pres" id="crossTabReconAuditBadge" '
+            f'style="background:{"rgba(16,185,129,0.14)" if recon_all_ok else "rgba(200,100,70,0.18)"}; '
+            f'color:{"#059669" if recon_all_ok else "#C86446"};" '
+            f'title="{recon_badge_title}">'
+            f'{"⚖️" if recon_all_ok else "⚠️"} {recon_passed_n}/{recon_total_n} Mutabakat (Global)</span>'
+        )
 
     _exec_tone_colors = {
         "emerald": "#059669",
@@ -14344,18 +14982,18 @@ def analytics_dashboard_page(
         ec_scope_bg = "rgba(37,99,235,0.10)" if ec_scope_type == "flow" else "rgba(124,58,237,0.11)"
         ec_scope_col = "#2563EB" if ec_scope_type == "flow" else "#7C3AED"
         exec_cards_html_parts.append(
-            f'<div class="bento-card" id="{ec_id}" style="padding:12px 14px; border-top:3px solid {ec_col};">'
+            f'<div class="bento-card exec-summary-card" id="{ec_id}" style="padding:12px 14px; border-top:3px solid {ec_col};">'
             f'  <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px; flex-wrap:wrap;">'
-            f'    <span style="font-size:11.5px; font-weight:800; color:var(--text-secondary); letter-spacing:0.02em;">{ec_title}</span>'
-            f'    <span class="badge" style="font-size:10px; padding:2px 6px; background:{ec_scope_bg}; color:{ec_scope_col};">{ec_scope_badge}</span>'
+            f'    <span class="exec-card-title" style="font-size:11.5px; font-weight:800; color:var(--text-secondary); letter-spacing:0.02em;">{ec_title}</span>'
+            f'    <span class="badge exec-card-scope" style="font-size:10px; padding:2px 6px; background:{ec_scope_bg}; color:{ec_scope_col};">{ec_scope_badge}</span>'
             f'  </div>'
-            f'  <div style="font-size:20px; font-weight:900; color:{ec_col}; font-variant-numeric:tabular-nums; line-height:1.15;">{ec_val}</div>'
-            f'  <div style="font-size:11px; color:var(--text-muted); margin-top:5px; line-height:1.35;">{ec_sub}</div>'
+            f'  <div class="exec-card-val" style="font-size:20px; font-weight:900; color:{ec_col}; font-variant-numeric:tabular-nums; line-height:1.15;">{ec_val}</div>'
+            f'  <div class="exec-card-sub" style="font-size:11px; color:var(--text-muted); margin-top:5px; line-height:1.35;">{ec_sub}</div>'
             f'</div>'
         )
     recon_alert_strip_html = ""
-    if not recon_all_ok:
-        m_items = recon_audit_obj.get("mismatches") or []
+    if (not recon_pending) and (not recon_all_ok):
+        m_items = recon_audit_safe.get("mismatches") or []
         m_txt = " • ".join(html.escape(str(m.get("detail_tr") or m.get("code") or "")) for m in m_items[:3])
         recon_alert_strip_html = (
             f'<div style="margin-top:8px; padding:9px 12px; border-radius:10px; background:rgba(200,100,70,0.12); '
@@ -14365,8 +15003,9 @@ def analytics_dashboard_page(
     executive_summary_strip_html = (
         f'<div class="bento-card" id="executiveSummaryStrip" style="margin-bottom:14px; padding:14px 16px;">'
         f'  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">'
-        f'    <div style="font-size:13.5px; font-weight:900; color:var(--text-primary);">🧭 Kurucu Karar Özeti ({len(exec_cards_html_parts)} Ana Metrik • Tek Kanonik Sözlük)</div>'
+        f'    <div id="execSummaryStripTitle" style="font-size:13.5px; font-weight:900; color:var(--text-primary);">🧭 Kurucu Karar Özeti ({len(exec_cards_html_parts)} Ana Metrik • Tek Kanonik Sözlük)</div>'
         f'    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">'
+        f'      <span class="badge" id="execStripPlatformBadge" style="background:rgba(16,185,129,0.12); color:#059669; font-size:10.5px;">🌐 Tümü</span>'
         f'      <span class="badge" style="background:rgba(37,99,235,0.10); color:#2563EB; font-size:10.5px;">📅 Dönem = Akış</span>'
         f'      <span class="badge" style="background:rgba(124,58,237,0.11); color:#7C3AED; font-size:10.5px;">📌 Stok = Anlık Toplam</span>'
         f'    </div>'
@@ -14387,7 +15026,7 @@ def analytics_dashboard_page(
     ) if vfb_expl else ""
 
     recon_rows_html_parts: List[str] = []
-    for r_code, r_meta in (recon_audit_obj.get("checks") or {}).items():
+    for r_code, r_meta in (recon_audit_safe.get("checks") or {}).items():
         r_ok = bool(r_meta.get("passed"))
         r_badge = (
             '<span class="badge" style="background:rgba(16,185,129,0.14); color:#059669;">✅ Eşit</span>'
@@ -14918,7 +15557,7 @@ def analytics_dashboard_page(
         mc_pur = int(mc.get("purchases") or 0)
         mc_cpa = f"{mc['cpa_try']:.2f} ₺" if mc.get("cpa_try") is not None else "—"
         meta_campaigns_rows_html += f"""
-                  <tr>
+                  <tr data-platform="{html.escape(mc_plat)}">
                     <td style="font-weight:700; color:var(--text-primary); min-width:210px;">{mc_name}</td>
                     <td style="white-space:nowrap;">{mc_plat_lbl}</td>
                     <td style="white-space:nowrap;">{mc_st_badge}</td>
@@ -17288,6 +17927,7 @@ def analytics_dashboard_page(
                 <button class="tab-btn" id="tabBtn_tab6" onclick="switchTab('tab6')">🔔 5. Bildirim Merkezi</button>
                 <button class="tab-btn" id="tabBtn_tab7" onclick="switchTab('tab7')">👨‍👩‍👧 6. Kullanıcılar & Aileler</button>
                 <button class="tab-btn" id="tabBtn_tab5" onclick="switchTab('tab5')">🏛️ 7. Veri Mimarisi<span class="sr-only">🏛️ 6. Veri Mimarisi • 🏛️ 5. Referanslar & Veri Mimarisi</span></button>
+                <button class="tab-btn" id="tabBtn_tab8" onclick="switchTab('tab8')">📈 8. Analiz &amp; Raporlar</button>
               </div>
             </div>
 
@@ -17767,53 +18407,53 @@ def analytics_dashboard_page(
           <div class="kpi-grid">
             <div class="bento-card">
               <div class="card-label">💵 1. TAHSİL EDİLEN GELİR</div>
-              <div class="big-num" style="color:#059669;">{card1_big_html}</div>
-              <div class="kpi-micro-meta">
+              <div class="big-num" id="tab2Kpi1Val" style="color:#059669;">{card1_big_html}</div>
+              <div class="kpi-micro-meta" id="tab2Kpi1Meta">
                 <span class="kpi-micro-chip">Brüt: {fl['realized_gross_try']:.2f} ₺</span>
                 <span class="kpi-micro-chip">Son 7 Gün: {sr_7d.get('net_try', 0.0):.2f} ₺ Net</span>
                 <span class="kpi-micro-chip">🏷️ %15 Komisyon Aktif</span>
               </div>
-              <div class="card-desc">
+              <div class="card-desc" id="tab2Kpi1Desc">
                 {card1_desc_html}
               </div>
             </div>
 
             <div class="bento-card">
               <div class="card-label">🌍 2. ÜCRETLİ ÜLKE</div>
-              <div class="big-num" style="color:#2563EB;">{paid_countries_cnt} Ülke</div>
-              <div class="kpi-micro-meta">
+              <div class="big-num" id="tab2Kpi2Val" style="color:#2563EB;">{paid_countries_cnt} Ülke</div>
+              <div class="kpi-micro-meta" id="tab2Kpi2Meta">
                 <span class="kpi-micro-chip">💳 {paid_conv} Ücretli</span>
                 <span class="kpi-micro-chip">👑 {vip_countries_cnt} VIP Ülke</span>
                 <span class="kpi-micro-chip">🌍 {dl_countries_cnt} Toplam</span>
               </div>
-              <div class="card-desc">
+              <div class="card-desc" id="tab2Kpi2Desc">
                 VIP başlatılan toplam <strong>{vip_countries_cnt} ülke</strong> • İndirme yapılan <strong>{dl_countries_cnt} ülke</strong> • Vadesi dolan deneme: <strong>+{fl['reconciling_7d_mrr_net_try']:.2f} ₺ Net</strong> ({fl['reconciling_7d_trials_count']} abone).
               </div>
             </div>
 
             <div class="bento-card">
               <div class="card-label">⏳ 3. AKTİF DENEME &amp; VADE HAVUZU (30G / 7G)<span class="sr-only">⏳ 3. AKTİF 7G DENEME &amp; MUTABAKAT</span></div>
-              <div class="big-num" style="color:#D97706;">+{fl['pipeline_7d_mrr_net_try']:.2f} ₺</div>
-              <div class="kpi-micro-meta">
+              <div class="big-num" id="tab2Kpi3Val" style="color:#D97706;">+{fl['pipeline_7d_mrr_net_try']:.2f} ₺</div>
+              <div class="kpi-micro-meta" id="tab2Kpi3Meta">
                 <span class="kpi-micro-chip">🎁 30G Ücretsiz: {fl.get('active_30d_trials_count', 0)} (+{fl.get('active_30d_mrr_net_try', 0.0):.2f} ₺)</span>
                 <span class="kpi-micro-chip">⏳ 7G Tarihsel: {fl.get('active_legacy_7d_trials_count', 0)} (+{fl.get('active_legacy_7d_mrr_net_try', 0.0):.2f} ₺)</span>
                 <span class="kpi-micro-chip">🔄 Mutabakat: {fl['reconciling_7d_trials_count']}</span>
               </div>
-              <div class="card-desc">
+              <div class="card-desc" id="tab2Kpi3Desc">
                 Toplam Deneme Havuzu: <strong>{fl['pipeline_7d_trials_count']} Abone (+{fl['pipeline_7d_mrr_net_try']:.2f} ₺ Net / {fl['pipeline_7d_mrr_gross_try']:.2f} ₺ Brüt)</strong> — 🎁 Grup B 30G Ücretsiz: <strong>{fl.get('active_30d_trials_count', 0)} abone (+{fl.get('active_30d_mrr_net_try', 0.0):.2f} ₺)</strong> • ⏳ Tarihsel 7G Deneme: <strong>{fl.get('active_legacy_7d_trials_count', 0)} abone (+{fl.get('active_legacy_7d_mrr_net_try', 0.0):.2f} ₺)</strong> • Vade mutabakatında: <strong>{fl['reconciling_7d_trials_count']} abone</strong>.
               </div>
             </div>
 
             <div class="bento-card">
               <div class="card-label">🚀 4. BEKLENEN NET MRR</div>
-              <div class="big-num" style="color:#7C3AED;">{fl['projected_total_mrr_net_try']:.2f} ₺</div>
-              <div class="kpi-micro-meta">
+              <div class="big-num" id="tab2Kpi4Val" style="color:#7C3AED;">{fl['projected_total_mrr_net_try']:.2f} ₺</div>
+              <div class="kpi-micro-meta" id="tab2Kpi4Meta">
                 <span class="kpi-micro-chip">🍏 {ps_ios.get('mrr_net_try', fl['projected_total_mrr_net_try']):.2f} ₺</span>
                 <span class="kpi-micro-chip">🤖 {ps_and.get('mrr_net_try', 0.0):.2f} ₺</span>
                 <span class="kpi-micro-chip">💳 {fl.get('auto_renewing_paid_subs_count', fl['paid_subs_count'])}/{fl['paid_subs_count']} Oto-Yenileme</span>
                 <span class="kpi-micro-chip">🏷️ %15 Komisyon</span>
               </div>
-              <div class="card-desc">
+              <div class="card-desc" id="tab2Kpi4Desc">
                 🍏 Apple (%15 SBP): <strong>{ps_ios.get('mrr_net_try', fl['projected_total_mrr_net_try']):.2f} ₺ Net/Ay</strong> ({ps_ios.get('vip_count', f_vip)} Aktif / {ps_ios.get('total_vip_count', len(sub_ledger))} Kayıt • <strong>{fl.get('auto_renewing_paid_subs_count', fl['paid_subs_count'])} Oto-Yenileme Açık</strong>, <strong>{fl.get('non_renewing_paid_subs_count', 0)} Dönem Sonu Bitecek</strong>) • 🤖 Google Play (%15): <strong>{ps_and.get('mrr_net_try', 0.0):.2f} ₺ Net/Ay</strong> ({ps_and.get('vip_count', 0)} Abone).
               </div>
             </div>
@@ -17880,7 +18520,7 @@ def analytics_dashboard_page(
             <div class="section-head">
               <span id="ledgerHeadSpan">📒 Abone Defteri ({f_vip} Aktif • {fl.get('cancelled_subs_count', 0)} İptal / %{fl.get('churn_rate_pct', 0.0)} Churn • Toplam {len(sub_ledger)} Kayıt)</span>
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <input type="search" id="appleLedgerSearchInput" class="table-search-input" placeholder="🔍 Abone ID, ülke, paket ara..." oninput="filterTableByQuery(this, 'appleLedgerTbody')" />
+                <input type="search" id="appleLedgerSearchInput" class="table-search-input" placeholder="🔍 Abone ID, ülke, paket ara..." oninput="filterAppleLedgerTable()" />
                 <a href="/api/v1/analytics/export-ledger.csv" class="btn" id="btnExportLedgerCsv" style="padding:5px 10px; font-size:11px;">📥 Defter CSV</a>
                 <button type="button" class="collapse-btn" id="btnToggleAppleLedger" onclick="toggleDetailWrap('appleLedgerTableWrap', 'btnToggleAppleLedger')">▲ Gizle</button>
               </div>
@@ -18435,6 +19075,21 @@ def analytics_dashboard_page(
               </select>
             </div>
 
+            <!-- 3. SATIR: CANLI FİLTRE SONUCU VE SEÇİLEN KAYIT ÖZET ŞERİDİ -->
+            <div id="bfdFilteredSummaryBar" style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding:8px 12px; border-radius:10px; background:rgba(124,58,237,0.06); border:1px solid rgba(124,58,237,0.22);">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="bfdSummaryCountText" style="font-size:12.5px; font-weight:900; color:#7C3AED; font-variant-numeric:tabular-nums;">🔎 Seçilen / Gösterilen: {bfd_tot_rows} / {bfd_tot_rows} Kayıt (%100)</span>
+                <span class="kpi-micro-chip" id="bfdSummaryActiveChip">🟢 {bfd_act_acc_cnt} Aktif</span>
+                <span class="kpi-micro-chip" id="bfdSummaryRenPassiveChip">🔄 {bfd_act_ren_cancelled_cnt} Yenileme Pasif</span>
+                <span class="kpi-micro-chip" id="bfdSummaryPassiveChip">🔴 {bfd_pas_acc_cnt} Pasif</span>
+                <span class="kpi-micro-chip" id="bfdSummaryFamBabyChip">👨‍👩‍👧 {bfd_tot_families} Aile • 👶 {bfd_tot_rows} Bebek</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="badge" id="bfdSummaryActiveFiltersBadge" style="background:rgba(100,116,139,0.14); color:#475569;">0 aktif filtre</span>
+                <button type="button" class="btn" id="bfdSummaryClearBtn" onclick="resetBabyDirectoryFilters()" style="display:none; padding:4px 9px; font-size:11px;">🧹 Filtreleri Temizle</button>
+              </div>
+            </div>
+
             <div class="table-wrap table-scroll-bounded" style="max-height:540px;">
               <table id="babyFamilyDirectoryTable">
                 <thead>
@@ -18630,6 +19285,57 @@ def analytics_dashboard_page(
             </div>
           </div>
         </div>
+
+        <!-- SEKME 8: ANALİZ & RAPORLAR (SAF INLINE SVG CANLI GRAFİKLER) -->
+        <div id="tabPane_tab8" class="tab-pane">
+          <div class="bento-card" style="margin-bottom:14px; border-left:4px solid #2563EB;">
+            <div class="section-head" style="margin-bottom:4px;">
+              <div>
+                <span id="tab8ReportsHeadTitle">📈 Analiz &amp; Raporlar — Canlı Performans Grafikleri</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span class="badge" id="tab8ScopeBadge" style="background:rgba(37,99,235,0.12); color:#2563EB;">🌐 Tümü • {html.escape(str(s.get('period_label') or 'Tüm Zamanlar'))}</span>
+                <span class="badge" style="background:rgba(16,185,129,0.12); color:#059669;">%100 Canlı Pure-SVG</span>
+              </div>
+            </div>
+            <div style="font-size:12px; color:var(--text-muted);" id="tab8ReportsSubNote">
+              Üstteki platform seçiciye (🌐 Tümü / 🍏 iOS / 🤖 Android) göre grafikler anlık yenilenir; platform seçiliyken ortak platformsuz IG harcamaları iOS/Android ROAS paydasına karıştırılmaz.
+            </div>
+          </div>
+
+          <div class="bento-split-2col-equal" style="margin-bottom:14px;">
+            <div class="bento-card">
+              <div class="section-head"><span>1. Günlük Net Gelir vs Reklam Harcaması</span><span class="badge" style="background:rgba(16,185,129,0.12); color:#059669;">Son 90G</span></div>
+              <div id="repChartCashflow" style="min-height:220px;"></div>
+            </div>
+            <div class="bento-card">
+              <div class="section-head"><span>2. Günlük Mağaza İndirme &amp; 7G Ortalama</span><span class="badge" style="background:rgba(37,99,235,0.12); color:#2563EB;">🍏 vs 🤖</span></div>
+              <div id="repChartDownloads" style="min-height:220px;"></div>
+            </div>
+          </div>
+
+          <div class="bento-split-2col-equal" style="margin-bottom:14px;">
+            <div class="bento-card">
+              <div class="section-head"><span>3. Beklenen Aylık MRR Kompozisyonu</span><span class="badge" style="background:rgba(124,58,237,0.12); color:#7C3AED;">Oto-Yenileme Açık</span></div>
+              <div id="repChartMrr" style="min-height:210px;"></div>
+            </div>
+            <div class="bento-card">
+              <div class="section-head"><span>4. Platform ROAS &amp; Reklam Dağılımı</span><span class="badge" style="background:rgba(217,119,6,0.14); color:#D97706;">Meta ROAS</span></div>
+              <div id="repChartRoas" style="min-height:210px;"></div>
+            </div>
+          </div>
+
+          <div class="bento-split-2col-equal">
+            <div class="bento-card">
+              <div class="section-head"><span>5. Paywall A/B (Grup A vs B) &amp; Yıllık</span><span class="badge" style="background:rgba(124,58,237,0.12); color:#7C3AED;">Huni &amp; MRR</span></div>
+              <div id="repChartAbFunnel" style="min-height:210px;"></div>
+            </div>
+            <div class="bento-card">
+              <div class="section-head"><span>6. Ülke Bazlı Net Gelir &amp; İndirme (Top 10)</span><span class="badge" style="background:rgba(16,185,129,0.12); color:#059669;">Top 10</span></div>
+              <div id="repChartCountries" style="min-height:210px;"></div>
+            </div>
+          </div>
+        </div>
             </div>
           </main>
         </div>
@@ -18663,14 +19369,21 @@ def analytics_dashboard_page(
             <span class="dock-ico">🏛️</span>
             <span>Mimari</span>
           </button>
+          <button type="button" class="mobile-dock-btn" id="mobDockBtn_tab8" onclick="switchTab('tab8')">
+            <span class="dock-ico">📈</span>
+            <span>Raporlar</span>
+          </button>
         </nav>
       </div>
 
       <script>
         var PLATFORM_SPLIT = {ps_json_str};
+        var ANALYTICS_REPORTS = {analytics_reports_json_str};
         var PULSE_HISTORY_ITEMS = {pulse_history_json_str};
         var currentPlatform = 'all';
+        var currentActiveTab = 'tab1';
         var currentOnbAbCohort = 'all';
+        var _tab8LastRenderKey = '';
 
         function switchOnboardingAbCohort(cohortKey) {{
           if (cohortKey !== 'group_a' && cohortKey !== 'group_b') cohortKey = 'all';
@@ -18980,6 +19693,10 @@ def analytics_dashboard_page(
 
           var rows = tbody.querySelectorAll('tr.baby-directory-row');
           var visCnt = 0;
+          var visAct = 0;
+          var visRenCan = 0;
+          var visPas = 0;
+          var famSeen = {{}};
           for (var i = 0; i < rows.length; i++) {{
             var r = rows[i];
             var rPlat = (r.getAttribute('data-platform') || 'all').toLowerCase();
@@ -19043,11 +19760,65 @@ def analytics_dashboard_page(
             var queryOk = (!q || txt.indexOf(q) > -1);
             var showRow = (platOk && statusOk && renOk && matDateOk && canDateOk && retOk && famOk && ex1Ok && ex2Ok && ageOk && genderOk && actOk && slpOk && rtnOk && nameOk && bdateOk && codeOk && primOk && createdOk && lastOk && queryOk);
             r.style.display = showRow ? '' : 'none';
-            if (showRow) visCnt += 1;
+            if (showRow) {{
+              visCnt += 1;
+              if (accSt === 'active') {{
+                visAct += 1;
+                if (renStAttr === 'passive') visRenCan += 1;
+              }} else {{
+                visPas += 1;
+              }}
+              var invKey = String(r.getAttribute('data-invite-code') || '').trim();
+              var famKey = (invKey && invKey !== '-' && invKey !== '—') ? invKey : ('row_' + i);
+              famSeen[famKey] = true;
+            }}
+          }}
+
+          var visFamilies = Object.keys(famSeen).length;
+          var visPct = (rows.length > 0) ? Math.round((visCnt / rows.length) * 100) : 0;
+          var activeFilterCount = 0;
+          if (currentPlatform !== 'all') activeFilterCount += 1;
+          if (currentBabyDirectoryFilter !== 'all') activeFilterCount += 1;
+          if (q) activeFilterCount += 1;
+          if (famFilter !== 'all') activeFilterCount += 1;
+          if (ageFilter !== 'all') activeFilterCount += 1;
+          if (actFilter !== 'all') activeFilterCount += 1;
+          var cfTextVals = [cfName, cfBdate, cfMatDate, cfCanDate, cfCode, cfPrim, cfCreated, cfLast];
+          for (var cti = 0; cti < cfTextVals.length; cti++) {{
+            if (cfTextVals[cti]) activeFilterCount += 1;
+          }}
+          var cfSelIds = ['bfdColFilter_ageBucket', 'bfdColFilter_gender', 'bfdColFilter_accountStatus', 'bfdColFilter_planReason', 'bfdColFilter_renewal', 'bfdColFilter_retention', 'bfdColFilter_extra1', 'bfdColFilter_extra2', 'bfdColFilter_sleep', 'bfdColFilter_routine', 'bfdColFilter_platform'];
+          for (var csi = 0; csi < cfSelIds.length; csi++) {{
+            var cSelEl = document.getElementById(cfSelIds[csi]);
+            if (cSelEl && cSelEl.value && cSelEl.value !== 'all') activeFilterCount += 1;
           }}
 
           var visBadge = document.getElementById('bfdVisibleCountBadge');
           if (visBadge) visBadge.textContent = 'Gösterilen: ' + visCnt + ' / ' + rows.length;
+
+          var sumBar = document.getElementById('bfdFilteredSummaryBar');
+          var sumCountEl = document.getElementById('bfdSummaryCountText');
+          var sumActEl = document.getElementById('bfdSummaryActiveChip');
+          var sumRenEl = document.getElementById('bfdSummaryRenPassiveChip');
+          var sumPasEl = document.getElementById('bfdSummaryPassiveChip');
+          var sumFamEl = document.getElementById('bfdSummaryFamBabyChip');
+          var sumFiltersBadge = document.getElementById('bfdSummaryActiveFiltersBadge');
+          var sumClearBtn = document.getElementById('bfdSummaryClearBtn');
+          if (sumCountEl) sumCountEl.textContent = '🔎 Seçilen / Gösterilen: ' + visCnt + ' / ' + rows.length + ' Kayıt (%' + visPct + ')';
+          if (sumActEl) sumActEl.textContent = '🟢 ' + visAct + ' Aktif';
+          if (sumRenEl) sumRenEl.textContent = '🔄 ' + visRenCan + ' Yenileme Pasif';
+          if (sumPasEl) sumPasEl.textContent = '🔴 ' + visPas + ' Pasif';
+          if (sumFamEl) sumFamEl.textContent = '👨‍👩‍👧 ' + visFamilies + ' Aile • 👶 ' + visCnt + ' Bebek';
+          if (sumFiltersBadge) {{
+            sumFiltersBadge.textContent = activeFilterCount + ' aktif filtre';
+            sumFiltersBadge.style.background = (activeFilterCount > 0) ? 'rgba(124,58,237,0.16)' : 'rgba(100,116,139,0.14)';
+            sumFiltersBadge.style.color = (activeFilterCount > 0) ? '#7C3AED' : '#475569';
+          }}
+          if (sumClearBtn) sumClearBtn.style.display = (activeFilterCount > 0) ? '' : 'none';
+          if (sumBar) {{
+            sumBar.style.borderColor = (activeFilterCount > 0) ? 'rgba(124,58,237,0.48)' : 'rgba(124,58,237,0.22)';
+            sumBar.style.background = (activeFilterCount > 0) ? 'rgba(124,58,237,0.10)' : 'rgba(124,58,237,0.06)';
+          }}
 
           var csvBtn = document.getElementById('btnExportUsersCsv');
           if (csvBtn) {{
@@ -19142,6 +19913,16 @@ def analytics_dashboard_page(
             tbody.innerHTML = '<tr id="babyDirectoryEmptyRow"><td colspan="20" style="text-align:center; color:var(--text-muted); padding:20px;">Henüz kayıtlı bebek profili veya aile paylaşım grubu bulunmuyor. Uygulama içinden bebek profili oluşturulduğunda veya aile davet koduyla 1. ve 2. ek kullanıcılar katıldığında anında burada canlı listelenir.</td></tr>';
             var visBadge0 = document.getElementById('bfdVisibleCountBadge');
             if (visBadge0) visBadge0.textContent = 'Gösterilen: 0 / 0';
+            var sumCount0 = document.getElementById('bfdSummaryCountText');
+            var sumAct0 = document.getElementById('bfdSummaryActiveChip');
+            var sumRen0 = document.getElementById('bfdSummaryRenPassiveChip');
+            var sumPas0 = document.getElementById('bfdSummaryPassiveChip');
+            var sumFam0 = document.getElementById('bfdSummaryFamBabyChip');
+            if (sumCount0) sumCount0.textContent = '🔎 Seçilen / Gösterilen: 0 / 0 Kayıt (%0)';
+            if (sumAct0) sumAct0.textContent = '🟢 0 Aktif';
+            if (sumRen0) sumRen0.textContent = '🔄 0 Yenileme Pasif';
+            if (sumPas0) sumPas0.textContent = '🔴 0 Pasif';
+            if (sumFam0) sumFam0.textContent = '👨‍👩‍👧 0 Aile • 👶 0 Bebek';
             return;
           }}
 
@@ -19410,9 +20191,13 @@ def analytics_dashboard_page(
           }}
         }}
 
+        function filterAppleLedgerTable() {{
+          filterTableByQuery(document.getElementById('appleLedgerSearchInput'), 'appleLedgerTbody');
+        }}
+
         function reapplyAllTableFilters() {{
           filterTableByQuery(document.getElementById('countryRevenueSearchInput'), 'countryRevenueTableBody');
-          filterTableByQuery(document.getElementById('appleLedgerSearchInput'), 'appleLedgerTbody');
+          filterAppleLedgerTable();
           filterTableByQuery(document.getElementById('liveClicksSearchInput'), 'liveClicksTbody');
           filterTableByQuery(document.getElementById('notificationHistorySearchInput'), 'notificationHistoryTbody');
           filterInAppFeedbacks(document.getElementById('inAppFeedbacksSearchInput'));
@@ -20070,6 +20855,7 @@ def analytics_dashboard_page(
           var targetBtn = document.getElementById('tabBtn_' + tabId);
           var targetMobBtn = document.getElementById('mobDockBtn_' + tabId);
           if (targetPane && targetBtn) {{
+            currentActiveTab = tabId;
             targetPane.classList.add('active');
             targetBtn.classList.add('active');
             if (targetMobBtn) targetMobBtn.classList.add('active');
@@ -20078,6 +20864,8 @@ def analytics_dashboard_page(
               renderLivePulsePhonePreview();
             }} else if (tabId === 'tab7') {{
               refreshBabyFamilyDirectoryNow();
+            }} else if (tabId === 'tab8') {{
+              renderAnalyticsReportsTab(false);
             }}
           }}
           var heroCard = document.getElementById('conversionBridgeCard');
@@ -20135,6 +20923,264 @@ def analytics_dashboard_page(
           }}
           localStorage.setItem('mishil_dash_chart_mode', mode);
           scrollTimelineToLatest();
+        }}
+
+        function _svgEl(tag, attrs, textVal) {{
+          var el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+          if (attrs) {{
+            for (var k in attrs) {{
+              if (Object.prototype.hasOwnProperty.call(attrs, k) && attrs[k] !== undefined && attrs[k] !== null) {{
+                el.setAttribute(k, String(attrs[k]));
+              }}
+            }}
+          }}
+          if (textVal !== undefined && textVal !== null) {{
+            el.textContent = String(textVal);
+          }}
+          return el;
+        }}
+
+        function _clearAndCreateSvg(containerId, vbW, vbH) {{
+          var host = document.getElementById(containerId);
+          if (!host) return null;
+          while (host.firstChild) host.removeChild(host.firstChild);
+          var svg = _svgEl('svg', {{
+            viewBox: '0 0 ' + vbW + ' ' + vbH,
+            width: '100%',
+            height: vbH,
+            role: 'img',
+            style: 'display:block; max-width:100%; overflow:visible;'
+          }});
+          host.appendChild(svg);
+          return svg;
+        }}
+
+        function _renderSvgEmptyState(containerId, msgTxt) {{
+          var svg = _clearAndCreateSvg(containerId, 480, 180);
+          if (!svg) return;
+          svg.appendChild(_svgEl('rect', {{ x: 8, y: 8, width: 464, height: 164, rx: 12, fill: 'rgba(148,163,184,0.08)', stroke: 'rgba(148,163,184,0.25)', 'stroke-dasharray': '4 4' }}));
+          svg.appendChild(_svgEl('text', {{ x: 240, y: 95, 'text-anchor': 'middle', fill: '#64748B', 'font-size': 12.5, 'font-weight': 700 }}, msgTxt || 'Seçili dönem/platform için henüz veri yok'));
+        }}
+
+        function _safeNum(v) {{
+          var n = Number(v);
+          return isFinite(n) ? n : 0;
+        }}
+
+        function renderAnalyticsReportsTab(force) {{
+          var rep = ANALYTICS_REPORTS || {{}};
+          var plat = currentPlatform || 'all';
+          var rKey = plat + '|' + String(rep.period || 'all');
+          if (!force && _tab8LastRenderKey === rKey) return;
+          _tab8LastRenderKey = rKey;
+
+          var platLbl = (plat === 'ios') ? '🍏 iOS' : ((plat === 'android') ? '🤖 Android' : '🌐 Tümü');
+          var scBadge = document.getElementById('tab8ScopeBadge');
+          if (scBadge) scBadge.textContent = platLbl + ' • ' + String(rep.period_label || 'Tüm Zamanlar');
+
+          var daily = ((rep.daily_by_platform || {{}})[plat]) || [];
+          // 1. Günlük Net Gelir vs Reklam Harcaması
+          if (!daily.length) {{
+            _renderSvgEmptyState('repChartCashflow', 'Günlük gelir/harcama verisi yok');
+          }} else {{
+            var svg1 = _clearAndCreateSvg('repChartCashflow', 520, 210);
+            if (svg1) {{
+              var padL = 48, padR = 14, padT = 20, padB = 34, cW = 520 - padL - padR, cH = 210 - padT - padB;
+              var maxY1 = 10;
+              for (var i1 = 0; i1 < daily.length; i1++) {{
+                var rv1 = _safeNum(daily[i1].net_revenue_try);
+                var sp1 = _safeNum(daily[i1].ad_spend_try);
+                if (rv1 > maxY1) maxY1 = rv1;
+                if (sp1 > maxY1) maxY1 = sp1;
+              }}
+              maxY1 = maxY1 * 1.15;
+              svg1.appendChild(_svgEl('line', {{ x1: padL, y1: padT + cH, x2: padL + cW, y2: padT + cH, stroke: 'rgba(148,163,184,0.35)' }}));
+              svg1.appendChild(_svgEl('text', {{ x: padL - 6, y: padT + 10, 'text-anchor': 'end', fill: '#64748B', 'font-size': 10 }}, maxY1.toFixed(0) + ' ₺'));
+              svg1.appendChild(_svgEl('text', {{ x: padL - 6, y: padT + cH, 'text-anchor': 'end', fill: '#64748B', 'font-size': 10 }}, '0'));
+              var revPts = [], spPts = [], totRev1 = 0, totSp1 = 0;
+              var denomX1 = Math.max(1, daily.length - 1);
+              for (var j1 = 0; j1 < daily.length; j1++) {{
+                var px1 = (daily.length === 1) ? (padL + cW / 2) : (padL + (j1 / denomX1) * cW);
+                var rVal1 = _safeNum(daily[j1].net_revenue_try);
+                var sVal1 = _safeNum(daily[j1].ad_spend_try);
+                totRev1 += rVal1;
+                totSp1 += sVal1;
+                var pyR = padT + cH - (rVal1 / maxY1) * cH;
+                var pyS = padT + cH - (sVal1 / maxY1) * cH;
+                revPts.push(px1.toFixed(1) + ',' + pyR.toFixed(1));
+                spPts.push(px1.toFixed(1) + ',' + pyS.toFixed(1));
+              }}
+              if (daily.length > 1) {{
+                svg1.appendChild(_svgEl('polyline', {{ fill: 'none', stroke: '#059669', 'stroke-width': 2.5, points: revPts.join(' ') }}));
+                svg1.appendChild(_svgEl('polyline', {{ fill: 'none', stroke: '#D97706', 'stroke-width': 2.2, 'stroke-dasharray': '4 3', points: spPts.join(' ') }}));
+              }} else {{
+                var sx1 = padL + cW / 2;
+                svg1.appendChild(_svgEl('circle', {{ cx: sx1, cy: padT + cH - (_safeNum(daily[0].net_revenue_try) / maxY1) * cH, r: 5, fill: '#059669' }}));
+                svg1.appendChild(_svgEl('circle', {{ cx: sx1, cy: padT + cH - (_safeNum(daily[0].ad_spend_try) / maxY1) * cH, r: 5, fill: '#D97706' }}));
+              }}
+              svg1.appendChild(_svgEl('text', {{ x: padL, y: 12, fill: '#059669', 'font-size': 10.5, 'font-weight': 800 }}, '● Net Gelir: ' + totRev1.toFixed(2) + ' ₺'));
+              svg1.appendChild(_svgEl('text', {{ x: padL + 165, y: 12, fill: '#D97706', 'font-size': 10.5, 'font-weight': 800 }}, '--- Reklam Gideri: ' + totSp1.toFixed(2) + ' ₺'));
+              svg1.appendChild(_svgEl('text', {{ x: padL, y: 202, fill: '#64748B', 'font-size': 10 }}, daily[0].label || daily[0].date));
+              svg1.appendChild(_svgEl('text', {{ x: padL + cW, y: 202, 'text-anchor': 'end', fill: '#64748B', 'font-size': 10 }}, daily[daily.length - 1].label || daily[daily.length - 1].date));
+            }}
+          }}
+
+          // 2. Günlük Mağaza İndirme Trendi + 7G Ortalama
+          if (!daily.length) {{
+            _renderSvgEmptyState('repChartDownloads', 'Mağaza indirme verisi yok');
+          }} else {{
+            var svg2 = _clearAndCreateSvg('repChartDownloads', 520, 210);
+            if (svg2) {{
+              var p2L = 40, p2R = 14, p2T = 20, p2B = 34, w2 = 520 - p2L - p2R, h2 = 210 - p2T - p2B;
+              var maxDl2 = 5;
+              for (var i2 = 0; i2 < daily.length; i2++) {{
+                var dlv2 = _safeNum(daily[i2].downloads);
+                if (dlv2 > maxDl2) maxDl2 = dlv2;
+              }}
+              maxDl2 = maxDl2 * 1.15;
+              svg2.appendChild(_svgEl('line', {{ x1: p2L, y1: p2T + h2, x2: p2L + w2, y2: p2T + h2, stroke: 'rgba(148,163,184,0.35)' }}));
+              var slotW2 = w2 / Math.max(1, daily.length);
+              var barW2 = Math.max(2, Math.min(18, slotW2 * 0.68));
+              var maPts2 = [];
+              var totIos2 = 0, totAnd2 = 0;
+              for (var j2 = 0; j2 < daily.length; j2++) {{
+                var dObj2 = daily[j2];
+                var dIos2 = _safeNum(dObj2.ios_downloads);
+                var dAnd2 = _safeNum(dObj2.android_downloads);
+                var dSum2 = _safeNum(dObj2.downloads);
+                totIos2 += dIos2;
+                totAnd2 += dAnd2;
+                var bx2 = p2L + j2 * slotW2 + (slotW2 - barW2) / 2;
+                var iosH2 = (dIos2 / maxDl2) * h2;
+                var andH2 = (dAnd2 / maxDl2) * h2;
+                if (dIos2 > 0) svg2.appendChild(_svgEl('rect', {{ x: bx2.toFixed(1), y: (p2T + h2 - iosH2 - andH2).toFixed(1), width: barW2.toFixed(1), height: Math.max(1, iosH2).toFixed(1), rx: 1.5, fill: '#2563EB' }}));
+                if (dAnd2 > 0) svg2.appendChild(_svgEl('rect', {{ x: bx2.toFixed(1), y: (p2T + h2 - andH2).toFixed(1), width: barW2.toFixed(1), height: Math.max(1, andH2).toFixed(1), rx: 1.5, fill: '#059669' }}));
+                if (dIos2 === 0 && dAnd2 === 0 && dSum2 > 0) {{
+                  var sumH2 = (dSum2 / maxDl2) * h2;
+                  svg2.appendChild(_svgEl('rect', {{ x: bx2.toFixed(1), y: (p2T + h2 - sumH2).toFixed(1), width: barW2.toFixed(1), height: Math.max(1, sumH2).toFixed(1), rx: 1.5, fill: '#2563EB' }}));
+                }}
+                var maY2 = p2T + h2 - (_safeNum(dObj2.ma7_downloads) / maxDl2) * h2;
+                maPts2.push((bx2 + barW2 / 2).toFixed(1) + ',' + maY2.toFixed(1));
+              }}
+              if (daily.length > 1) svg2.appendChild(_svgEl('polyline', {{ fill: 'none', stroke: '#D97706', 'stroke-width': 2.2, points: maPts2.join(' ') }}));
+              svg2.appendChild(_svgEl('text', {{ x: p2L, y: 12, fill: '#2563EB', 'font-size': 10.5, 'font-weight': 800 }}, '■ iOS: ' + totIos2 + ' • 🤖 Android: ' + totAnd2 + ' • ― 7G Ort.'));
+              svg2.appendChild(_svgEl('text', {{ x: p2L, y: 202, fill: '#64748B', 'font-size': 10 }}, daily[0].label || daily[0].date));
+              svg2.appendChild(_svgEl('text', {{ x: p2L + w2, y: 202, 'text-anchor': 'end', fill: '#64748B', 'font-size': 10 }}, daily[daily.length - 1].label || daily[daily.length - 1].date));
+            }}
+          }}
+
+          // 3. Beklenen Aylık MRR Kompozisyonu
+          var mrrObj = ((rep.mrr_composition_by_platform || {{}})[plat]) || {{}};
+          var mrrPaid = _safeNum(mrrObj.paid_auto_renew_try);
+          var mrrTrial = _safeNum(mrrObj.trial_group_b_try);
+          var mrrRisk = _safeNum(mrrObj.non_renewing_risk_try);
+          var mrrTot = _safeNum(mrrObj.projected_total_try);
+          if (mrrPaid <= 0 && mrrTrial <= 0 && mrrRisk <= 0) {{
+            _renderSvgEmptyState('repChartMrr', 'MRR verisi henüz oluşmadı');
+          }} else {{
+            var svg3 = _clearAndCreateSvg('repChartMrr', 480, 195);
+            if (svg3) {{
+              var mRows = [
+                {{ lbl: 'Oto-Yenilemeli Ücretli (' + _safeNum(mrrObj.paid_ar_cnt) + ')', val: mrrPaid, col: '#2563EB' }},
+                {{ lbl: 'Grup B / Deneme Havuzu (' + _safeNum(mrrObj.trial_ar_cnt) + ')', val: mrrTrial, col: '#059669' }},
+                {{ lbl: 'Yenileme İptal Riski (' + _safeNum(mrrObj.non_renew_cnt) + ' hariç)', val: mrrRisk, col: '#C86446' }}
+              ];
+              var mMax = Math.max(10, mrrPaid, mrrTrial, mrrRisk, mrrTot);
+              svg3.appendChild(_svgEl('text', {{ x: 12, y: 20, fill: '#7C3AED', 'font-size': 12.5, 'font-weight': 900 }}, 'Beklenen Toplam MRR: ' + mrrTot.toFixed(2) + ' ₺/ay'));
+              for (var mi = 0; mi < mRows.length; mi++) {{
+                var my = 42 + mi * 46;
+                var mw = Math.max(4, (mRows[mi].val / mMax) * 320);
+                svg3.appendChild(_svgEl('text', {{ x: 12, y: my, fill: '#475569', 'font-size': 11, 'font-weight': 700 }}, mRows[mi].lbl));
+                svg3.appendChild(_svgEl('rect', {{ x: 12, y: my + 6, width: 320, height: 14, rx: 7, fill: 'rgba(148,163,184,0.16)' }}));
+                svg3.appendChild(_svgEl('rect', {{ x: 12, y: my + 6, width: mw.toFixed(1), height: 14, rx: 7, fill: mRows[mi].col }}));
+                svg3.appendChild(_svgEl('text', {{ x: 342, y: my + 17, fill: mRows[mi].col, 'font-size': 11.5, 'font-weight': 800 }}, mRows[mi].val.toFixed(2) + ' ₺'));
+              }}
+            }}
+          }}
+
+          // 4. Platform ROAS & Reklam Harcaması Dağılımı
+          var roasRows = ((rep.platform_roas_by_platform || {{}})[plat]) || [];
+          if (!roasRows.length) {{
+            _renderSvgEmptyState('repChartRoas', 'Platform ROAS/harcama verisi yok');
+          }} else {{
+            var svg4 = _clearAndCreateSvg('repChartRoas', 480, 195);
+            if (svg4) {{
+              var rMax = 10;
+              for (var ri = 0; ri < roasRows.length; ri++) {{
+                var rsp = _safeNum(roasRows[ri].spend_try);
+                var rrv = _safeNum(roasRows[ri].net_revenue_try);
+                if (rsp > rMax) rMax = rsp;
+                if (rrv > rMax) rMax = rrv;
+              }}
+              for (var rj = 0; rj < roasRows.length; rj++) {{
+                var rIt = roasRows[rj];
+                var ry = 22 + rj * 54;
+                var spW = Math.max(3, (_safeNum(rIt.spend_try) / rMax) * 290);
+                var rRoasTxt = (rIt.roas !== null && rIt.roas !== undefined) ? (Number(rIt.roas).toFixed(2) + 'x') : '—';
+                var rCpiTxt = (rIt.cpi_try !== null && rIt.cpi_try !== undefined) ? (Number(rIt.cpi_try).toFixed(2) + ' ₺') : '—';
+                var barCol = rIt.is_unattributed ? '#64748B' : (rIt.platform === 'ios' ? '#2563EB' : '#059669');
+                svg4.appendChild(_svgEl('text', {{ x: 12, y: ry, fill: '#334155', 'font-size': 11.5, 'font-weight': 800 }}, String(rIt.label || rIt.platform)));
+                svg4.appendChild(_svgEl('text', {{ x: 468, y: ry, 'text-anchor': 'end', fill: barCol, 'font-size': 11, 'font-weight': 800 }}, 'ROAS: ' + rRoasTxt + ' • CPI: ' + rCpiTxt));
+                svg4.appendChild(_svgEl('rect', {{ x: 12, y: ry + 7, width: 290, height: 14, rx: 7, fill: 'rgba(148,163,184,0.16)' }}));
+                svg4.appendChild(_svgEl('rect', {{ x: 12, y: ry + 7, width: spW.toFixed(1), height: 14, rx: 7, fill: barCol }}));
+                svg4.appendChild(_svgEl('text', {{ x: 312, y: ry + 18, fill: '#475569', 'font-size': 10.5, 'font-weight': 700 }}, 'Gider ' + _safeNum(rIt.spend_try).toFixed(0) + ' ₺ / Gelir ' + _safeNum(rIt.net_revenue_try).toFixed(0) + ' ₺'));
+              }}
+            }}
+          }}
+
+          // 5. Paywall A/B (Grup A vs B) & Yıllık
+          var abF = ((rep.ab_funnel_by_platform || {{}})[plat]) || {{}};
+          var abCards = [
+            {{ d: abF.group_a || {{}}, col: '#D97706' }},
+            {{ d: abF.group_b || {{}}, col: '#059669' }},
+            {{ d: abF.annual || {{}}, col: '#7C3AED' }}
+          ];
+          var abMaxMrr = 10;
+          for (var ai = 0; ai < abCards.length; ai++) {{
+            var amv = _safeNum(abCards[ai].d.mrr_try);
+            if (amv > abMaxMrr) abMaxMrr = amv;
+          }}
+          var svg5 = _clearAndCreateSvg('repChartAbFunnel', 480, 195);
+          if (svg5) {{
+            svg5.appendChild(_svgEl('text', {{ x: 12, y: 18, fill: '#475569', 'font-size': 10.5, 'font-weight': 700 }}, String(abF.split_ratio || '')));
+            for (var aj = 0; aj < abCards.length; aj++) {{
+              var aIt = abCards[aj].d;
+              var aCol = abCards[aj].col;
+              var ay = 40 + aj * 50;
+              var aW = Math.max(4, (_safeNum(aIt.mrr_try) / abMaxMrr) * 260);
+              svg5.appendChild(_svgEl('text', {{ x: 12, y: ay, fill: aCol, 'font-size': 11, 'font-weight': 800 }}, String(aIt.label || '')));
+              svg5.appendChild(_svgEl('text', {{ x: 468, y: ay, 'text-anchor': 'end', fill: '#475569', 'font-size': 10.5, 'font-weight': 700 }}, 'Aktif: ' + _safeNum(aIt.active) + ' / Başlayan: ' + _safeNum(aIt.started)));
+              svg5.appendChild(_svgEl('rect', {{ x: 12, y: ay + 7, width: 260, height: 13, rx: 6.5, fill: 'rgba(148,163,184,0.16)' }}));
+              svg5.appendChild(_svgEl('rect', {{ x: 12, y: ay + 7, width: aW.toFixed(1), height: 13, rx: 6.5, fill: aCol }}));
+              svg5.appendChild(_svgEl('text', {{ x: 282, y: ay + 17, fill: aCol, 'font-size': 11, 'font-weight': 800 }}, 'MRR ' + _safeNum(aIt.mrr_try).toFixed(2) + ' ₺ • Net ' + _safeNum(aIt.net_try).toFixed(2) + ' ₺'));
+            }}
+          }}
+
+          // 6. Ülke Bazlı Net Gelir & İndirme (Top 10 + Diğer)
+          var cRows = rep.country_top10 || [];
+          if (!cRows.length) {{
+            _renderSvgEmptyState('repChartCountries', 'Ülke verisi henüz yok');
+          }} else {{
+            var cShow = cRows.slice(0, 6);
+            var svg6 = _clearAndCreateSvg('repChartCountries', 480, Math.max(195, 24 + cShow.length * 30));
+            if (svg6) {{
+              var cMaxN = 10;
+              for (var ci6 = 0; ci6 < cShow.length; ci6++) {{
+                var cn6 = _safeNum(cShow[ci6].net_try);
+                if (cn6 > cMaxN) cMaxN = cn6;
+              }}
+              for (var cj6 = 0; cj6 < cShow.length; cj6++) {{
+                var cr6 = cShow[cj6];
+                var cy6 = 18 + cj6 * 30;
+                var cw6 = Math.max(4, (_safeNum(cr6.net_try) / cMaxN) * 230);
+                var cTxt6 = String(cr6.code || '') + ' (' + _safeNum(cr6.downloads) + ' kur.)';
+                svg6.appendChild(_svgEl('text', {{ x: 10, y: cy6 + 11, fill: '#334155', 'font-size': 11, 'font-weight': 700 }}, cTxt6));
+                svg6.appendChild(_svgEl('rect', {{ x: 125, y: cy6, width: 230, height: 13, rx: 6.5, fill: 'rgba(148,163,184,0.16)' }}));
+                svg6.appendChild(_svgEl('rect', {{ x: 125, y: cy6, width: cw6.toFixed(1), height: 13, rx: 6.5, fill: '#059669' }}));
+                svg6.appendChild(_svgEl('text', {{ x: 364, y: cy6 + 11, fill: '#059669', 'font-size': 11, 'font-weight': 800 }}, _safeNum(cr6.net_try).toFixed(2) + ' ₺'));
+              }}
+            }}
+          }}
         }}
 
         function escapeHtmlJs(str) {{
@@ -20288,6 +21334,132 @@ def analytics_dashboard_page(
             var cCnt = (p.cancelled_vip_count !== undefined) ? p.cancelled_vip_count : 0;
             var chPct = (p.churn_rate_pct !== undefined) ? p.churn_rate_pct : 0;
             ledHead.textContent = '📒 Abone Defteri (' + (p.vip_count !== undefined ? p.vip_count : 0) + ' Aktif • ' + cCnt + ' İptal / %' + chPct + ' Churn • Toplam ' + (p.total_vip_count !== undefined ? p.total_vip_count : 0) + ' Kayıt)';
+          }}
+
+          // Kurucu Karar Özeti (9 kart), Tab 2 Gelir-Gider KPI 1-4 & Meta ROAS kartlarını seçili platforma göre güncelle
+          var _execToneMap = {{
+            'emerald': '#059669',
+            'blue': '#2563EB',
+            'violet': '#7C3AED',
+            'amber': '#D97706',
+            'terracotta': '#C86446'
+          }};
+          var stripBadge = document.getElementById('execStripPlatformBadge');
+          if (stripBadge) {{
+            stripBadge.textContent = (plat === 'ios') ? '🍏 Sadece iOS' : ((plat === 'android') ? '🤖 Sadece Android' : '🌐 Tümü');
+          }}
+          if (p && Array.isArray(p.executive_cards)) {{
+            for (var ei = 0; ei < p.executive_cards.length; ei++) {{
+              var ecObj = p.executive_cards[ei];
+              var ecEl = document.getElementById(ecObj.id);
+              if (!ecEl) continue;
+              var ecToneCol = _execToneMap[ecObj.tone] || '#2563EB';
+              var ecScopeFlow = (ecObj.scope_type === 'flow');
+              ecEl.style.borderTopColor = ecToneCol;
+              var elT = ecEl.querySelector('.exec-card-title');
+              var elS = ecEl.querySelector('.exec-card-scope');
+              var elV = ecEl.querySelector('.exec-card-val');
+              var elSub2 = ecEl.querySelector('.exec-card-sub');
+              if (elT) elT.textContent = ecObj.title || '';
+              if (elS) {{
+                elS.textContent = ecObj.scope_badge || '';
+                elS.style.background = ecScopeFlow ? 'rgba(37,99,235,0.10)' : 'rgba(124,58,237,0.11)';
+                elS.style.color = ecScopeFlow ? '#2563EB' : '#7C3AED';
+              }}
+              if (elV) {{
+                elV.textContent = ecObj.value_display || '—';
+                elV.style.color = ecToneCol;
+              }}
+              if (elSub2) elSub2.textContent = ecObj.subtext || '';
+            }}
+          }}
+
+          if (p && p.financial_summary) {{
+            var fs = p.financial_summary;
+            var t2k1V = document.getElementById('tab2Kpi1Val');
+            var t2k1M = document.getElementById('tab2Kpi1Meta');
+            var t2k1D = document.getElementById('tab2Kpi1Desc');
+            if (t2k1V) t2k1V.textContent = Number(fs.realized_net_try || 0).toFixed(2) + ' ₺';
+            if (t2k1M) t2k1M.innerHTML =
+              '<span class="kpi-micro-chip">Brüt: ' + Number(fs.realized_gross_try || 0).toFixed(2) + ' ₺</span>' +
+              '<span class="kpi-micro-chip">Son 7 Gün: ' + Number(fs.period_7d_net_try || 0).toFixed(2) + ' ₺ Net</span>' +
+              '<span class="kpi-micro-chip">💳 ' + Number(fs.paid_subs_count || 0) + ' Tahsilat</span>';
+            if (t2k1D) t2k1D.textContent =
+              ((plat === 'ios') ? '🍏 iOS' : ((plat === 'android') ? '🤖 Android' : '🌐 Tüm Platformlar')) +
+              ' gerçekleşen net tahsilat: ' + Number(fs.realized_net_try || 0).toFixed(2) + ' ₺ (Brüt: ' + Number(fs.realized_gross_try || 0).toFixed(2) + ' ₺).';
+
+            var t2k2V = document.getElementById('tab2Kpi2Val');
+            var t2k2M = document.getElementById('tab2Kpi2Meta');
+            var t2k2D = document.getElementById('tab2Kpi2Desc');
+            if (t2k2V) t2k2V.textContent = Number(fs.paid_countries_count || 0) + ' Ülke';
+            if (t2k2M) t2k2M.innerHTML =
+              '<span class="kpi-micro-chip">💳 ' + Number(fs.all_paid_subs_count || fs.paid_subs_count || 0) + ' Ücretli</span>' +
+              '<span class="kpi-micro-chip">👑 ' + Number(fs.vip_countries_count || 0) + ' VIP Ülke</span>' +
+              '<span class="kpi-micro-chip">🌍 ' + Number(fs.download_countries_count || 0) + ' Toplam</span>';
+            if (t2k2D) t2k2D.textContent =
+              'VIP başlatılan ' + Number(fs.vip_countries_count || 0) + ' ülke • Vade mutabakatı: +' + Number(fs.reconciling_mrr_net_try || 0).toFixed(2) + ' ₺ (' + Number(fs.reconciling_trials_count || 0) + ' abone).';
+
+            var t2k3V = document.getElementById('tab2Kpi3Val');
+            var t2k3M = document.getElementById('tab2Kpi3Meta');
+            var t2k3D = document.getElementById('tab2Kpi3Desc');
+            if (t2k3V) t2k3V.textContent = '+' + Number(fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺';
+            if (t2k3M) t2k3M.innerHTML =
+              '<span class="kpi-micro-chip">🎁 30G Ücretsiz: ' + Number(fs.active_30d_trials_count || 0) + ' (+' + Number(fs.active_30d_mrr_net_try || 0).toFixed(2) + ' ₺)</span>' +
+              '<span class="kpi-micro-chip">⏳ 7G Tarihsel: ' + Number(fs.active_legacy_7d_trials_count || 0) + ' (+' + Number(fs.active_legacy_7d_mrr_net_try || 0).toFixed(2) + ' ₺)</span>' +
+              '<span class="kpi-micro-chip">🔄 Mutabakat: ' + Number(fs.reconciling_trials_count || 0) + '</span>';
+            if (t2k3D) t2k3D.textContent =
+              'Deneme Havuzu: ' + Number(fs.pipeline_trials_count || 0) + ' abone (+' + Number(fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺ Net / ' + Number(fs.pipeline_mrr_gross_try || 0).toFixed(2) + ' ₺ Brüt).';
+
+            var t2k4V = document.getElementById('tab2Kpi4Val');
+            var t2k4M = document.getElementById('tab2Kpi4Meta');
+            var t2k4D = document.getElementById('tab2Kpi4Desc');
+            if (t2k4V) t2k4V.textContent = Number(fs.projected_total_mrr_net_try || 0).toFixed(2) + ' ₺';
+            if (t2k4M) t2k4M.innerHTML =
+              '<span class="kpi-micro-chip">💳 ' + Number(fs.auto_renewing_paid_subs_count || 0) + '/' + Number(fs.all_paid_subs_count || 0) + ' Oto-Yenileme</span>' +
+              '<span class="kpi-micro-chip">🎁 Deneme MRR: +' + Number(fs.pipeline_monthly_mrr_net_try || fs.pipeline_mrr_net_try || 0).toFixed(2) + ' ₺</span>';
+            if (t2k4D) t2k4D.textContent =
+              'Ücretli MRR: ' + Number(fs.stock_active_mrr_net_try || 0).toFixed(2) + ' ₺ + Oto-yenilemeli deneme: +' + Number(fs.pipeline_monthly_mrr_net_try || 0).toFixed(2) + ' ₺ (' + Number(fs.non_renewing_paid_subs_count || 0) + ' dönem sonu bitecek hariç).';
+
+            var rBadge = document.getElementById('roasStatusBadge');
+            if (rBadge) {{
+              var rValTxt = (fs.meta_store_net_roas !== null && fs.meta_store_net_roas !== undefined) ? (Number(fs.meta_store_net_roas).toFixed(2) + 'x') : '—';
+              var npVal = fs.net_profit_vs_meta_try;
+              var npTxt = (npVal !== null && npVal !== undefined) ? (((Number(npVal) >= 0) ? '+' : '') + Number(npVal).toFixed(2) + ' ₺') : '—';
+              rBadge.textContent = '📈 ROAS: ' + rValTxt + ' • Net Fark: ' + npTxt;
+            }}
+            var mChips = document.getElementById('metaAdsLiveSummaryChips');
+            if (mChips && Number(fs.meta_spend_try || 0) >= 0) {{
+              var exclVal = Number(fs.unknown_meta_spend_excluded_try || 0);
+              var exclChip = (plat !== 'all' && exclVal > 0)
+                ? ('<span class="kpi-micro-chip" style="color:#D97706;">ℹ️ ' + exclVal.toFixed(2) + ' ₺ platformsuz IG harcaması hariç</span>')
+                : '';
+              var cpiTxt = (fs.meta_cpi_try !== null && fs.meta_cpi_try !== undefined) ? (Number(fs.meta_cpi_try).toFixed(2) + ' ₺') : '—';
+              var cpaTxt = (fs.meta_cpa_try !== null && fs.meta_cpa_try !== undefined) ? (Number(fs.meta_cpa_try).toFixed(2) + ' ₺') : '—';
+              mChips.innerHTML =
+                '<span class="kpi-micro-chip" style="font-weight:700;">📲 Meta Harcama (' + ((plat === 'ios') ? 'iOS' : ((plat === 'android') ? 'Android' : 'Tümü')) + '): ' + Number(fs.meta_spend_try || 0).toFixed(2) + ' ₺</span>' +
+                '<span class="kpi-micro-chip">📥 Kurulum: ' + Number(fs.meta_installs || 0) + ' (CPI: ' + cpiTxt + ')</span>' +
+                '<span class="kpi-micro-chip">💳 Meta Satın Alma: ' + Number(fs.meta_purchases || 0) + ' (CPA: ' + cpaTxt + ')</span>' +
+                '<span class="kpi-micro-chip">💰 Mağaza Net: ' + Number(fs.realized_net_try || 0).toFixed(2) + ' ₺</span>' +
+                '<span class="kpi-micro-chip">🚀 Net MRR: ' + Number(fs.projected_total_mrr_net_try || 0).toFixed(2) + ' ₺/Ay</span>' +
+                exclChip;
+            }}
+          }}
+
+          var mcBody = document.getElementById('metaCampaignsTbody');
+          if (mcBody) {{
+            var mcRows = mcBody.querySelectorAll('tr[data-platform]');
+            var mcVis = 0;
+            for (var mci = 0; mci < mcRows.length; mci++) {{
+              var mcP = (mcRows[mci].getAttribute('data-platform') || 'unknown').toLowerCase();
+              var mcShow = (plat === 'all') || (mcP === plat) || (mcP === 'mixed');
+              mcRows[mci].style.display = mcShow ? '' : 'none';
+              if (mcShow) mcVis += 1;
+            }}
+            var mcBtn = document.getElementById('btnToggleMetaCampaigns');
+            if (mcBtn && mcRows.length > 0) {{
+              var isOpenMc = (mcBtn.textContent || '').indexOf('▲') > -1;
+              mcBtn.textContent = '📊 Meta Kampanyaları (' + mcVis + ') ' + (isOpenMc ? '▲' : '▼');
+            }}
           }}
 
           if (p && p.onboarding_step_funnel) {{
@@ -20583,6 +21755,7 @@ def analytics_dashboard_page(
           }}
 
           reapplyAllTableFilters();
+          if (currentActiveTab === 'tab8') renderAnalyticsReportsTab(true);
           try {{ localStorage.setItem('mishil_dash_platform', plat); }} catch (_pe) {{}}
         }}
 
@@ -20619,6 +21792,7 @@ def analytics_dashboard_page(
           if (savedPlat === 'ios' || savedPlat === 'android' || savedPlat === 'all') {{
             switchPlatform(savedPlat, true);
           }}
+          filterBabyFamilyDirectory();
 
           var savedChartMode = localStorage.getItem('mishil_dash_chart_mode');
           if (savedChartMode === 'daily' || savedChartMode === 'cum' || savedChartMode === 'ios' || savedChartMode === 'android') {{
@@ -20696,6 +21870,10 @@ def analytics_dashboard_page(
               if (data.platform_split) {{
                 PLATFORM_SPLIT = data.platform_split;
                 switchPlatform(currentPlatform, true);
+              }}
+              if (data.analytics_reports) {{
+                ANALYTICS_REPORTS = data.analytics_reports;
+                if (currentActiveTab === 'tab8') renderAnalyticsReportsTab(true);
               }}
               if (data.satisfaction_pulse) {{
                 updateSatisfactionPulseDom(data.satisfaction_pulse, data.satisfaction_pulse_history);

@@ -2810,6 +2810,80 @@ def test_dynamic_android_rc_anon_gpa_dedup_and_onboarding_purchase_sum_parity(cl
     assert onb_by_plat["all"]["android_ab_a_purchases_count"] == and_a
 
 
+def test_tab8_reports_xss_limits_fail_open_badge_and_empty_db_safety(client, db_session):
+    """
+    §1 & §5 dayanıklılık ve XSS testleri:
+    1) Boş DB ile dashboard 200 OK döner; exec_app_active_days '—' olur (ZeroDivisionError yok).
+    2) cross_tab_reconciliation_audit eksik/boş döndürüldüğünde fail-open yeşil 7/7 yerine '⏳ ?/7 Mutabakat Bekleniyor' render edilir.
+    3) Ülke adına XSS payload enjekte edildiğinde dashboard HTML'de kaçışsız <script>/<svg> sızmaz ve Top-10/90G sınırları korunur.
+    """
+    from app.api.v1.endpoints.analytics import invalidate_analytics_summary_cache
+    from app.db.models import StoreDailyMetric, SubscriberLedger
+
+    _clear_pin_rate_limit_state()
+    invalidate_analytics_summary_cache(mark_reconcile=False)
+
+    empty_res = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"})
+    assert empty_res.status_code == 200
+    assert 'id="exec_app_active_days"' in empty_res.text
+    assert 'id="tabPane_tab8"' in empty_res.text
+
+    # Fail-open mutabakat rozeti testi
+    summary_no_audit = get_resilient_analytics_summary(db_session, period="all", use_cache=False)
+    summary_no_audit["cross_tab_reconciliation_audit"] = {}
+    with patch("app.api.v1.endpoints.analytics.get_resilient_analytics_summary", return_value=summary_no_audit):
+        pending_res = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"})
+        assert pending_res.status_code == 200
+        assert "Mutabakat Bekleniyor" in pending_res.text
+        assert "7/7 Mutabakat" not in pending_res.text
+
+    # XSS + 90 gün + Top-10 sınır testi
+    xss_payload = '</script><script>alert(1)</script>"><svg onload=alert(1)>'
+    for idx in range(15):
+        cc_code = f"C{idx:02d}"
+        db_session.add(
+            SubscriberLedger(
+                subscriber_id=f"SUB_C_{idx}",
+                device_uid=f"dev_c_{idx}",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Aylık",
+                status="paid_active",
+                offer_type="paid_standard",
+                started_date="2026-11-20",
+                converted_or_renewed_date="2026-11-20",
+                maturity_or_renewal_date="2026-12-20",
+                auto_renew_enabled=True,
+                customer_price_try=149.99,
+                developer_proceeds_try=100.93,
+                country=xss_payload if idx == 0 else cc_code,
+            )
+        )
+    db_session.add(
+        StoreDailyMetric(
+            metric_date="2026-11-20",
+            platform="ios",
+            impressions=50,
+            page_views=10,
+            downloads_total=10,
+        )
+    )
+    db_session.commit()
+    invalidate_analytics_summary_cache(mark_reconcile=False)
+
+    s_xss = get_resilient_analytics_summary(db_session, period="all", use_cache=False)
+    rep = s_xss["analytics_reports"]
+    assert len(rep["country_top10"]) == 11  # Top 10 + 'Diğer Ülkeler'
+    assert rep["country_top10"][-1]["code"] == "OTHER"
+    assert len(rep["daily_by_platform"]["all"]) <= 90
+
+    xss_res = client.get("/api/v1/analytics/dashboard", params={"pin": "MISIL-REV-9842"})
+    assert xss_res.status_code == 200
+    assert "</script><script>alert(1)</script>" not in xss_res.text
+    assert "<svg onload=alert(1)>" not in xss_res.text
+
+
+
 
 
 

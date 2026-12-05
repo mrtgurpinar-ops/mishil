@@ -442,9 +442,270 @@ def test_executive_summary_8_cards_canonical_cancel_glossary_and_dashboard_html(
             assert 'id="crossTabReconciliationCard"' in resp.text
             assert 'id="vipFamilyBridgeBanner"' in resp.text
             assert "7/7 Mutabakat" in resp.text
+            assert 'id="exec_app_active_days"' in resp.text
+            assert 'id="tabPane_tab8"' in resp.text
             assert "rgba(79, 70, 229" not in resp.text
             assert "rgba(220,38,38" not in resp.text
         finally:
             app.dependency_overrides.clear()
+    finally:
+        db.close()
+
+
+def test_mixed_ab_mode_unknown_fallback_and_exec_stock_mrr_with_active_days():
+    """
+    §1, §2, §3, §4 regresyon testleri:
+    - mixed A/B modu (Android %50/%50 + iOS %100 Grup A) doğru etiket üretir, 'Grup B Kapalı' yazmaz ve C4 geçer.
+    - bilinmeyen A/B modu '⚠️ Bilinmeyen Mod' üretir ve C4=False döner.
+    - exec_stock_mrr == projected_total_mrr_net_try (oto-yenilemeli Grup B dahil, yenilemesi kapalı hariç).
+    - exec_app_active_days lansman tarihinden gün + ortalama üretir, launch_date=None iken ZeroDivisionError vermez.
+    - platform filtresinde unknown IG harcaması iOS/Android ROAS paydasına girmez, all görünümünde tam 1 kez sayılır ve C1-C7 7/7 kalır.
+    """
+    from app.services.cockpit_metrics import (
+        build_cross_tab_reconciliation_audit,
+        build_executive_summary,
+        build_vip_family_bridge,
+    )
+
+    m_mixed = build_ab_split_ratio_meta("mixed", android_mode="ab_split_50_50", ios_mode="group_a")
+    assert m_mixed["active_mode"] == "mixed"
+    assert "Android" in m_mixed["split_ratio"] and "iOS" in m_mixed["split_ratio"]
+    assert "Grup B Kapalı" not in m_mixed["split_ratio"]
+    assert m_mixed["is_ab_comparison_active"] is True
+    assert m_mixed["is_unknown_mode"] is False
+
+    m_unk = build_ab_split_ratio_meta("weird_unknown_mode")
+    assert m_unk["active_mode"] == "unknown"
+    assert m_unk["is_unknown_mode"] is True
+    assert "Bilinmeyen Mod" in m_unk["mode_short_label"]
+
+    canon_sample = build_canonical_subscriber_snapshot([
+        {"status": "paid_active", "auto_renew_enabled": True, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 149.99},
+        {"status": "paid_active", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 149.99},
+        {"status": "intro_free_trial", "auto_renew_enabled": True, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 0.0},
+        {"status": "intro_free_trial", "auto_renew_enabled": False, "is_expired_paid": False, "is_annual_product": False, "customer_price_try": 0.0},
+    ])
+    assert canon_sample["paid_auto_renewing"] == 1
+    assert canon_sample["trial_auto_renewing"] == 1
+
+    vfb = build_vip_family_bridge(4, 2, 3, 0)
+    exec_sum = build_executive_summary(
+        period="all",
+        period_label="Tüm Zamanlar",
+        period_net_try=1661.99,
+        period_gross_try=2749.72,
+        period_paid_count=28,
+        stock_active_mrr_net_try=1241.44,
+        period_new_mrr_net_try=0.0,
+        all_canonical_subs=canon_sample,
+        period_canonical_subs=canon_sample,
+        period_downloads=100,
+        period_ios_downloads=60,
+        period_android_downloads=40,
+        meta_spend_try=9148.80,
+        meta_installs=151,
+        meta_cpi_try=60.59,
+        meta_store_net_roas=0.18,
+        ab_meta=m_mixed,
+        vip_family_bridge=vfb,
+        reconciliation_audit=None,
+        fx_usd_try_rate=42.85,
+        pipeline_trial_mrr_net_try=109.04,
+        projected_total_mrr_net_try=1350.48,
+        auto_renewing_trials_count=1,
+        app_launch_date_str=None,
+        app_active_days=None,
+        platform_key="ios",
+        unknown_meta_spend_excluded_try=18157.33,
+    )
+    cards = {c["id"]: c for c in exec_sum["cards"]}
+    assert len(exec_sum["cards"]) == 9
+    assert cards["exec_stock_mrr"]["title"] == "Beklenen Aylık MRR"
+    assert cards["exec_stock_mrr"]["value_display"] == "1,350.48 ₺/ay"
+    assert cards["exec_stock_mrr"]["stock_active_mrr_net_try"] == 1241.44
+    assert cards["exec_stock_mrr"]["pipeline_trial_mrr_net_try"] == 109.04
+    assert cards["exec_stock_mrr"]["projected_total_mrr_net_try"] == 1350.48
+    assert "yenilemesi kapalılar hariç" in cards["exec_stock_mrr"]["subtext"]
+    assert "18,157.33 ₺ platformsuz IG harcaması hariç" in cards["exec_meta_roas"]["subtext"]
+    assert "18,157.33 ₺ platformsuz IG harcaması hariç" in cards["exec_income_expense_net"]["subtext"]
+    assert cards["exec_app_active_days"]["value_display"] == "—"
+    assert "Lansman tarihi henüz oluşmadı" in cards["exec_app_active_days"]["subtext"]
+
+    audit_mixed = build_cross_tab_reconciliation_audit(
+        period="all",
+        platform_downloads=10,
+        country_downloads_sum=10,
+        period_gross_try=149.99,
+        country_gross_sum_try=149.99,
+        period_canonical_subs={"cancelled_hard": 0, "cancelled_will_not_renew": 0},
+        all_canonical_subs={"paid_total": 1},
+        onb_cancel_total=0,
+        onb_cancel_hard=0,
+        onb_cancel_wnr=0,
+        tab1_cancelled_hard=0,
+        ab_active_mode="mixed",
+        ab_split_ratio=m_mixed["split_ratio"],
+        ab_android_mode="ab_split_50_50",
+        ab_ios_mode="group_a",
+        meta_installs=0,
+        meta_cpi_try=None,
+        fl_paid_total=1,
+        fl_paid_entitled=1,
+        fl_paid_expired=0,
+        period_net_try=109.04,
+        period_ad_spend_try=0.0,
+        reported_net_cashflow_try=109.04,
+    )
+    assert audit_mixed["checks"]["C4_ab_mode_label_parity"]["passed"] is True
+
+    audit_unk = build_cross_tab_reconciliation_audit(
+        period="all",
+        platform_downloads=10,
+        country_downloads_sum=10,
+        period_gross_try=149.99,
+        country_gross_sum_try=149.99,
+        period_canonical_subs={"cancelled_hard": 0, "cancelled_will_not_renew": 0},
+        all_canonical_subs={"paid_total": 1},
+        onb_cancel_total=0,
+        onb_cancel_hard=0,
+        onb_cancel_wnr=0,
+        tab1_cancelled_hard=0,
+        ab_active_mode="unknown",
+        ab_split_ratio=m_unk["split_ratio"],
+        meta_installs=0,
+        meta_cpi_try=None,
+        fl_paid_total=1,
+        fl_paid_entitled=1,
+        fl_paid_expired=0,
+        period_net_try=109.04,
+        period_ad_spend_try=0.0,
+        reported_net_cashflow_try=109.04,
+    )
+    assert audit_unk["checks"]["C4_ab_mode_label_parity"]["passed"] is False
+
+    # DB üzerinde mixed mod + Grup B oto-yenilemeli MRR + unknown IG izolasyonu + aktif gün
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    try:
+        tz_tr = timezone(timedelta(hours=3))
+        now_tr = datetime.now(tz_tr).date()
+        launch_d = (now_tr - timedelta(days=9)).strftime("%Y-%m-%d")
+        today_iso = now_tr.strftime("%Y-%m-%d")
+        future_iso = (now_tr + timedelta(days=20)).strftime("%Y-%m-%d")
+
+        db.add(
+            StoreSyncState(
+                state_key="ab_intro_campaign_mode",
+                snapshot_json={
+                    "active_mode": "mixed",
+                    "android_active_mode": "ab_split_50_50",
+                    "ios_active_mode": "group_a",
+                },
+            )
+        )
+        db.add_all([
+            StoreDailyMetric(metric_date=launch_d, platform="ios", impressions=100, page_views=20, downloads_total=10),
+            StoreDailyMetric(metric_date=today_iso, platform="android", impressions=50, page_views=10, downloads_total=5),
+            SubscriberLedger(
+                subscriber_id="SUB_PAID_AR",
+                device_uid="dev_paid_ar",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Mışıl Baby Aylık VIP",
+                status="paid_active",
+                offer_type="paid_standard",
+                started_date=launch_d,
+                converted_or_renewed_date=launch_d,
+                maturity_or_renewal_date=future_iso,
+                auto_renew_enabled=True,
+                customer_price_try=149.99,
+                developer_proceeds_try=100.93,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=100.93,
+                country="TR",
+            ),
+            SubscriberLedger(
+                subscriber_id="SUB_PAID_WNR",
+                device_uid="dev_paid_wnr",
+                platform="ios",
+                product_id="misil_monthly",
+                plan_label="Mışıl Baby Aylık VIP",
+                status="paid_active",
+                offer_type="paid_standard",
+                started_date=launch_d,
+                converted_or_renewed_date=launch_d,
+                maturity_or_renewal_date=future_iso,
+                cancelled_date=today_iso,
+                auto_renew_enabled=False,
+                customer_price_try=149.99,
+                developer_proceeds_try=100.93,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+            ),
+            SubscriberLedger(
+                subscriber_id="GPA.TRIAL-B-AR",
+                device_uid="dev_and_trial_ar",
+                platform="android",
+                product_id="misilaylik",
+                plan_label="Mışıl Baby Aylık VIP",
+                status="intro_free_trial",
+                offer_type="free_trial_1m",
+                started_date=today_iso,
+                maturity_or_renewal_date=future_iso,
+                auto_renew_enabled=True,
+                customer_price_try=0.0,
+                developer_proceeds_try=0.0,
+                expected_next_price_try=149.99,
+                expected_next_proceeds_try=109.04,
+                country="TR",
+            ),
+            SubscriberLedger(
+                subscriber_id="GPA.TRIAL-B-WNR",
+                device_uid="dev_and_trial_wnr",
+                platform="android",
+                product_id="misilaylik",
+                plan_label="Mışıl Baby Aylık VIP",
+                status="intro_free_trial",
+                offer_type="free_trial_1m",
+                started_date=today_iso,
+                maturity_or_renewal_date=future_iso,
+                cancelled_date=today_iso,
+                auto_renew_enabled=False,
+                customer_price_try=0.0,
+                developer_proceeds_try=0.0,
+                expected_next_price_try=0.0,
+                expected_next_proceeds_try=0.0,
+                country="TR",
+            ),
+            MetaAdDailyMetric(metric_date=today_iso, campaign_id="c_ios", campaign_name="iOS", campaign_status="ACTIVE", platform="ios", spend_try=9148.80, impressions=1000, clicks=50, installs=151),
+            MetaAdDailyMetric(metric_date=today_iso, campaign_id="c_and", campaign_name="Android", campaign_status="ACTIVE", platform="android", spend_try=4424.50, impressions=800, clicks=40, installs=188),
+            MetaAdDailyMetric(metric_date=today_iso, campaign_id="c_ig_unk", campaign_name="IG Boost", campaign_status="ACTIVE", platform="unknown", spend_try=18157.33, impressions=5000, clicks=120, installs=0),
+        ])
+        db.commit()
+
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+        s_res = get_resilient_analytics_summary(db, period="all", use_cache=False)
+
+        assert s_res["cross_tab_reconciliation_audit"]["all_passed"] is True
+        assert s_res["cross_tab_reconciliation_audit"]["checks"]["C4_ab_mode_label_parity"]["passed"] is True
+        assert s_res["app_active_days"] == 10
+
+        all_c = {c["id"]: c for c in s_res["executive_summary"]["cards"]}
+        assert all_c["exec_stock_mrr"]["projected_total_mrr_net_try"] == 209.97
+        assert all_c["exec_stock_mrr"]["stock_active_mrr_net_try"] == 100.93
+        assert all_c["exec_stock_mrr"]["pipeline_trial_mrr_net_try"] == 109.04
+        assert all_c["exec_app_active_days"]["value_display"] == "10 Gün"
+        assert "31,730.63 ₺" in all_c["exec_meta_roas"]["value_display"]
+
+        ios_fl = s_res["financial_ledger_by_platform"]["ios"]
+        and_fl = s_res["financial_ledger_by_platform"]["android"]
+        assert ios_fl["meta_spend_try"] == 9148.80
+        assert and_fl["meta_spend_try"] == 4424.50
+        assert ios_fl["unknown_meta_spend_excluded_try"] == 18157.33
+        assert and_fl["unknown_meta_spend_excluded_try"] == 18157.33
+
+        rep_roas_all = s_res["analytics_reports"]["platform_roas_by_platform"]["all"]
+        assert round(sum(r["spend_try"] for r in rep_roas_all), 2) == 31730.63
     finally:
         db.close()

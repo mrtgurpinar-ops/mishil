@@ -424,3 +424,12 @@ def test_rc_t0_device_uid_bridge_links_family_during_subscriber_sync(client, db_
     assert bfd["items"][0]["account_status"] == "active"
     assert bfd["items"][0]["renewal_status"] == "passive"
     assert bfd["items"][0]["cancelled_date_tr"] == "—"
+
+    dash_res = client.get("/api/v1/analytics/dashboard?pin=MISIL-REV-9842&period=all")
+    assert dash_res.status_code == 200
+    assert 'id="bfdFilteredSummaryBar"' in dash_res.text
+    assert 'id="bfdVisibleCountBadge"' in dash_res.text
+    assert 'id="bfdSummaryCountText"' in dash_res.text
+    assert "visFamilies" in dash_res.text
+    assert "visRenCan" in dash_res.text
+    assert "activeFilterCount" in dash_res.text
