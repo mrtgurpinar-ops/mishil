@@ -593,3 +593,131 @@ def test_cockpit_meta_live_priority_ab_annual_attribution_post_purchase_cancel_a
             app.dependency_overrides.clear()
     finally:
         db.close()
+
+
+def test_meta_unknown_platform_campaigns_excluded_across_all_periods():
+    """
+    Platformsuz ('unknown') kampanya satırları (ör. ilgisiz trafik veya IG boost kayıtları)
+    DB'den silinmeden tüm dönemlerde (all / 7d / yesterday / today) Meta gideri, ROAS,
+    Gelir-Gider kartı, kampanya tablosu ve Tab 8 günlük grafiklerinden hariç tutulmalıdır.
+    """
+    _, SessionCls = _make_memory_session()
+    db = SessionCls()
+    tz_tr = timezone(timedelta(hours=3))
+    today_s = datetime.now(tz_tr).strftime("%Y-%m-%d")
+    yest_s = (datetime.now(tz_tr) - timedelta(days=1)).strftime("%Y-%m-%d")
+    old_s = (datetime.now(tz_tr) - timedelta(days=20)).strftime("%Y-%m-%d")
+
+    try:
+        db.add_all([
+            MetaAdDailyMetric(
+                metric_date=today_s,
+                campaign_id="c_app_ios_today",
+                campaign_name="Mışıl Baby - iOS",
+                campaign_status="ACTIVE",
+                platform="ios",
+                spend_try=200.00,
+                impressions=2000,
+                clicks=40,
+                installs=10,
+            ),
+            MetaAdDailyMetric(
+                metric_date=today_s,
+                campaign_id="c_unk_today",
+                campaign_name="Yeni Trafik Kampanyası",
+                campaign_status="ACTIVE",
+                platform="unknown",
+                spend_try=500.00,
+                impressions=8000,
+                clicks=300,
+                installs=0,
+            ),
+            MetaAdDailyMetric(
+                metric_date=yest_s,
+                campaign_id="c_app_and_yest",
+                campaign_name="Mışıl Baby - Android",
+                campaign_status="ACTIVE",
+                platform="android",
+                spend_try=150.00,
+                impressions=1500,
+                clicks=30,
+                installs=8,
+            ),
+            MetaAdDailyMetric(
+                metric_date=yest_s,
+                campaign_id="c_unk_yest",
+                campaign_name="Instagram gönderisi: boost",
+                campaign_status="PAUSED",
+                platform="unknown",
+                spend_try=300.00,
+                impressions=5000,
+                clicks=200,
+                installs=0,
+            ),
+            MetaAdDailyMetric(
+                metric_date=old_s,
+                campaign_id="c_unk_old",
+                campaign_name="Eski Trafik",
+                campaign_status="PAUSED",
+                platform="unknown",
+                spend_try=1000.00,
+                impressions=10000,
+                clicks=400,
+                installs=0,
+            ),
+        ])
+        db.add(
+            StoreSyncState(
+                state_key=META_ADS_SYNC_STATE_KEY,
+                snapshot_json={
+                    "configured": True,
+                    "connected": True,
+                    "backfill_completed": True,
+                    "account_id": "1112385351539155",
+                    "account_name": "Levitas",
+                    "currency": "TRY",
+                    "campaigns_meta": [
+                        {"campaign_id": "c_app_ios_today", "campaign_name": "Mışıl Baby - iOS", "campaign_status": "ACTIVE", "platform": "ios", "daily_budget_try": 500.0},
+                        {"campaign_id": "c_app_and_yest", "campaign_name": "Mışıl Baby - Android", "campaign_status": "ACTIVE", "platform": "android", "daily_budget_try": 300.0},
+                        {"campaign_id": "c_unk_today", "campaign_name": "Yeni Trafik Kampanyası", "campaign_status": "ACTIVE", "platform": "unknown", "daily_budget_try": 400.0},
+                    ],
+                },
+            )
+        )
+        db.commit()
+
+        invalidate_analytics_summary_cache(mark_reconcile=False)
+
+        expected_by_period = {
+            "all": (350.00, 1800.00),
+            "7d": (350.00, 800.00),
+            "yesterday": (150.00, 300.00),
+            "today": (200.00, 500.00),
+        }
+        for per_k, (exp_sp, exp_excl) in expected_by_period.items():
+            res = get_resilient_analytics_summary(db, period=per_k, use_cache=False)
+            assert res["meta_ads_live"]["spend_try"] == exp_sp
+            assert res["meta_ads_live"]["excluded_non_app_spend_try"] == exp_excl
+            assert res["income_expense_summary"]["total_ad_spend_try"] == exp_sp
+            assert res["cross_tab_reconciliation_audit"]["checks"]["C7_income_expense_net_parity"]["passed"] is True
+            camp_ids = {c["campaign_id"] for c in res["meta_ads_live"]["campaigns"]}
+            assert "c_unk_today" not in camp_ids
+            assert "c_unk_yest" not in camp_ids
+            assert "c_unk_old" not in camp_ids
+
+        res_all = get_resilient_analytics_summary(db, period="all", use_cache=False)
+        ios_sp = res_all["financial_ledger_by_platform"]["ios"]["meta_spend_try"]
+        and_sp = res_all["financial_ledger_by_platform"]["android"]["meta_spend_try"]
+        assert ios_sp == 200.00
+        assert and_sp == 150.00
+        assert res_all["financial_ledger_by_platform"]["all"]["meta_spend_try"] == round(ios_sp + and_sp, 2)
+        daily_all_sum = round(sum(d["ad_spend_try"] for d in res_all["analytics_reports"]["daily_by_platform"]["all"]), 2)
+        assert daily_all_sum == 350.00
+        roas_plats = [r["platform"] for r in res_all["analytics_reports"]["platform_roas_by_platform"]["all"]]
+        assert roas_plats == ["ios", "android"]
+        assert res_all["meta_ads_live"]["campaigns_count"] == 2
+        assert res_all["meta_ads_live"]["active_campaigns_count"] == 2
+        # DB satırlarının hiçbiri silinmemiş olmalıdır
+        assert db.query(MetaAdDailyMetric).count() == 5
+    finally:
+        db.close()

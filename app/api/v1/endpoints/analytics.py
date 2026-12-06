@@ -8466,11 +8466,32 @@ def _build_analytics_summary(
             return cutoff_7d_date <= d_c <= today_str
         return True
 
-    period_meta_rows = [r for r in all_meta_daily_rows if _in_meta_period(str(r.metric_date or ""), period)]
     meta_campaigns_meta_map: Dict[str, Dict[str, Any]] = {}
     for cm_it in (meta_sync_snap.get("campaigns_meta") or []):
         if isinstance(cm_it, dict) and cm_it.get("campaign_id"):
             meta_campaigns_meta_map[str(cm_it["campaign_id"])] = cm_it
+
+    _MISHIL_APP_META_PLATFORMS = frozenset({"ios", "android", "mixed"})
+
+    def _resolve_meta_row_platform(row: Any) -> str:
+        cid_val = str(getattr(row, "campaign_id", "") or "").strip()
+        cm_entry = meta_campaigns_meta_map.get(cid_val)
+        plat_raw = (cm_entry.get("platform") if cm_entry else None) or getattr(row, "platform", None) or "unknown"
+        return str(plat_raw).strip().lower() or "unknown"
+
+    period_meta_rows_raw = [r for r in all_meta_daily_rows if _in_meta_period(str(r.metric_date or ""), period)]
+    period_meta_rows = [
+        r for r in period_meta_rows_raw
+        if _resolve_meta_row_platform(r) in _MISHIL_APP_META_PLATFORMS
+    ]
+    excluded_non_app_meta_rows = [
+        r for r in period_meta_rows_raw
+        if _resolve_meta_row_platform(r) not in _MISHIL_APP_META_PLATFORMS
+    ]
+    excluded_non_app_spend_try = round(sum(float(r.spend_try or 0.0) for r in excluded_non_app_meta_rows), 2)
+    excluded_non_app_campaigns_count = len({
+        str(r.campaign_id) for r in excluded_non_app_meta_rows if getattr(r, "campaign_id", None)
+    })
 
     meta_live_spend_try = round(sum(float(r.spend_try or 0.0) for r in period_meta_rows), 2)
     meta_live_spend_usd = round(meta_live_spend_try / max(1.0, APPLE_TRENDS_USD_TRY_RATE), 2) if meta_live_spend_try > 0 else 0.0
@@ -8484,7 +8505,7 @@ def _build_analytics_summary(
 
     meta_by_platform: Dict[str, Dict[str, Any]] = {}
     for p_k in ("ios", "android", "mixed", "unknown"):
-        p_rows = [r for r in period_meta_rows if (r.platform or "unknown").lower() == p_k]
+        p_rows = [r for r in period_meta_rows if _resolve_meta_row_platform(r) == p_k]
         p_sp = round(sum(float(r.spend_try or 0.0) for r in p_rows), 2)
         p_imp = sum(int(r.impressions or 0) for r in p_rows)
         p_clk = sum(int(r.clicks or 0) for r in p_rows)
@@ -8539,9 +8560,14 @@ def _build_analytics_summary(
         bucket["complete_registrations"] += int(r.complete_registrations or 0)
         bucket["days_count"] += 1
 
-    # Dönemde harcaması olmasa bile aktif kampanyaları tabloda göster (0 harcama ile)
+    # Dönemde harcaması olmasa bile aktif uygulama kampanyalarını tabloda göster (0 harcama ile)
     for cid, cm_live in meta_campaigns_meta_map.items():
-        if cid not in camp_rollup_map and str(cm_live.get("campaign_status") or "").upper() == "ACTIVE":
+        cm_plat = str(cm_live.get("platform") or "unknown").strip().lower()
+        if (
+            cid not in camp_rollup_map
+            and cm_plat in _MISHIL_APP_META_PLATFORMS
+            and str(cm_live.get("campaign_status") or "").upper() == "ACTIVE"
+        ):
             camp_rollup_map[cid] = {
                 "campaign_id": cid,
                 "campaign_name": str(cm_live.get("campaign_name") or cid),
@@ -8587,6 +8613,11 @@ def _build_analytics_summary(
     meta_attr_roas = _meta_safe_ratio(meta_live_purchase_val_try, meta_live_spend_try)
     meta_net_profit_try = round(realized_net_try_for_meta - meta_live_spend_try, 2) if meta_live_spend_try > 0 else None
 
+    app_meta_campaigns_in_snap = [
+        cm for cm in meta_campaigns_meta_map.values()
+        if str(cm.get("platform") or "unknown").strip().lower() in _MISHIL_APP_META_PLATFORMS
+    ]
+
     meta_ads_live: Dict[str, Any] = {
         "source": "meta_api" if has_live_meta_api_data else "manual",
         "has_live_api_data": has_live_meta_api_data,
@@ -8604,13 +8635,20 @@ def _build_analytics_summary(
         "last_error_class": meta_sync_snap.get("last_error_class"),
         "last_error_code": meta_sync_snap.get("last_error_code"),
         "last_error_summary": redact_meta_text(meta_sync_snap.get("last_error_summary") or "") if meta_sync_snap.get("last_error_summary") else None,
-        "campaigns_count": int(meta_sync_snap.get("campaigns_count") or len(meta_campaigns_list)),
+        "campaigns_count": int(len(app_meta_campaigns_in_snap) or len(meta_campaigns_list) or meta_sync_snap.get("campaigns_count") or 0),
         "active_campaigns_count": int(
-            meta_sync_snap.get("active_campaigns_count")
-            or sum(1 for c in meta_campaigns_list if str(c.get("campaign_status") or "").upper() == "ACTIVE")
+            sum(1 for c in app_meta_campaigns_in_snap if str(c.get("campaign_status") or "").upper() == "ACTIVE")
+            if app_meta_campaigns_in_snap
+            else (
+                sum(1 for c in meta_campaigns_list if str(c.get("campaign_status") or "").upper() == "ACTIVE")
+                or meta_sync_snap.get("active_campaigns_count")
+                or 0
+            )
         ),
         "total_db_rows": len(all_meta_daily_rows),
         "period_rows": len(period_meta_rows),
+        "excluded_non_app_spend_try": excluded_non_app_spend_try,
+        "excluded_non_app_campaigns_count": excluded_non_app_campaigns_count,
         "spend_try": meta_live_spend_try,
         "spend_usd_equiv": meta_live_spend_usd,
         "impressions": meta_live_impressions,
@@ -11148,7 +11186,7 @@ def _build_analytics_summary(
             m_dt_s = str(getattr(mr, "metric_date", "") or "").strip()[:10]
             if len(m_dt_s) != 10:
                 continue
-            m_pl = str(getattr(mr, "platform", "unknown") or "unknown").strip().lower()
+            m_pl = _resolve_meta_row_platform(mr)
             sp_v = float(getattr(mr, "spend_try", 0.0) or 0.0)
             meta_spend_by_day_plat["all"][m_dt_s] += sp_v
             if m_pl == "ios":
@@ -19319,7 +19357,7 @@ def analytics_dashboard_page(
               </div>
             </div>
             <div style="font-size:12px; color:var(--text-muted);" id="tab8ReportsSubNote">
-              Üstteki platform seçiciye (🌐 Tümü / 🍏 iOS / 🤖 Android) göre grafikler anlık yenilenir; platform seçiliyken ortak platformsuz IG harcamaları iOS/Android ROAS paydasına karıştırılmaz.
+              Üstteki platform seçiciye (🌐 Tümü / 🍏 iOS / 🤖 Android) göre grafikler anlık yenilenir.
             </div>
           </div>
 
@@ -21450,10 +21488,6 @@ def analytics_dashboard_page(
             }}
             var mChips = document.getElementById('metaAdsLiveSummaryChips');
             if (mChips && Number(fs.meta_spend_try || 0) >= 0) {{
-              var exclVal = Number(fs.unknown_meta_spend_excluded_try || 0);
-              var exclChip = (plat !== 'all' && exclVal > 0)
-                ? ('<span class="kpi-micro-chip" style="color:#D97706;">ℹ️ ' + exclVal.toFixed(2) + ' ₺ platformsuz IG harcaması hariç</span>')
-                : '';
               var cpiTxt = (fs.meta_cpi_try !== null && fs.meta_cpi_try !== undefined) ? (Number(fs.meta_cpi_try).toFixed(2) + ' ₺') : '—';
               var cpaTxt = (fs.meta_cpa_try !== null && fs.meta_cpa_try !== undefined) ? (Number(fs.meta_cpa_try).toFixed(2) + ' ₺') : '—';
               mChips.innerHTML =
@@ -21461,8 +21495,7 @@ def analytics_dashboard_page(
                 '<span class="kpi-micro-chip">📥 Kurulum: ' + Number(fs.meta_installs || 0) + ' (CPI: ' + cpiTxt + ')</span>' +
                 '<span class="kpi-micro-chip">💳 Meta Satın Alma: ' + Number(fs.meta_purchases || 0) + ' (CPA: ' + cpaTxt + ')</span>' +
                 '<span class="kpi-micro-chip">💰 Mağaza Net: ' + Number(fs.realized_net_try || 0).toFixed(2) + ' ₺</span>' +
-                '<span class="kpi-micro-chip">🚀 Net MRR: ' + Number(fs.projected_total_mrr_net_try || 0).toFixed(2) + ' ₺/Ay</span>' +
-                exclChip;
+                '<span class="kpi-micro-chip">🚀 Net MRR: ' + Number(fs.projected_total_mrr_net_try || 0).toFixed(2) + ' ₺/Ay</span>';
             }}
           }}
 

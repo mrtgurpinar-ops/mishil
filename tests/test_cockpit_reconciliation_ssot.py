@@ -703,9 +703,16 @@ def test_mixed_ab_mode_unknown_fallback_and_exec_stock_mrr_with_active_days():
         assert all_c["exec_stock_mrr"]["stock_active_mrr_net_try"] == 100.93
         assert all_c["exec_stock_mrr"]["pipeline_trial_mrr_net_try"] == 109.04
         assert all_c["exec_app_active_days"]["value_display"] == "10 Gün"
-        assert "31,730.63 ₺" in all_c["exec_meta_roas"]["value_display"]
+        assert "13,573.30 ₺" in all_c["exec_meta_roas"]["value_display"]
+        assert "platformsuz IG harcaması hariç" not in all_c["exec_meta_roas"]["subtext"]
+        assert "platformsuz IG harcaması hariç" not in all_c["exec_income_expense_net"]["subtext"]
         assert "🎁 Grup B (İlk Ay ₺0 Abone)" in all_c["exec_stock_mrr"]["subtext"]
         assert "🎁 Grup B (İlk Ay ₺0 Abone)" in all_c["exec_entitled_vip"]["subtext"]
+
+        assert s_res["meta_ads_live"]["spend_try"] == 13573.30
+        assert s_res["meta_ads_live"]["excluded_non_app_spend_try"] == 18157.33
+        assert s_res["meta_ads_live"]["excluded_non_app_campaigns_count"] == 1
+        assert "c_ig_unk" not in [c["campaign_id"] for c in s_res["meta_ads_live"]["campaigns"]]
 
         def _override_db_mixed():
             yield db
@@ -716,17 +723,22 @@ def test_mixed_ab_mode_unknown_fallback_and_exec_stock_mrr_with_active_days():
             assert dash_mixed_resp.status_code == 200
             assert "🎁 Grup B (İlk Ay ₺0 Abone)" in dash_mixed_resp.text
             assert "Grup B/deneme" not in dash_mixed_resp.text
+            assert "platformsuz IG harcaması hariç" not in dash_mixed_resp.text
+            assert "Ortak IG (Platformsuz)" not in dash_mixed_resp.text
         finally:
             app.dependency_overrides.clear()
 
+        all_fl = s_res["financial_ledger_by_platform"]["all"]
         ios_fl = s_res["financial_ledger_by_platform"]["ios"]
         and_fl = s_res["financial_ledger_by_platform"]["android"]
+        assert all_fl["meta_spend_try"] == 13573.30
         assert ios_fl["meta_spend_try"] == 9148.80
         assert and_fl["meta_spend_try"] == 4424.50
-        assert ios_fl["unknown_meta_spend_excluded_try"] == 18157.33
-        assert and_fl["unknown_meta_spend_excluded_try"] == 18157.33
+        assert ios_fl["unknown_meta_spend_excluded_try"] == 0.0
+        assert and_fl["unknown_meta_spend_excluded_try"] == 0.0
 
         rep_roas_all = s_res["analytics_reports"]["platform_roas_by_platform"]["all"]
-        assert round(sum(r["spend_try"] for r in rep_roas_all), 2) == 31730.63
+        assert [r["platform"] for r in rep_roas_all] == ["ios", "android"]
+        assert round(sum(r["spend_try"] for r in rep_roas_all), 2) == 13573.30
     finally:
         db.close()
